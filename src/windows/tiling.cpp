@@ -2910,8 +2910,9 @@ TilingManager::DragKind TilingManager::classifyNativeDrag(
 
 	auto startDpi = drag.startDpi > 0.0 ? drag.startDpi : 1.0;
 	currentDpi = currentDpi > 0.0 ? currentDpi : 1.0;
+	auto startMargin = resizeHitMargin(startDpi);
 	auto margin = resizeHitMargin(qMax(startDpi, currentDpi));
-	auto borderStart = cursorOnResizeHit(drag.frame, drag.cursor, margin);
+	auto borderStart = cursorOnResizeHit(drag.frame, drag.cursor, startMargin);
 	auto captionStart = drag.frame.contains(drag.cursor) && !borderStart
 	                 && drag.cursor.y() < drag.frame.top() + qRound(32 * startDpi);
 
@@ -2940,11 +2941,11 @@ TilingManager::DragKind TilingManager::classifyNativeDrag(
 	auto dpiChanged = qAbs(currentDpi - startDpi) > 0.01;
 	auto logicalWidthDelta = qAbs(frame.width() / currentDpi - drag.frame.width() / startDpi);
 	auto logicalHeightDelta = qAbs(frame.height() / currentDpi - drag.frame.height() / startDpi);
+	if (borderStart) return DragKind::Resize;
 	if (dpiChanged && logicalWidthDelta <= 2.0 && logicalHeightDelta <= 2.0) {
 		return DragKind::Move;
 	}
 
-	if (borderStart) return DragKind::Resize;
 	if (resizeEvidence && !captionStart) return DragKind::Resize;
 
 	auto cursorDelta = cursor - drag.cursor;

@@ -95,11 +95,13 @@ class TilingDragTest: public QObject {
 		emit WindowTracker::instance()->moveSizeStarted(window, operation);
 	}
 
-	// A title-bar drag holds the window 12 px below its top edge; a Super drag
+	// A title-bar drag holds the window 12 dp below its top edge; a Super drag
 	// grabs wherever the cursor is, here the middle of the window.
 	void begin(TrackedWindow* window, bool super) {
 		const auto& rect = frame(window);
-		const auto cursor = super ? rect.center() : QPoint(rect.center().x(), rect.top() + 12);
+		const auto dpr = window->screen() != nullptr ? window->screen()->devicePixelRatio() : 1.0;
+		const auto caption = QPoint(rect.center().x(), rect.top() + qRound(12 * dpr));
+		const auto cursor = super ? rect.center() : caption;
 		beginOperation(window, super ? MoveSizeOperation::Move : MoveSizeOperation::Inferred, cursor);
 	}
 
