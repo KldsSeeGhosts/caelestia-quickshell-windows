@@ -100,8 +100,9 @@ process::LaunchResult runExitChild(const LaunchDeadline& deadline, const QString
 	    environment,
 	    deadline
 	);
-	if (isolated.outcome == process::detail::IsolatedProcessOutcome::Exited && isolated.exitCode == 42) {
-		return startedResult();
+	if (isolated.outcome == process::detail::IsolatedProcessOutcome::Exited) {
+		if (isolated.exitCode == 42) return startedResult();
+		return {.status = process::LaunchStatus::Indeterminate, .error = DWORD(ERROR_GEN_FAILURE)};
 	}
 	return resultForIsolatedChild(isolated);
 }
