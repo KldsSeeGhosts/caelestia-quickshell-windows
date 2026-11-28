@@ -105,7 +105,7 @@ public:
 
 	bool push(const TimingRecord& input) noexcept {
 		const uint64_t ticket = this->writeCount.fetch_add(1, std::memory_order_relaxed);
-		auto& slot = this->slots[ticket & MASK];
+		auto& slot = this->entries[ticket & MASK];
 
 		uint64_t seq = slot.seq.load(std::memory_order_relaxed);
 		if ((seq & 1ULL) != 0) {
@@ -136,7 +136,7 @@ public:
 		out.records.reserve(static_cast<size_t>(std::min<uint64_t>(out.totalWritten, Capacity)));
 
 		for (size_t i = 0; i < Capacity; ++i) {
-			const auto& slot = this->slots[i];
+			const auto& slot = this->entries[i];
 			for (int attempt = 0; attempt < 3; ++attempt) {
 				const uint64_t s1 = slot.seq.load(std::memory_order_acquire);
 				if (s1 == 0) break;
@@ -166,7 +166,7 @@ public:
 	void reset() noexcept {
 		this->writeCount.store(0, std::memory_order_relaxed);
 		this->droppedCount.store(0, std::memory_order_relaxed);
-		for (auto& slot: this->slots) {
+		for (auto& slot: this->entries) {
 			slot.seq.store(0, std::memory_order_release);
 			slot.record = {};
 		}
@@ -175,7 +175,7 @@ public:
 private:
 	std::atomic<uint64_t> writeCount {0};
 	std::atomic<uint64_t> droppedCount {0};
-	std::array<Slot, Capacity> slots {};
+	std::array<Slot, Capacity> entries {};
 };
 
 struct BucketStats {
