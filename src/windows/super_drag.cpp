@@ -19,6 +19,7 @@
 
 #include "input_mask.hpp"
 #include "keyboard_hook.hpp"
+#include "super_drag_flags.hpp"
 #include "super_drag_wait.hpp"
 #include "tiling.hpp"
 #include "util.hpp"
@@ -47,10 +48,6 @@ constexpr UINT WM_SD_STARTED = WM_APP + 1;
 constexpr UINT WM_SD_TILED_RESIZE = WM_APP + 2;
 constexpr UINT WM_SD_ENDED = WM_APP + 3;
 constexpr UINT WM_SD_CANCELLED = WM_APP + 4;
-
-constexpr LPARAM FLAG_RESIZE = 1;
-constexpr LPARAM FLAG_LEFT = 2;
-constexpr LPARAM FLAG_TOP = 4;
 
 constexpr LRESULT STARTED_TILED_RESIZE = 1;
 constexpr LRESULT STARTED_WATCHED = 2;
@@ -556,8 +553,10 @@ void beginDrag(Drag& drag, HWND hwnd, bool resize, POINT point) {
 	    std::max(static_cast<LONG>(GetSystemMetricsForDpi(SM_CYMAXTRACK, dpi)), limits.minHeight);
 
 	if (auto* gui = gGuiWindow.load()) {
-		auto flags =
-		    (resize ? FLAG_RESIZE : 0) | (drag.left ? FLAG_LEFT : 0) | (drag.top ? FLAG_TOP : 0);
+		auto flags = static_cast<LPARAM>(
+		    (resize ? SUPER_DRAG_FLAG_RESIZE : 0) | (drag.left ? SUPER_DRAG_FLAG_LEFT : 0)
+		    | (drag.top ? SUPER_DRAG_FLAG_TOP : 0)
+		);
 		DWORD_PTR result = 0;
 
 		auto sent = SendMessageTimeoutW(
@@ -1178,10 +1177,12 @@ LRESULT SuperDragManager::onStarted(HWND hwnd, LPARAM flags) {
 	auto* tracker = WindowTracker::instance();
 	this->guiDrag.hwnd = hwnd;
 
-	if ((flags & FLAG_RESIZE) != 0) {
+	const auto bits = static_cast<quint32>(flags);
+	const auto operation = moveSizeOperationForSuperDragFlags(bits);
+	if (operation == MoveSizeOperation::Resize) {
 		auto* window = tracker->windowFor(hwnd);
-		auto left = (flags & FLAG_LEFT) != 0;
-		auto top = (flags & FLAG_TOP) != 0;
+		auto left = (bits & SUPER_DRAG_FLAG_LEFT) != 0;
+		auto top = (bits & SUPER_DRAG_FLAG_TOP) != 0;
 
 		if (window != nullptr && tiling->beginEdgeDrag(window, left, top)) {
 			this->guiDrag.tiledResize = true;
@@ -1189,7 +1190,7 @@ LRESULT SuperDragManager::onStarted(HWND hwnd, LPARAM flags) {
 		}
 	}
 
-	tracker->noteMoveSize(hwnd, true);
+	tracker->noteMoveSize(hwnd, true, operation);
 	this->guiDrag.notified = true;
 	return STARTED_WATCHED;
 }
@@ -1229,7 +1230,7 @@ void SuperDragManager::finishGuiDrag(const POINT* delta) {
 			tiling->endEdgeDrag();
 		}
 	} else if (drag.notified) {
-		WindowTracker::instance()->noteMoveSize(drag.hwnd, false);
+		WindowTracker::instance()->noteMoveSize(drag.hwnd, false, MoveSizeOperation::Inferred);
 	}
 }
 

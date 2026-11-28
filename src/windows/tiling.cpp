@@ -2795,6 +2795,80 @@ QRectF screenLocal(const QRect& rect, QScreen* screen) {
 	};
 }
 
+qreal frameDpi(WindowTracker* tracker, const QRect& frame, QScreen* fallback) {
+	auto native = toRECT(frame);
+	auto* monitor = MonitorFromRect(&native, MONITOR_DEFAULTTONEAREST);
+	auto* screen = tracker != nullptr ? tracker->screenFor(monitor) : nullptr;
+	if (screen == nullptr) screen = fallback;
+	if (screen == nullptr) screen = QGuiApplication::primaryScreen();
+	return screen != nullptr ? screen->devicePixelRatio() : 1.0;
+}
+
+int resizeHitMargin(qreal dpi) { return qMax(6, qRound(8 * dpi)); }
+
+bool nearLine(int value, int line, int margin) { return qAbs(value - line) <= margin; }
+
+struct ResizeHit {
+	bool left = false;
+	bool right = false;
+	bool top = false;
+	bool bottom = false;
+
+	[[nodiscard]] bool any() const { return this->left || this->right || this->top || this->bottom; }
+};
+
+// The visible DWM frame excludes the invisible resize border, so the hit area
+// extends a little inside and outside the frame's edges.
+ResizeHit resizeHitEdges(const QRect& frame, const QPoint& cursor, int margin) {
+	auto insideX = cursor.x() >= frame.left() - margin && cursor.x() <= rightOf(frame) + margin;
+	auto insideY = cursor.y() >= frame.top() - margin && cursor.y() <= bottomOf(frame) + margin;
+
+	ResizeHit hit;
+	hit.left = insideY && nearLine(cursor.x(), frame.left(), margin);
+	hit.right = insideY && nearLine(cursor.x(), rightOf(frame), margin);
+	hit.top = insideX && nearLine(cursor.y(), frame.top(), margin);
+	hit.bottom = insideX && nearLine(cursor.y(), bottomOf(frame), margin);
+	return hit;
+}
+
+struct AxisResize {
+	bool any = false;
+	bool minEdge = false;
+	bool maxEdge = false;
+};
+
+// A border resize keeps exactly one edge of this axis in place. The moving
+// edge either follows the cursor displacement or remains under the cursor.
+AxisResize axisResizeEvidence(
+    int startMin,
+    int startMax,
+    int currentMin,
+    int currentMax,
+    int cursorStart,
+    int cursor,
+    int margin
+) {
+	auto minMoved = qAbs(currentMin - startMin) > EDGE_TOLERANCE;
+	auto maxMoved = qAbs(currentMax - startMax) > EDGE_TOLERANCE;
+	if (minMoved == maxMoved) return {};
+
+	auto movingDelta = minMoved ? currentMin - startMin : currentMax - startMax;
+	auto movingEdge = minMoved ? currentMin : currentMax;
+	auto tracks = qAbs(movingDelta - (cursor - cursorStart)) <= margin;
+	auto atEdge = nearLine(cursor, movingEdge, margin);
+	if (!tracks && !atEdge) return {};
+	return {.any = true, .minEdge = minMoved, .maxEdge = maxMoved};
+}
+
+// Opposite edges moving the same way translate the window even when rounding
+// changes its size by a pixel or two.
+bool axisTranslationEvidence(int startMin, int startMax, int currentMin, int currentMax) {
+	auto minDelta = currentMin - startMin;
+	auto maxDelta = currentMax - startMax;
+	if (qAbs(minDelta) <= EDGE_TOLERANCE || qAbs(maxDelta) <= EDGE_TOLERANCE) return false;
+	return (minDelta > 0) == (maxDelta > 0);
+}
+
 } // namespace
 
 QString TilingManager::dragMode() const {
@@ -2820,9 +2894,9 @@ QRectF TilingManager::dragDisplaced() const {
 	return this->drag.active ? screenLocal(this->drag.plan.displaced, this->drag.plan.screen) : QRectF();
 }
 
-// A title-bar drag and a Super drag drop by the same cursor rule, so the
-// tracker's `super` flag no longer changes the plan.
-void TilingManager::onMoveSizeStarted(TrackedWindow* window, [[maybe_unused]] bool super) {
+// A title-bar drag and a Super drag drop by the same cursor rule. Super-drag
+// already knows its operation; only the native loop needs geometry inference.
+void TilingManager::onMoveSizeStarted(TrackedWindow* window, MoveSizeOperation operation) {
 	auto iter = this->managed.find(window);
 	if (iter == this->managed.end() || iter->second.layout == nullptr) return;
 
@@ -2831,9 +2905,13 @@ void TilingManager::onMoveSizeStarted(TrackedWindow* window, [[maybe_unused]] bo
 
 	this->dragging = window;
 	this->clearDrag();
+	this->drag.kind = operation == MoveSizeOperation::Move   ? DragKind::Move
+	               : operation == MoveSizeOperation::Resize ? DragKind::Resize
+	                                                       : DragKind::Unknown;
 	this->drag.zoomed = IsZoomed(window->hwnd()) != FALSE;
 	this->drag.frame = currentFrame(window->hwnd());
 	this->drag.cursor = cursorPos();
+	this->drag.startDpi = frameDpi(this->tracker, this->drag.frame, window->screen());
 	this->drag.threshold = QSize(GetSystemMetrics(SM_CXDRAG), GetSystemMetrics(SM_CYDRAG));
 	// Native and Super drags own geometry until their end notification. The
 	// end policy moves split edges for a resize or commits the drop plan for
@@ -2841,20 +2919,115 @@ void TilingManager::onMoveSizeStarted(TrackedWindow* window, [[maybe_unused]] bo
 	this->supersedePlacement(iter->second);
 }
 
+// Native move-size events do not say whether the user grabbed the caption or
+// a border. Size changes are therefore only evidence, not a verdict: a DPI
+// boundary can rescale every edge of a move, and Aero Snap can reshape one.
+// Positive resize evidence is the grabbed edge moving while its opposite edge
+// stays anchored. Starting inside the border hit area identifies that edge but
+// is not itself a verdict. Caption movement, cursor-following translation and
+// DPI-invariant logical size are the corresponding move evidence.
+TilingManager::DragKind TilingManager::classifyNativeDrag(
+    const Drag& drag, const QRect& frame, const QPoint& cursor, qreal currentDpi
+) {
+	if (frame == drag.frame) return DragKind::Unknown;
+	if (drag.zoomed) return DragKind::Move;
+
+	auto widthChanged = qAbs(frame.width() - drag.frame.width()) > EDGE_TOLERANCE;
+	auto heightChanged = qAbs(frame.height() - drag.frame.height()) > EDGE_TOLERANCE;
+	if (!widthChanged && !heightChanged) {
+		auto horizontalTranslation = axisTranslationEvidence(
+		    drag.frame.left(), rightOf(drag.frame), frame.left(), rightOf(frame)
+		);
+		auto verticalTranslation = axisTranslationEvidence(
+		    drag.frame.top(), bottomOf(drag.frame), frame.top(), bottomOf(frame)
+		);
+		return horizontalTranslation || verticalTranslation ? DragKind::Move : DragKind::Unknown;
+	}
+
+	auto startDpi = drag.startDpi > 0.0 ? drag.startDpi : 1.0;
+	currentDpi = currentDpi > 0.0 ? currentDpi : 1.0;
+	auto startMargin = resizeHitMargin(startDpi);
+	auto margin = resizeHitMargin(qMax(startDpi, currentDpi));
+	auto hit = resizeHitEdges(drag.frame, drag.cursor, startMargin);
+	auto captionStart = drag.frame.contains(drag.cursor) && !hit.any()
+	                 && drag.cursor.y() < drag.frame.top() + qRound(32 * startDpi);
+
+	AxisResize horizontalResize;
+	if (widthChanged) {
+		horizontalResize = axisResizeEvidence(
+		    drag.frame.left(),
+		    rightOf(drag.frame),
+		    frame.left(),
+		    rightOf(frame),
+		    drag.cursor.x(),
+		    cursor.x(),
+		    margin
+		);
+	}
+	AxisResize verticalResize;
+	if (heightChanged) {
+		verticalResize = axisResizeEvidence(
+		    drag.frame.top(),
+		    bottomOf(drag.frame),
+		    frame.top(),
+		    bottomOf(frame),
+		    drag.cursor.y(),
+		    cursor.y(),
+		    margin
+		);
+	}
+	auto anyResize = horizontalResize.any || verticalResize.any;
+	auto grabbedResize = (hit.left && horizontalResize.minEdge)
+	                  || (hit.right && horizontalResize.maxEdge)
+	                  || (hit.top && verticalResize.minEdge)
+	                  || (hit.bottom && verticalResize.maxEdge);
+	auto resizeEvidence = hit.any() ? grabbedResize : anyResize;
+
+	auto dpiChanged = qAbs(currentDpi - startDpi) > 0.01;
+	auto logicalWidthDelta = qAbs(frame.width() / currentDpi - drag.frame.width() / startDpi);
+	auto logicalHeightDelta = qAbs(frame.height() / currentDpi - drag.frame.height() / startDpi);
+	auto dpiInvariantMove = dpiChanged && logicalWidthDelta <= 2.0 && logicalHeightDelta <= 2.0;
+
+	auto cursorDelta = cursor - drag.cursor;
+	auto cursorMoved = qAbs(cursorDelta.x()) >= drag.threshold.width()
+	                || qAbs(cursorDelta.y()) >= drag.threshold.height();
+	auto translated = qAbs(frame.left() - drag.frame.left()) > EDGE_TOLERANCE
+	               || qAbs(frame.top() - drag.frame.top()) > EDGE_TOLERANCE;
+
+	auto grabX = (drag.cursor.x() - drag.frame.left()) / startDpi;
+	auto grabY = (drag.cursor.y() - drag.frame.top()) / startDpi;
+	auto expectedLeft = cursor.x() - grabX * currentDpi;
+	auto expectedTop = cursor.y() - grabY * currentDpi;
+	auto followsCursor = qAbs(frame.left() - expectedLeft) <= margin
+	                  && qAbs(frame.top() - expectedTop) <= margin;
+	auto leftMoved = qAbs(frame.left() - drag.frame.left()) > EDGE_TOLERANCE;
+	auto topMoved = qAbs(frame.top() - drag.frame.top()) > EDGE_TOLERANCE;
+	auto rightMoved = qAbs(rightOf(frame) - rightOf(drag.frame)) > EDGE_TOLERANCE;
+	auto bottomMoved = qAbs(bottomOf(frame) - bottomOf(drag.frame)) > EDGE_TOLERANCE;
+	auto allEdgesMoved = leftMoved && topMoved && rightMoved && bottomMoved;
+	auto cursorFollowingTranslation = followsCursor && allEdgesMoved;
+
+	if (dpiInvariantMove || cursorFollowingTranslation) return DragKind::Move;
+	if (resizeEvidence && !captionStart) return DragKind::Resize;
+	if (captionStart && cursorMoved && translated) return DragKind::Move;
+	if (resizeEvidence && !followsCursor) return DragKind::Resize;
+	if (followsCursor || allEdgesMoved) return DragKind::Move;
+	return DragKind::Unknown;
+}
+
 // Runs for every location change of the dragged window. Nothing here may
 // allocate while the cursor stays inside the plan's zone.
 void TilingManager::onDragMoved(TrackedWindow* window) {
 	if (window != this->dragging || this->drag.kind == DragKind::Resize || this->drag.cancelled) return;
 
+	auto cursor = cursorPos();
 	if (this->drag.kind == DragKind::Unknown) {
 		auto frame = currentFrame(window->hwnd());
 		if (frame == this->drag.frame) return;
-		auto resized = frame.size() != this->drag.frame.size() && !this->drag.zoomed;
-		this->drag.kind = resized ? DragKind::Resize : DragKind::Move;
-		if (resized) return;
+		auto dpi = frameDpi(this->tracker, frame, window->screen());
+		this->drag.kind = classifyNativeDrag(this->drag, frame, cursor, dpi);
+		if (this->drag.kind != DragKind::Move) return;
 	}
-
-	auto cursor = cursorPos();
 	if (!this->drag.active) {
 		auto moved = cursor - this->drag.cursor;
 		if (qAbs(moved.x()) < this->drag.threshold.width()
@@ -2994,9 +3167,17 @@ void TilingManager::onMoveSizeEnded(TrackedWindow* window) {
 
 	// A move follows its plan whatever Aero Snap did to the frame meanwhile.
 	// Without location events (window contents not shown while dragging) the
-	// kind is unknown; a frame that kept its size or moved every edge moved.
-	auto move = drag.kind == DragKind::Move
-	         || (drag.kind == DragKind::Unknown && (!resized || moved == 4));
+	// kind can still be unknown; infer it once from the final frame and cursor,
+	// then fall back to the geometry rule. A shown preview always wins over
+	// late geometry so the release is the drop the user saw.
+	auto releaseCursor = cursorPos();
+	auto kind = drag.kind;
+	if (kind == DragKind::Unknown) {
+		auto dpi = frameDpi(this->tracker, frame, window->screen());
+		kind = classifyNativeDrag(drag, frame, releaseCursor, dpi);
+	}
+	auto move = drag.active || kind == DragKind::Move
+	         || (kind == DragKind::Unknown && (!resized || moved == 4));
 	if (move) {
 		// The release commits the drop the preview shows, re-planned from the
 		// current tree at the cursor sample it was planned from: the end event
@@ -3010,7 +3191,7 @@ void TilingManager::onMoveSizeEnded(TrackedWindow* window) {
 			auto fresh = this->planDrop(m, drag.plan.cursor, &drag.plan);
 			if (fresh.sameDrop(drag.plan)) plan = fresh;
 		} else if (!drag.shown && !drag.invalidated) {
-			plan = this->planDrop(m, cursorPos(), nullptr);
+			plan = this->planDrop(m, releaseCursor, nullptr);
 		}
 		this->commitDrop(m, plan);
 		return;

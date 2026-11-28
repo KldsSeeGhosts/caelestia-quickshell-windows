@@ -19,6 +19,7 @@
 #include "../desktop_index.hpp"
 #include "../focus_monitor.hpp"
 #include "../fullscreen_geometry.hpp"
+#include "../move_size_operation.hpp"
 #include "../window_style_snapshot.hpp"
 
 // Redirect at the translation-unit boundary, including calls from constructor rescue.
@@ -558,7 +559,7 @@ signals:
 	void windowRemoved(TrackedWindow*);
 	void activeWindowChanged();
 	void foregroundEvent(HWND hwnd, quint32 time, quint64 sequence);
-	void moveSizeStarted(TrackedWindow*, bool super);
+	void moveSizeStarted(TrackedWindow*, MoveSizeOperation operation);
 	void moveSizeEnded(TrackedWindow*);
 	void movingLocationChanged(TrackedWindow*);
 	void tilingActiveChanged();
