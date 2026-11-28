@@ -2842,6 +2842,15 @@ bool axisResizeEvidence(
 	return tracks || atEdge;
 }
 
+// Opposite edges moving the same way translate the window even when rounding
+// changes its size by a pixel or two.
+bool axisTranslationEvidence(int startMin, int startMax, int currentMin, int currentMax) {
+	auto minDelta = currentMin - startMin;
+	auto maxDelta = currentMax - startMax;
+	if (qAbs(minDelta) <= EDGE_TOLERANCE || qAbs(maxDelta) <= EDGE_TOLERANCE) return false;
+	return (minDelta > 0) == (maxDelta > 0);
+}
+
 } // namespace
 
 QString TilingManager::dragMode() const {
@@ -2906,7 +2915,15 @@ TilingManager::DragKind TilingManager::classifyNativeDrag(
 
 	auto widthChanged = qAbs(frame.width() - drag.frame.width()) > EDGE_TOLERANCE;
 	auto heightChanged = qAbs(frame.height() - drag.frame.height()) > EDGE_TOLERANCE;
-	if (!widthChanged && !heightChanged) return DragKind::Move;
+	if (!widthChanged && !heightChanged) {
+		auto horizontalTranslation = axisTranslationEvidence(
+		    drag.frame.left(), rightOf(drag.frame), frame.left(), rightOf(frame)
+		);
+		auto verticalTranslation = axisTranslationEvidence(
+		    drag.frame.top(), bottomOf(drag.frame), frame.top(), bottomOf(frame)
+		);
+		return horizontalTranslation || verticalTranslation ? DragKind::Move : DragKind::Unknown;
+	}
 
 	auto startDpi = drag.startDpi > 0.0 ? drag.startDpi : 1.0;
 	currentDpi = currentDpi > 0.0 ? currentDpi : 1.0;

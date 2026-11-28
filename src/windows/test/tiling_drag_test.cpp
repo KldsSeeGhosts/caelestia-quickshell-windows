@@ -962,6 +962,36 @@ private slots:
 		QVERIFY(box(b).left() > boxA.right());
 	}
 
+	// A coalesced 1 px border update is not a move. The resize stays undecided
+	// until the grabbed edge moves far enough to be positive evidence.
+	void subToleranceBorderResizeDoesNotLockMove() {
+		auto* a = add(1);
+		auto* b = add(2);
+		enable();
+		const auto boxA = box(a);
+		QSignalSpy changed(manager, &TilingManager::dragChanged);
+		auto& native = fakeWindow(a->hwnd());
+		const auto grab = QPoint(native.frame.left() + native.frame.width() - 1, native.frame.center().y());
+		beginOperation(a, MoveSizeOperation::Inferred, grab);
+
+		native.frame.setWidth(native.frame.width() + 1);
+		fakeDesktop.cursor = grab + QPoint(1, 0);
+		emit WindowTracker::instance()->movingLocationChanged(a);
+		QCOMPARE(manager->drag.kind, TilingManager::DragKind::Unknown);
+		QVERIFY(!manager->dragActive());
+
+		native.frame.setWidth(native.frame.width() + 99);
+		fakeDesktop.cursor = grab + QPoint(100, 0);
+		emit WindowTracker::instance()->movingLocationChanged(a);
+		QCOMPARE(manager->drag.kind, TilingManager::DragKind::Resize);
+		QVERIFY(!manager->dragActive());
+		finish(a);
+		QCOMPARE(changed.count(), 0);
+		QCOMPARE(box(a).left(), boxA.left());
+		QVERIFY(box(a).width() > boxA.width() + 50);
+		QVERIFY(box(b).left() > boxA.right());
+	}
+
 	void noPlanWithoutMotion_data() {
 		QTest::addColumn<bool>("escape");
 		QTest::newRow("click") << false;
