@@ -2,6 +2,7 @@
 
 #include <qt_windows.h>
 
+#include <functional>
 #include <optional>
 #include <string>
 #include <utility>
@@ -146,6 +147,10 @@ struct LaunchCommand {
 );
 
 namespace detail {
+
+#ifdef QS_TEST
+void setValidateElevatedTargetHookForTest(const std::function<void()>& hook);
+#endif
 
 enum class IsolatedProcessOutcome : quint8 {
 	Exited,

@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <cwchar>
+#include <functional>
 
 #include <qcoreapplication.h>
 #include <qdir.h>
@@ -1099,6 +1100,7 @@ LaunchResult shellExecuteTargetWithin(
 		if (const auto error = validateElevatedTarget(target); error != ERROR_SUCCESS) {
 			return detail::launchResultForError(error);
 		}
+		if (deadline.expired()) return {.status = LaunchStatus::TimedOut, .error = ERROR_TIMEOUT};
 		if (deadline.executionContext() == LaunchExecutionContext::GeneralWorker) {
 			return {.status = LaunchStatus::ElevationRequired, .error = ERROR_ELEVATION_REQUIRED};
 		}
@@ -1168,10 +1170,27 @@ bool canUseAutomaticElevation(const LaunchCommand& command, DWORD processError) 
 	return processError == ERROR_ELEVATION_REQUIRED && canElevateParsedCommand(command);
 }
 
+#ifdef QS_TEST
+namespace {
+std::function<void()> validateElevatedTargetHookForTest;
+}
+
+namespace detail {
+void setValidateElevatedTargetHookForTest(const std::function<void()>& hook) {
+	validateElevatedTargetHookForTest = hook;
+}
+} // namespace detail
+#endif
+
 DWORD validateElevatedTarget(const QString& target) {
 	if (target.isEmpty()) return ERROR_FILE_NOT_FOUND;
-	if (target.contains(QChar::Null) || QFileInfo(target).isDir()) return ERROR_INVALID_PARAMETER;
-	return ERROR_SUCCESS;
+	if (target.contains(QChar::Null)) return ERROR_INVALID_PARAMETER;
+
+	const auto isDirectory = QFileInfo(target).isDir();
+#ifdef QS_TEST
+	if (validateElevatedTargetHookForTest) validateElevatedTargetHookForTest();
+#endif
+	return isDirectory ? ERROR_INVALID_PARAMETER : ERROR_SUCCESS;
 }
 
 bool canElevateParsedCommand(const LaunchCommand& command) {

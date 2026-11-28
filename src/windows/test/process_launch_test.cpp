@@ -6,6 +6,7 @@
 #include <qdir.h>
 #include <qfile.h>
 #include <qprocess.h>
+#include <qscopeguard.h>
 #include <qstringlist.h>
 #include <qtemporarydir.h>
 #include <qtest.h>
@@ -729,6 +730,32 @@ private slots:
 		);
 		QCOMPARE(caller.status, LaunchStatus::Failed);
 		QCOMPARE(caller.error, DWORD(ERROR_FILE_NOT_FOUND));
+	}
+
+	void runasDeadlineIsRecheckedAfterTargetValidation() {
+		using namespace qs::windows::process;
+		QTemporaryDir root;
+		QVERIFY(root.isValid());
+		const auto missingExe = QDir::toNativeSeparators(root.filePath(QStringLiteral("missing-fixture.exe")));
+		const auto deadline = qs::windows::LaunchDeadline::afterMilliseconds(100)
+		    .forExecutionContext(qs::windows::LaunchExecutionContext::ElevationWorker);
+
+		detail::setValidateElevatedTargetHookForTest([deadline] {
+			while (!deadline.expired()) Sleep(1);
+		});
+		const auto resetHook = qScopeGuard([] { detail::setValidateElevatedTargetHookForTest({}); });
+		const auto result = shellExecuteTargetWithin(
+		    missingExe,
+		    {},
+		    {},
+		    QStringLiteral("runas"),
+		    nullptr,
+		    false,
+		    false,
+		    deadline
+		);
+		QCOMPARE(result.status, LaunchStatus::TimedOut);
+		QCOMPARE(result.error, DWORD(ERROR_TIMEOUT));
 	}
 
 	void fileLocationSelectionHonorsAnExpiredDeadline() {

@@ -59,6 +59,8 @@ foreach(source IN LISTS QS_SHARED_TEST_SOURCES)
 	# executable-local. Never reuse these archives in a production target.
 	if(source MATCHES "^(native_desktop_accessor|virtual_desktops|desktop_host|system/network)$")
 		target_compile_definitions(${library} PRIVATE QS_TEST)
+	elseif(source STREQUAL "process_launch")
+		target_compile_definitions(${library} PRIVATE QS_TEST)
 	elseif(source STREQUAL "tiling")
 		target_compile_definitions(${library} PRIVATE QS_TILING_FAKE_DESKTOP)
 	elseif(source STREQUAL "util")
@@ -424,7 +426,7 @@ qs_add_portable_suite(process_launch
 	${QS_WINDOWS_SRC}/process_launch.cpp
 	${QS_WINDOWS_SRC}/launch_request.cpp
 )
-target_compile_definitions(qs_suite_process_launch PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+target_compile_definitions(qs_suite_process_launch PRIVATE QS_TEST NOMINMAX WIN32_LEAN_AND_MEAN)
 target_include_directories(qs_suite_process_launch PRIVATE ${QS_WINDOWS_SRC})
 target_link_libraries(qs_suite_process_launch PRIVATE Qt6::Core Qt6::Test ole32 oleaut32 shell32)
 
