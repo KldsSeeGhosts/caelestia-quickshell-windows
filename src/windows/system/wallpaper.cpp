@@ -276,18 +276,18 @@ bool parseHexColor(const QString& hex, QColor& out) {
 }
 
 void openUri(const wchar_t* uri) {
-	runLauncher([uri = std::wstring(uri)] {
-		auto result = reinterpret_cast<INT_PTR>( // NOLINT
-		    ShellExecuteW(nullptr, L"open", uri.c_str(), nullptr, nullptr, SW_SHOWNORMAL)
+	const auto target = QString::fromWCharArray(uri);
+	runLauncher([target](const LaunchDeadline& deadline) {
+		const auto result = process::shellExecuteTargetWithin(
+		    target, {}, {}, QStringLiteral("open"), nullptr, false, true, deadline
 		);
-
-		if (result <= 32) {
+		if (!result.started()) {
 			qCWarning(logWallpaper) << "Could not open"
-			                        << qs::windows::logPath(QString::fromStdWString(uri)) << ":"
-			                        << result;
+			                        << qs::windows::logPath(target) << ":" << result.error;
 		}
-	});
+	}, launchRequestKey(QStringLiteral("shell-open"), target));
 }
+
 
 struct LockScreenResult {
 	bool ok = false;

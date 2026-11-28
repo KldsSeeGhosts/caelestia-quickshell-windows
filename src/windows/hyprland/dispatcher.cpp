@@ -98,8 +98,8 @@ WORD arrowKey(const QString& direction) {
 	return 0;
 }
 
-void launchCommandLine(const QString& line) {
-	const auto result = qs::windows::process::launchCommand(line);
+void launchCommandLine(const QString& line, const qs::windows::LaunchDeadline& deadline) {
+	const auto result = qs::windows::process::launchCommandWithin(line, {}, nullptr, deadline);
 	if (!result.started() && result.status != qs::windows::process::LaunchStatus::Cancelled) {
 		qCWarning(logDispatch) << "exec failed for" << qs::windows::logId(line) << "error"
 		                       << result.error;
@@ -1191,7 +1191,10 @@ void Dispatcher::exec(const QString& command) {
 		line.replace("%focused_window%", QString::number(active == nullptr ? 0 : active->pid()));
 	}
 
-	qs::windows::runLauncher([line]() { launchCommandLine(line); });
+	qs::windows::runLauncher(
+	    [line](const qs::windows::LaunchDeadline& deadline) { launchCommandLine(line, deadline); },
+	    qs::windows::launchRequestKey(QStringLiteral("command"), line)
+	);
 }
 
 void Dispatcher::unknown(const QString& what) {

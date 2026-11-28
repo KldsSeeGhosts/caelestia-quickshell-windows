@@ -31,7 +31,7 @@ find_program(QS_SDK_MT NAMES mt.exe
 # it cannot pull unrelated platform implementations across a fake boundary.
 set(QS_SHARED_TEST_SOURCES
 	../core/redact ../core/model ../core/qmlscreen ../core/instanceinfo
-	activation_policy window_selectors transition_trace input_timing util screen_identity process_launch
+	activation_policy window_selectors transition_trace input_timing util screen_identity process_launch launch_request
 	tiling_scope tiling_layout tiling_persistence system_surface fullscreen_occluders
 	layer_rules panel_effects panel_animation startup input_settle
 	capture_device capture_format capture_texture
@@ -69,6 +69,10 @@ foreach(source IN LISTS QS_SHARED_TEST_SOURCES)
 	set_property(GLOBAL APPEND PROPERTY QS_SHARED_TEST_PATHS "${path}")
 	set_property(GLOBAL APPEND PROPERTY QS_SHARED_TEST_LIBRARIES "${library}")
 endforeach()
+# runLauncher is a compatibility facade over the bounded scheduler. Keep that
+# dependency transitive for every native fixture that links fixture_util.
+target_link_libraries(fixture_util PUBLIC fixture_launch_request)
+target_link_libraries(fixture_launch_request PRIVATE ole32)
 
 function(qs_add_test_executable target)
 	get_property(paths GLOBAL PROPERTY QS_SHARED_TEST_PATHS)
@@ -418,10 +422,25 @@ target_link_libraries(qs_suite_dispatcher PRIVATE Qt6::Core Qt6::Test)
 qs_add_portable_suite(process_launch
 	process_launch_test.cpp
 	${QS_WINDOWS_SRC}/process_launch.cpp
+	${QS_WINDOWS_SRC}/launch_request.cpp
 )
 target_compile_definitions(qs_suite_process_launch PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
 target_include_directories(qs_suite_process_launch PRIVATE ${QS_WINDOWS_SRC})
 target_link_libraries(qs_suite_process_launch PRIVATE Qt6::Core Qt6::Test ole32 oleaut32 shell32)
+
+# Launch admission, duplicate refusal, queue expiry and helper replacement use
+# blocked in-process gates plus copies of this fixture as controlled child
+# processes. They never call Explorer or ShellExecute.
+qs_add_portable_suite(launch_request
+	launch_request_test.cpp
+	${QS_WINDOWS_SRC}/launch_request.cpp
+	${QS_WINDOWS_SRC}/process_launch.cpp
+)
+target_compile_definitions(qs_suite_launch_request PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+target_include_directories(qs_suite_launch_request PRIVATE ${QS_WINDOWS_SRC})
+target_link_libraries(qs_suite_launch_request PRIVATE
+	Qt6::Core Qt6::Test ole32 oleaut32 shell32 windowsapp runtimeobject
+)
 
 qs_add_portable_suite(app_actions
 	app_actions_test.cpp
@@ -863,6 +882,7 @@ qs_add_test_executable(mpris_app_identity_test
 	mpris_app_identity_test.cpp
 	${QS_WINDOWS_SRC}/desktopentry_backend.cpp
 	${QS_WINDOWS_SRC}/process_launch.cpp
+	${QS_WINDOWS_SRC}/launch_request.cpp
 	${QS_WINDOWS_SRC}/../core/redact.cpp
 	${QS_WINDOWS_SRC}/services/mpris/app_identity.cpp
 )
@@ -1393,6 +1413,7 @@ add_test(NAME clipboard_writer COMMAND portable_clipboard --suite clipboard_writ
 set_tests_properties(clipboard_capture clipboard_writer PROPERTIES
 	RESOURCE_LOCK clipboard-fixture-data)
 
+qs_add_portable_runner(portable_launch_request SUITES launch_request)
 qs_add_portable_runner(portable_app_actions SUITES app_actions)
 qs_add_portable_runner(portable_dispatch_refusal SUITES dispatch_refusal)
 qs_add_portable_runner(portable_hyprland_qml SUITES hyprland_qml)
@@ -1456,7 +1477,7 @@ set(QS_TESTS_PORTABLE
 	panel_topmost panel_focus_style power_profiles brightness_route display_identity
 	equalizer_apo window_action
 	native_desktop_recovery pw_session_worker idle_request launcher_exit input_settle
-	super_drag_wait process_image_name explorer_hang_hardening process_launch
+	super_drag_wait process_image_name explorer_hang_hardening process_launch launch_request
 	network_wifi_route runtime_paths lazyloader app_actions dispatch_refusal hyprland_qml
 	fullscreen_ownership display_transaction clipboard_capture clipboard_writer capture_dimensions
 	erm625_native_desktop_facade network_wifi_identity capture_affinity window_stack

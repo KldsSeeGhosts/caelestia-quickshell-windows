@@ -19,6 +19,7 @@ qt_add_library(quickshell-windows STATIC
 	input_settle.cpp
 	hotkeys.cpp
 	process_launch.cpp
+	launch_request.cpp
 	focus_grab.cpp
 	accessor_state.hpp
 	virtual_desktops.cpp

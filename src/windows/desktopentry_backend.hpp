@@ -8,6 +8,7 @@
 #include <qvector.h>
 
 #include "../core/desktopentry.hpp"
+#include "process_launch.hpp"
 
 namespace qs::windows {
 
@@ -44,6 +45,12 @@ public:
 	    const QString& token,
 	    const QString& workingDirectory = QString(),
 	    const QString& arguments = QString()
+	);
+	static process::LaunchResult launchSyncWithin(
+	    const QString& token,
+	    const QString& workingDirectory,
+	    const QString& arguments,
+	    const LaunchDeadline& deadline
 	);
 	static DesktopEntryAliasMaps buildAliasMaps(const QList<DesktopEntryAliasCandidate>& entries);
 

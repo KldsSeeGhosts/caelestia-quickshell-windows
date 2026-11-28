@@ -357,70 +357,38 @@ QList<ParsedDesktopEntryData> WindowsDesktopEntryBackend::scan() {
 
 namespace {
 
-DWORD launchToken(
+process::LaunchResult launchToken(
     const QString& token,
     const QString& workingDirectory,
-    const QString& arguments = QString()
+    const QString& arguments,
+    const LaunchDeadline& deadline
 ) {
-	if (token.isEmpty()) return ERROR_FILE_NOT_FOUND;
+	if (token.isEmpty()) return process::detail::launchResultForError(ERROR_FILE_NOT_FOUND);
 
-	auto com = ComApartment(COINIT_APARTMENTTHREADED);
 	const auto shellPath = APPS_FOLDER_PREFIX + token;
-
-	const auto error = sys::detail::launchAppsFolderTokenWithFallback(
-	    token,
-	    workingDirectory,
+	// Explorer is the preferred parent for ordinary launches: its shell instance
+	// has the user's unmodified environment even when the shell process had to
+	// set Qt or config-specific variables for itself.
+	auto result = process::shellExecuteTargetWithin(
+	    shellPath,
 	    arguments,
-	    [&] {
-		    // Explorer is the preferred parent for ordinary launches: its shell instance
-		    // has the user's unmodified environment even when the shell process had to
-		    // set Qt or config-specific variables for itself.
-		    return process::shellExecuteTarget(
-		        shellPath,
-		        arguments,
-		        workingDirectory,
-		        QStringLiteral("open"),
-		        nullptr,
-		        false,
-		        true
-		    );
-	    },
-	    [&] {
-		    ComPtr<IApplicationActivationManager> activationManager;
-		    auto hr = CoCreateInstance(
-		        CLSID_ApplicationActivationManager,
-		        nullptr,
-		        CLSCTX_INPROC_SERVER,
-		        IID_PPV_ARGS(&activationManager)
-		    );
-
-		    if (SUCCEEDED(hr)) {
-			    DWORD pid = 0;
-			    const auto wtoken = token.toStdWString();
-			    const auto wargs = arguments.toStdWString();
-			    hr = activationManager->ActivateApplication(
-			        wtoken.c_str(),
-			        arguments.isEmpty() ? nullptr : wargs.c_str(),
-			        AO_NONE,
-			        &pid
-			    );
-			    if (SUCCEEDED(hr)) return true;
-
-			    qCDebug(logAppsFolder) << "ActivateApplication failed for"
-			                           << qs::windows::logId(token) << ":" << Qt::hex << hr;
-		    } else {
-			    qCDebug(logAppsFolder) << "CoCreateInstance(ApplicationActivationManager) failed:"
-			                           << Qt::hex << hr;
-		    }
-		    return false;
-	    }
+	    workingDirectory,
+	    QStringLiteral("open"),
+	    nullptr,
+	    false,
+	    true,
+	    deadline
 	);
-
-	if (error != ERROR_SUCCESS) {
-		qCWarning(logAppsFolder) << "Could not launch" << qs::windows::logId(token)
-		                         << ": shell error" << error;
+	if (result.status == process::LaunchStatus::Failed && result.error != ERROR_INVALID_PARAMETER) {
+		const auto activation = process::activateApplicationToken(token, arguments, deadline);
+		if (activation.status != process::LaunchStatus::Failed) result = activation;
 	}
-	return error;
+
+	if (!result.started()) {
+		qCWarning(logAppsFolder) << "Could not launch" << qs::windows::logId(token)
+		                         << ": shell error" << result.error;
+	}
+	return result;
 }
 
 } // namespace
@@ -442,18 +410,36 @@ unsigned long WindowsDesktopEntryBackend::launchSync(
     const QString& workingDirectory,
     const QString& arguments
 ) {
-	return launchToken(token, workingDirectory, arguments);
+	return launchToken(
+	    token,
+	    workingDirectory,
+	    arguments,
+	    LaunchDeadline::afterMilliseconds(LAUNCH_REQUEST_TIMEOUT_MS)
+	).error;
+}
+
+process::LaunchResult WindowsDesktopEntryBackend::launchSyncWithin(
+    const QString& token,
+    const QString& workingDirectory,
+    const QString& arguments,
+    const LaunchDeadline& deadline
+) {
+	return launchToken(token, workingDirectory, arguments, deadline);
 }
 
 void WindowsDesktopEntryBackend::launch(const QString& token, const QString& workingDirectory) {
 	if (token.isEmpty()) return;
 
-	// Activation and ShellExecuteExW can block for as long as the shell or the
-	// launched app decides. ~QCoreApplication waits for the global thread pool
-	// without a bound, so one stuck launch there kept qs.exe alive after quit
-	// and failed the update that stopped it. runLauncher's pool is never
-	// waited for at exit.
-	runLauncher([token, workingDirectory]() { launchToken(token, workingDirectory); });
+	// The request queue is bounded and deduplicated. The worker never performs
+	// Explorer, shell or packaged-app activation in-process; those operations run
+	// in replaceable helper processes controlled by the same request deadline.
+	const auto admission = submitLaunchRequest(
+	    launchRequestKey(QStringLiteral("appsfolder"), token, QString(), workingDirectory),
+	    [token, workingDirectory](const LaunchDeadline& deadline) {
+		    return launchToken(token, workingDirectory, QString(), deadline);
+	    }
+	);
+	(void)admission;
 }
 
 } // namespace qs::windows

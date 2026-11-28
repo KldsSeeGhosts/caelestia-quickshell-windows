@@ -1426,11 +1426,12 @@ void HotkeyManager::runExec(const Bind& bind) const {
 		commands.append(command);
 	}
 
-	runLauncher([commands, argument = bind.argument, elevate = bind.elevate]() {
+	runLauncher([commands, argument = bind.argument, elevate = bind.elevate](const LaunchDeadline& deadline) {
 		auto lastError = DWORD(ERROR_SUCCESS);
 		for (const auto& command: commands) {
-			const auto result = elevate ? process::launchElevatedCommand(command)
-			                            : process::launchCommand(command);
+			const auto result = elevate
+			    ? process::launchElevatedCommandWithin(command, {}, nullptr, deadline)
+			    : process::launchCommandWithin(command, {}, nullptr, deadline);
 			if (!shouldTryNextAlternative(result.status)) return;
 			lastError = result.error;
 		}

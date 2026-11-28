@@ -827,6 +827,26 @@ QString actionStatus(AppActions::ActionResult result) {
 	Q_UNREACHABLE_RETURN(QString());
 }
 
+QString shellActionCompletionMessage(const LaunchCompletion& completion) {
+	if (completion.outcome == LaunchOutcome::TimedOut && completion.error == ERROR_TIMEOUT) {
+		return QStringLiteral("The launch request expired before it could start");
+	}
+	if (completion.outcome == LaunchOutcome::OutcomeUnknown && completion.error == ERROR_TIMEOUT) {
+		return QStringLiteral("Windows did not answer before the launch deadline; the app may already have started");
+	}
+	return windowsErrorString(completion.error);
+}
+
+QString shellActionRefusalMessage(const LaunchAdmission& admission) {
+	if (admission.refusal == LaunchAdmissionRefusal::Duplicate) {
+		return QStringLiteral("A launch for this target is already pending");
+	}
+	if (admission.refusal == LaunchAdmissionRefusal::QueueFull) {
+		return QStringLiteral("Too many launch requests are already pending");
+	}
+	return windowsErrorString(admission.error);
+}
+
 QVariantMap actionResultMap(AppActions::ActionResult result, DWORD error, const QString& message) {
 	return {
 	    {QStringLiteral("status"), actionStatus(result)},
@@ -913,8 +933,10 @@ void openLocation(const QString& id, const AppActionInfo& app) {
 }
 
 void openSettings(const QString& id, const QString& uri) {
-	runLauncher([id, uri]() {
-		const auto result = process::shellExecuteTarget(uri);
+	runLauncher([id, uri](const LaunchDeadline& deadline) {
+		const auto result = process::shellExecuteTargetWithin(
+		    uri, {}, {}, QStringLiteral("open"), nullptr, false, true, deadline
+		);
 		if (!result.started()) {
 			qCWarning(logAppActions) << "Could not open Settings for"
 			                         << qs::windows::logId(id) << ":" << result.error;
@@ -1111,34 +1133,48 @@ QVariantMap AppActions::launchShellAction(const QVariantMap& spec, QObject* pare
 
 	const auto directory = spec.value(QStringLiteral("workingDir")).toString();
 	if (verb == QStringLiteral("open")) {
-		const auto requestId = detail::nextShellActionRequestId();
-		// Explorer COM and the fallback helper can both block. The watcher is
-		// owned by AppActions, but the launcher task never captures AppActions.
-		auto promise = std::make_shared<QPromise<DWORD>>();
+		auto promise = std::make_shared<QPromise<LaunchCompletion>>();
 		promise->start();
-		auto* watcher = new QFutureWatcher<DWORD>(this);
-		connect(watcher, &QFutureWatcher<DWORD>::finished, this, [this, watcher, requestId] {
-			const auto error = watcher->result();
+		auto* watcher = new QFutureWatcher<LaunchCompletion>(this);
+		connect(watcher, &QFutureWatcher<LaunchCompletion>::finished, this, [this, watcher] {
+			const auto completion = watcher->result();
 			watcher->deleteLater();
-			const auto message = windowsErrorString(error);
+			const auto message = shellActionCompletionMessage(completion);
 			this->setLastError(message);
 			emit this->shellActionFinished(
-			    requestId, actionStatus(actionResultForError(error)), message
+			    completion.requestId, launchOutcomeName(completion.outcome), message
 			);
 		});
 		watcher->setFuture(promise->future());
-		runLauncher([target, aumid, arguments, directory, invokeIdList, promise] {
-			const auto error = !aumid.isEmpty()
-			    ? WindowsDesktopEntryBackend::launchSync(aumid, directory, arguments)
-			    : process::shellExecuteTarget(
-			          target, arguments, directory, QStringLiteral("open"), nullptr, invokeIdList
-			      ).error;
-			promise->addResult(error);
-			promise->finish();
-		});
+
+		const auto key = !aumid.isEmpty()
+		    ? launchRequestKey(QStringLiteral("appsfolder"), aumid, arguments, directory)
+		    : launchRequestKey(QStringLiteral("shell-open"), target, arguments, directory);
+		const auto admission = submitLaunchRequest(
+		    key,
+		    [target, aumid, arguments, directory, invokeIdList](const LaunchDeadline& deadline) {
+			    return !aumid.isEmpty()
+			        ? WindowsDesktopEntryBackend::launchSyncWithin(aumid, directory, arguments, deadline)
+			        : process::shellExecuteTargetWithin(
+			              target, arguments, directory, QStringLiteral("open"), nullptr, invokeIdList, true, deadline
+			          );
+		    },
+		    [promise](const LaunchCompletion& completion) {
+			    promise->addResult(completion);
+			    promise->finish();
+		    }
+		);
+		if (!admission.accepted) {
+			watcher->deleteLater();
+			const auto message = shellActionRefusalMessage(admission);
+			this->setLastError(message);
+			auto refused = actionResultMap(ActionResult::Refused, admission.error, message);
+			detail::addShellActionRequestId(refused, admission.requestId);
+			return refused;
+		}
 		this->setLastError({});
 		auto queued = actionResultMap(ActionResult::Queued, ERROR_SUCCESS, {});
-		detail::addShellActionRequestId(queued, requestId);
+		detail::addShellActionRequestId(queued, admission.requestId);
 		return queued;
 	}
 
@@ -1169,7 +1205,10 @@ bool AppActions::openFileLocation(const QString& entryId) {
 	auto app = this->details(entryId);
 	if (!app.canOpenLocation) return false;
 
-	runLauncher([id = entryId, app]() { openLocation(id, app); });
+	runLauncher(
+		[id = entryId, app](const LaunchDeadline&) { openLocation(id, app); },
+		launchRequestKey(QStringLiteral("open-location"), entryId)
+	);
 	return true;
 }
 

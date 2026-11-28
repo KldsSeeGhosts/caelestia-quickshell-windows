@@ -9,9 +9,34 @@
 #include "../system/network.hpp"
 #include "../system/network_connectivity.hpp"
 #include "../system/network_wifi.hpp"
+#include "../util.hpp"
 
 namespace qs::windows {
-void runLauncher(std::function<void()>) { qFatal("Unexpected settings launch in WLAN fixture"); }
+void runLauncher(qs::windows::LauncherTask, const QString&) { qFatal("Unexpected settings launch in WLAN fixture"); }
+
+QString launchRequestKey(
+    const QString& kind,
+    const QString& target,
+    const QString& arguments,
+    const QString& workingDirectory
+) {
+	return kind + u'\x1f' + target + u'\x1f' + arguments + u'\x1f' + workingDirectory;
+}
+
+namespace process {
+LaunchResult shellExecuteTargetWithin(
+    const QString&,
+    const QString&,
+    const QString&,
+    const QString&,
+    HWND,
+    bool,
+    bool,
+    const LaunchDeadline&
+) {
+	return detail::launchResultForError(ERROR_NOT_SUPPORTED);
+}
+} // namespace process
 }
 
 namespace qs::windows::sys {

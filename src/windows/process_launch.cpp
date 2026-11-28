@@ -36,6 +36,9 @@ constexpr DWORD IO_REPARSE_TAG_APPEXECLINK = 0x8000001BL;
 #endif
 
 constexpr auto SHELL_OPEN_HELPER_ARG = "--internal-windows-shell-open";
+constexpr auto EXPLORER_OPEN_HELPER_ARG = "--internal-windows-explorer-open";
+constexpr auto ACTIVATE_TOKEN_HELPER_ARG = "--internal-windows-activate-token";
+constexpr DWORD HELPER_REAP_TIMEOUT_MS = 1000;
 
 bool looksLikePath(QStringView program) {
 	return program.contains(u'/') || program.contains(u'\\')
@@ -374,58 +377,95 @@ LaunchResult shellExecuteExTarget(
 	return result;
 }
 
+DWORD errorForHresult(HRESULT hr) {
+	if (SUCCEEDED(hr)) return ERROR_SUCCESS;
+	if (HRESULT_FACILITY(hr) == FACILITY_WIN32) return static_cast<DWORD>(HRESULT_CODE(hr));
+	return ERROR_GEN_FAILURE;
+}
+
+template <typename Interpret>
+LaunchResult isolatedLaunchResult(
+    const detail::IsolatedProcessResult& isolated,
+    Interpret&& interpret
+) {
+	switch (isolated.outcome) {
+	case detail::IsolatedProcessOutcome::NotStarted:
+		return {.status = LaunchStatus::TimedOut, .error = ERROR_TIMEOUT};
+	case detail::IsolatedProcessOutcome::TimedOut:
+		return {.status = LaunchStatus::Indeterminate, .error = ERROR_TIMEOUT};
+	case detail::IsolatedProcessOutcome::Failed:
+		return detail::launchResultForError(isolated.error);
+	case detail::IsolatedProcessOutcome::Exited:
+		return interpret(isolated.exitCode);
+	}
+	return detail::launchResultForError(ERROR_GEN_FAILURE);
+}
+
+HRESULT activateApplicationTokenInProcess(const QString& token, const QString& arguments) {
+	ComPtr<IApplicationActivationManager> activationManager;
+	auto hr = CoCreateInstance(
+	    CLSID_ApplicationActivationManager,
+	    nullptr,
+	    CLSCTX_INPROC_SERVER,
+	    IID_PPV_ARGS(&activationManager)
+	);
+	if (FAILED(hr)) return hr;
+
+	DWORD pid = 0;
+	const auto wtoken = token.toStdWString();
+	const auto warguments = arguments.toStdWString();
+	return activationManager->ActivateApplication(
+	    wtoken.c_str(),
+	    arguments.isEmpty() ? nullptr : warguments.c_str(),
+	    AO_NONE,
+	    &pid
+	);
+}
+
+LaunchResult explorerResultForHresult(DWORD value) {
+	// Helper argument and COM initialization failures are ordinary positive
+	// Win32 codes, while Explorer's RPC result is a bit-cast HRESULT.
+	if (value != ERROR_SUCCESS && static_cast<int32_t>(value) > 0) {
+		return detail::launchResultForError(value);
+	}
+	const auto hr = static_cast<HRESULT>(value);
+	const auto mayHaveStarted = hr == RPC_E_SERVER_DIED || hr == RPC_E_DISCONNECTED
+	    || hr == RPC_E_CALL_CANCELED || hr == HRESULT_FROM_WIN32(RPC_S_CALL_FAILED);
+	if (mayHaveStarted) return {.status = LaunchStatus::Indeterminate, .error = ERROR_GEN_FAILURE};
+	if (FAILED(hr)) return detail::launchResultForError(errorForHresult(hr));
+	return {.status = LaunchStatus::Started, .error = ERROR_SUCCESS, .usedExplorer = true};
+}
+
 LaunchResult cleanShellExecute(
     const QString& target,
     const QString& arguments,
     const QString& workingDirectory,
     bool invokeIdList,
-    std::wstring& environment
+    std::wstring& environment,
+    const LaunchDeadline& deadline
 ) {
 	// ShellExecuteExW cannot take an environment block. Re-enter the same
-	// executable before CLI/GUI initialization, with no inherited handles.
+	// executable before CLI/GUI initialization, with no inherited handles, and
+	// terminate that replaceable helper when the request deadline expires.
 	const auto executable = QDir::toNativeSeparators(QCoreApplication::applicationFilePath());
 	if (executable.isEmpty()) return detail::launchResultForError(ERROR_FILE_NOT_FOUND);
-	const auto application = executable.toStdWString();
-	const auto helperDirectory = QDir::toNativeSeparators(QFileInfo(executable).absolutePath())
-	                                 .toStdWString();
-	auto commandLine = joinCommandLine(
+	const auto helperDirectory = QDir::toNativeSeparators(QFileInfo(executable).absolutePath());
+	const auto isolated = detail::runIsolatedLaunchProcess(
 	    executable,
 	    {QString::fromLatin1(SHELL_OPEN_HELPER_ARG),
 	     invokeIdList ? QStringLiteral("1") : QStringLiteral("0"),
 	     target,
 	     arguments,
-	     workingDirectory}
-	).toStdWString();
+	     workingDirectory},
+	    environment,
+	    deadline,
+	    helperDirectory
+	);
 
-	STARTUPINFOW startup {};
-	startup.cb = sizeof(startup);
-	PROCESS_INFORMATION process {};
-	if (!CreateProcessW(
-	        application.c_str(),
-	        commandLine.data(),
-	        nullptr,
-	        nullptr,
-	        FALSE,
-	        CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW,
-	        environment.data(),
-	        helperDirectory.c_str(),
-	        &startup,
-	        &process
-	    ))
-	{
-		return detail::launchResultForError(GetLastError());
-	}
-
-	CloseHandle(process.hThread);
-	DWORD error = ERROR_GEN_FAILURE;
-	if (WaitForSingleObject(process.hProcess, INFINITE) == WAIT_OBJECT_0) {
-		if (!GetExitCodeProcess(process.hProcess, &error)) error = GetLastError();
-	} else {
-		error = GetLastError();
-	}
-	CloseHandle(process.hProcess);
-	auto result = detail::launchResultForError(error);
-	result.usedShell = true;
+	auto result = isolatedLaunchResult(isolated, [](DWORD exitCode) {
+		return detail::launchResultForError(exitCode);
+	});
+	if (isolated.outcome != detail::IsolatedProcessOutcome::NotStarted) result.usedShell = true;
 	return result;
 }
 
@@ -493,46 +533,155 @@ QString defaultWorkingDirectory(const QString& workingDirectory) {
 	return workingDirectory.isEmpty() ? QDir::toNativeSeparators(QDir::homePath()) : workingDirectory;
 }
 
-LaunchResult explorerOpen(const QString& target, const QString& args, const QString& directory) {
-	auto mayHaveStarted = false;
-	const auto hr = explorerShellExecute(target, args, directory, mayHaveStarted);
-	if (mayHaveStarted) {
-		return {.status = LaunchStatus::Indeterminate, .error = ERROR_GEN_FAILURE};
-	}
-	if (FAILED(hr)) {
-		return detail::launchResultForError(
-		    hr == HRESULT_FROM_WIN32(ERROR_CANCELLED) ? ERROR_CANCELLED : ERROR_GEN_FAILURE
-		);
-	}
-	return {.status = LaunchStatus::Started, .error = ERROR_SUCCESS, .usedExplorer = true};
+LaunchResult explorerOpen(
+    const QString& target,
+    const QString& args,
+    const QString& directory,
+    const LaunchDeadline& deadline
+) {
+	const auto executable = QDir::toNativeSeparators(QCoreApplication::applicationFilePath());
+	if (executable.isEmpty()) return detail::launchResultForError(ERROR_FILE_NOT_FOUND);
+	auto environment = cleanEnvironmentBlock();
+	const auto helperDirectory = QDir::toNativeSeparators(QFileInfo(executable).absolutePath());
+	const auto isolated = detail::runIsolatedLaunchProcess(
+	    executable,
+	    {QString::fromLatin1(EXPLORER_OPEN_HELPER_ARG), target, args, directory},
+	    environment,
+	    deadline,
+	    helperDirectory
+	);
+	auto result = isolatedLaunchResult(isolated, explorerResultForHresult);
+	if (isolated.outcome != detail::IsolatedProcessOutcome::NotStarted) result.usedExplorer = true;
+	return result;
 }
 
 } // namespace
 
+namespace detail {
+
+IsolatedProcessResult runIsolatedLaunchProcess(
+    const QString& executable,
+    const QStringList& arguments,
+    std::wstring& environment,
+    const LaunchDeadline& deadline,
+    const QString& processWorkingDirectory
+) {
+	auto result = IsolatedProcessResult();
+	if (executable.isEmpty()) {
+		result.error = ERROR_FILE_NOT_FOUND;
+		return result;
+	}
+	if (deadline.expired()) {
+		result.outcome = IsolatedProcessOutcome::NotStarted;
+		result.error = ERROR_TIMEOUT;
+		return result;
+	}
+
+	const auto application = executable.toStdWString();
+	auto commandLineText = joinCommandLine(executable, arguments);
+	auto commandLine = commandLineText.toStdWString();
+	const auto directory = processWorkingDirectory.toStdWString();
+
+	STARTUPINFOW startup {};
+	startup.cb = sizeof(startup);
+	PROCESS_INFORMATION process {};
+	const auto created = CreateProcessW(
+	    application.c_str(),
+	    commandLine.data(),
+	    nullptr,
+	    nullptr,
+	    FALSE,
+	    CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW,
+	    environment.empty() ? nullptr : environment.data(),
+	    directory.empty() ? nullptr : directory.c_str(),
+	    &startup,
+	    &process
+	);
+	if (!created) {
+		result.error = GetLastError();
+		return result;
+	}
+
+	result.processId = process.dwProcessId;
+	CloseHandle(process.hThread);
+	const auto remaining = deadline.remainingMilliseconds();
+	const auto waitMs = static_cast<DWORD>(std::min<qint64>(remaining, 0xfffffffeLL));
+	const auto wait = WaitForSingleObject(process.hProcess, waitMs);
+	if (wait == WAIT_OBJECT_0) {
+		DWORD exitCode = ERROR_GEN_FAILURE;
+		if (GetExitCodeProcess(process.hProcess, &exitCode)) {
+			result.outcome = IsolatedProcessOutcome::Exited;
+			result.error = ERROR_SUCCESS;
+			result.exitCode = exitCode;
+		} else {
+			result.error = GetLastError();
+		}
+	} else if (wait == WAIT_TIMEOUT) {
+		result.outcome = IsolatedProcessOutcome::TimedOut;
+		result.error = ERROR_TIMEOUT;
+	} else {
+		result.error = GetLastError();
+	}
+
+	if (result.outcome != IsolatedProcessOutcome::Exited) {
+		TerminateProcess(process.hProcess, ERROR_TIMEOUT);
+		WaitForSingleObject(process.hProcess, HELPER_REAP_TIMEOUT_MS);
+	}
+	CloseHandle(process.hProcess);
+	return result;
+}
+
+} // namespace detail
+
 std::optional<DWORD> runShellOpenHelper(int argc, char** argv) {
-	if (argc < 2 || qstrcmp(argv[1], SHELL_OPEN_HELPER_ARG) != 0) return std::nullopt;
+	if (argc < 2) return std::nullopt;
+	const auto shellMode = qstrcmp(argv[1], SHELL_OPEN_HELPER_ARG) == 0;
+	const auto explorerMode = qstrcmp(argv[1], EXPLORER_OPEN_HELPER_ARG) == 0;
+	const auto activateMode = qstrcmp(argv[1], ACTIVATE_TOKEN_HELPER_ARG) == 0;
+	if (!shellMode && !explorerMode && !activateMode) return std::nullopt;
 
 	int count = 0;
 	auto* args = CommandLineToArgvW(GetCommandLineW(), &count);
 	if (args == nullptr) return ERROR_INVALID_PARAMETER;
-	if (count != 6 || (std::wcscmp(args[2], L"0") != 0 && std::wcscmp(args[2], L"1") != 0)
-	    || args[3][0] == L'\0')
-	{
-		LocalFree(args);
-		return ERROR_INVALID_PARAMETER;
-	}
 
-	const auto invokeIdList = args[2][0] == L'1';
-	const auto target = QString::fromWCharArray(args[3]);
-	const auto parameters = QString::fromWCharArray(args[4]);
-	const auto directory = QString::fromWCharArray(args[5]);
+	QString target;
+	QString parameters;
+	QString directory;
+	auto invokeIdList = false;
+	auto valid = false;
+	if (shellMode) {
+		valid = count == 6 && (std::wcscmp(args[2], L"0") == 0 || std::wcscmp(args[2], L"1") == 0)
+		    && args[3][0] != L'\0';
+		if (valid) {
+			invokeIdList = args[2][0] == L'1';
+			target = QString::fromWCharArray(args[3]);
+			parameters = QString::fromWCharArray(args[4]);
+			directory = QString::fromWCharArray(args[5]);
+		}
+	} else {
+		const auto expected = activateMode ? 4 : 5;
+		valid = count == expected && args[2][0] != L'\0';
+		if (valid) {
+			target = QString::fromWCharArray(args[2]);
+			parameters = QString::fromWCharArray(args[3]);
+			if (!activateMode) directory = QString::fromWCharArray(args[4]);
+		}
+	}
 	LocalFree(args);
+	if (!valid) return ERROR_INVALID_PARAMETER;
 
 	auto com = ComApartment(COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
 	if (FAILED(com.hr)) return ERROR_GEN_FAILURE;
-	return shellExecuteExTarget(
-	           target, parameters, directory, QStringLiteral("open"), nullptr, invokeIdList
-	).error;
+	if (shellMode) {
+		return shellExecuteExTarget(
+		    target, parameters, directory, QStringLiteral("open"), nullptr, invokeIdList
+		).error;
+	}
+	if (explorerMode) {
+		auto mayHaveStarted = false;
+		return static_cast<DWORD>(explorerShellExecute(target, parameters, directory, mayHaveStarted));
+	}
+	return static_cast<DWORD>(activateApplicationTokenInProcess(target, parameters));
 }
 
 QString quoteCommandArgument(const QString& argument) {
@@ -722,6 +871,34 @@ std::wstring cleanEnvironmentBlock() {
 	return block;
 }
 
+LaunchResult activateApplicationToken(
+    const QString& token,
+    const QString& arguments,
+    const LaunchDeadline& deadline
+) {
+	if (token.isEmpty()) return detail::launchResultForError(ERROR_FILE_NOT_FOUND);
+	if (token.contains(QChar::Null) || arguments.contains(QChar::Null)) {
+		return detail::launchResultForError(ERROR_INVALID_PARAMETER);
+	}
+	const auto executable = QDir::toNativeSeparators(QCoreApplication::applicationFilePath());
+	if (executable.isEmpty()) return detail::launchResultForError(ERROR_FILE_NOT_FOUND);
+	auto environment = cleanEnvironmentBlock();
+	const auto helperDirectory = QDir::toNativeSeparators(QFileInfo(executable).absolutePath());
+	const auto isolated = detail::runIsolatedLaunchProcess(
+	    executable,
+	    {QString::fromLatin1(ACTIVATE_TOKEN_HELPER_ARG), token, arguments},
+	    environment,
+	    deadline,
+	    helperDirectory
+	);
+	return isolatedLaunchResult(isolated, [](DWORD exitCode) {
+		if (exitCode != ERROR_SUCCESS && static_cast<int32_t>(exitCode) > 0) {
+			return detail::launchResultForError(exitCode);
+		}
+		return detail::launchResultForError(errorForHresult(static_cast<HRESULT>(exitCode)));
+	});
+}
+
 LaunchResult shellExecuteTarget(
     const QString& target,
     const QString& arguments,
@@ -730,6 +907,28 @@ LaunchResult shellExecuteTarget(
     HWND owner,
     bool invokeIdList,
     bool useExplorer
+) {
+	return shellExecuteTargetWithin(
+	    target,
+	    arguments,
+	    workingDirectory,
+	    verb,
+	    owner,
+	    invokeIdList,
+	    useExplorer,
+	    LaunchDeadline::afterMilliseconds(LAUNCH_REQUEST_TIMEOUT_MS)
+	);
+}
+
+LaunchResult shellExecuteTargetWithin(
+    const QString& target,
+    const QString& arguments,
+    const QString& workingDirectory,
+    const QString& verb,
+    HWND owner,
+    bool invokeIdList,
+    bool useExplorer,
+    const LaunchDeadline& deadline
 ) {
 	if (target.isEmpty()) {
 		return detail::launchResultForError(ERROR_FILE_NOT_FOUND);
@@ -743,31 +942,54 @@ LaunchResult shellExecuteTarget(
 	const auto directory = defaultWorkingDirectory(workingDirectory);
 	if (verb == QStringLiteral("open")) {
 		return detail::openWithFallback(
-		    [&] { return useExplorer ? explorerOpen(target, arguments, directory) : LaunchResult(); },
+		    [&] { return useExplorer ? explorerOpen(target, arguments, directory, deadline) : LaunchResult(); },
 		    [&](std::wstring environment) {
-			    return cleanShellExecute(target, arguments, directory, invokeIdList, environment);
+			    return cleanShellExecute(target, arguments, directory, invokeIdList, environment, deadline);
 		    }
 		);
 	}
 	if (verb == QStringLiteral("runas")) {
+		if (deadline.expired()) return {.status = LaunchStatus::TimedOut, .error = ERROR_TIMEOUT};
 		if (const auto error = validateElevatedTarget(target); error != ERROR_SUCCESS) {
 			return detail::launchResultForError(error);
 		}
+		// Runas intentionally stays synchronous so consent.exe keeps the caller's
+		// foreground owner. This path is not retried or hidden behind a worker.
 		return shellExecuteExTarget(target, arguments, directory, verb, owner, invokeIdList);
 	}
 	return detail::launchResultForError(ERROR_NOT_SUPPORTED);
 }
 
 LaunchResult launchCommand(const QString& command, const QString& workingDirectory, HWND owner) {
+	return launchCommandWithin(
+	    command,
+	    workingDirectory,
+	    owner,
+	    LaunchDeadline::afterMilliseconds(LAUNCH_REQUEST_TIMEOUT_MS)
+	);
+}
+
+LaunchResult launchCommandWithin(
+    const QString& command,
+    const QString& workingDirectory,
+    HWND owner,
+    const LaunchDeadline& deadline
+) {
 	const auto parsed = parseLaunchCommand(command);
 	if (parsed.error != ERROR_SUCCESS) return detail::launchResultForError(parsed.error);
+	if (deadline.expired()) return {.status = LaunchStatus::TimedOut, .error = ERROR_TIMEOUT};
 
 	const auto directory = defaultWorkingDirectory(workingDirectory);
 	const auto target = targetFor(parsed);
 	return detail::routeLaunchCommand(
 	    parsed,
-	    [&] { return explorerOpen(target, parsed.argumentTail, directory); },
+	    [&] { return explorerOpen(target, parsed.argumentTail, directory, deadline); },
 	    [&](bool allowAutomaticElevation, std::wstring& environment) {
+		    if (deadline.expired()) {
+			    return detail::ProcessRouteResult {
+			        .result = {.status = LaunchStatus::TimedOut, .error = ERROR_TIMEOUT},
+			    };
+		    }
 		    const auto result = createProcess(parsed, directory, environment);
 		    if (result.error != ERROR_ELEVATION_REQUIRED) {
 			    return detail::ProcessRouteResult {
@@ -781,13 +1003,13 @@ LaunchResult launchCommand(const QString& command, const QString& workingDirecto
 			    };
 		    }
 		    return detail::ProcessRouteResult {
-		        .result = shellExecuteTarget(
-		            target, parsed.argumentTail, directory, QStringLiteral("runas"), owner
+		        .result = shellExecuteTargetWithin(
+		            target, parsed.argumentTail, directory, QStringLiteral("runas"), owner, false, true, deadline
 		        ),
 		    };
 	    },
 	    [&](std::wstring& environment) {
-		    return cleanShellExecute(target, parsed.argumentTail, directory, false, environment);
+		    return cleanShellExecute(target, parsed.argumentTail, directory, false, environment, deadline);
 	    }
 	);
 }
@@ -848,15 +1070,33 @@ LaunchResult launchElevatedCommand(
     const QString& workingDirectory,
     HWND owner
 ) {
+	return launchElevatedCommandWithin(
+	    command,
+	    workingDirectory,
+	    owner,
+	    LaunchDeadline::afterMilliseconds(LAUNCH_REQUEST_TIMEOUT_MS)
+	);
+}
+
+LaunchResult launchElevatedCommandWithin(
+    const QString& command,
+    const QString& workingDirectory,
+    HWND owner,
+    const LaunchDeadline& deadline
+) {
 	const auto parsed = parseElevatedLaunchCommand(command);
 	if (parsed.error != ERROR_SUCCESS) return detail::launchResultForError(parsed.error);
+	if (deadline.expired()) return {.status = LaunchStatus::TimedOut, .error = ERROR_TIMEOUT};
 
-	return shellExecuteTarget(
+	return shellExecuteTargetWithin(
 	    targetFor(parsed),
 	    parsed.argumentTail,
 	    defaultWorkingDirectory(workingDirectory),
 	    QStringLiteral("runas"),
-	    owner
+	    owner,
+	    false,
+	    true,
+	    deadline
 	);
 }
 

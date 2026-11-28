@@ -10,7 +10,6 @@
 #include <qrect.h>
 #include <qscreen.h>
 #include <qscreen_platform.h>
-#include <qthreadpool.h>
 #include <qtypes.h>
 #include <qwindow.h>
 
@@ -156,19 +155,18 @@ DWORD windowsBuild() {
 	return build;
 }
 
-void runLauncher(std::function<void()> task) {
-	static auto* pool = [] {
-		auto* pool = new QThreadPool();
-		pool->setMaxThreadCount(2);
-		pool->setExpiryTimeout(30000);
-		return pool;
-	}();
-
-	pool->start([task = std::move(task)]() {
-		auto com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-		task();
-		if (SUCCEEDED(com)) CoUninitialize();
-	});
+void runLauncher(LauncherTask task, const QString& dedupeKey) {
+	const auto admission = submitLaunchRequest(
+	    dedupeKey,
+	    [task = std::move(task)](const LaunchDeadline& deadline) {
+		    task(deadline);
+		    return process::LaunchResult {
+		        .status = process::LaunchStatus::Started,
+		        .error = ERROR_SUCCESS,
+		    };
+	    }
+	);
+	(void)admission;
 }
 
 namespace {

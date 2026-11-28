@@ -102,9 +102,71 @@ unsigned long WindowsDesktopEntryBackend::launchSync(
 
 HWND hwndOf(const QWindow*) { return nullptr; }
 
-void runLauncher(std::function<void()>) {}
+void runLauncher(qs::windows::LauncherTask, const QString&) {}
+
+quint64 nextLaunchRequestId() {
+	static quint64 next = 1;
+	return next++;
+}
+
+QString launchOutcomeName(LaunchOutcome outcome) {
+	switch (outcome) {
+	case LaunchOutcome::Started: return QStringLiteral("started");
+	case LaunchOutcome::Refused: return QStringLiteral("refused");
+	case LaunchOutcome::Cancelled: return QStringLiteral("cancelled");
+	case LaunchOutcome::TimedOut: return QStringLiteral("timed_out");
+	case LaunchOutcome::OutcomeUnknown: return QStringLiteral("outcome_unknown");
+	}
+	return QStringLiteral("refused");
+}
+
+QString launchRequestKey(
+    const QString& kind,
+    const QString& target,
+    const QString& arguments,
+    const QString& workingDirectory
+) {
+	return kind + u'\x1f' + target + u'\x1f' + arguments + u'\x1f' + workingDirectory;
+}
+
+LaunchAdmission submitLaunchRequest(
+    const QString&,
+    LaunchOperation,
+    LaunchCompletionCallback,
+    qint64
+) {
+	return {
+	    .accepted = false,
+	    .requestId = nextLaunchRequestId(),
+	    .refusal = LaunchAdmissionRefusal::Invalid,
+	    .error = ERROR_NOT_SUPPORTED,
+	};
+}
+
+process::LaunchResult WindowsDesktopEntryBackend::launchSyncWithin(
+    const QString&,
+    const QString&,
+    const QString&,
+    const LaunchDeadline&
+) {
+	return process::detail::launchResultForError(ERROR_NOT_SUPPORTED);
+}
 
 namespace process {
+
+LaunchResult shellExecuteTargetWithin(
+    const QString& target,
+    const QString& arguments,
+    const QString& workingDirectory,
+    const QString& verb,
+    HWND owner,
+    bool invokeIdList,
+    bool useExplorer,
+    const LaunchDeadline&
+) {
+	return shellExecuteTarget(target, arguments, workingDirectory, verb, owner, invokeIdList, useExplorer);
+}
+
 
 LaunchResult shellExecuteTarget(
     const QString& target,

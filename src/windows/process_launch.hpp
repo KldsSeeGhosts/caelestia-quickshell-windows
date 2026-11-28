@@ -10,6 +10,8 @@
 #include <qstringlist.h>
 #include <qtypes.h>
 
+#include "launch_deadline.hpp"
+
 namespace qs::windows::process {
 
 enum class LaunchStatus : quint8 {
@@ -17,6 +19,7 @@ enum class LaunchStatus : quint8 {
 	Cancelled,
 	Failed,
 	Indeterminate, // Explorer disconnected after receiving the request; do not retry.
+	TimedOut,      // The deadline expired before activation was dispatched.
 };
 
 struct LaunchResult {
@@ -85,8 +88,27 @@ struct LaunchCommand {
     bool invokeIdList = false,
     bool useExplorer = true
 );
+[[nodiscard]] LaunchResult shellExecuteTargetWithin(
+    const QString& target,
+    const QString& arguments,
+    const QString& workingDirectory,
+    const QString& verb,
+    HWND owner,
+    bool invokeIdList,
+    bool useExplorer,
+    const LaunchDeadline& deadline
+);
 
-// Internal early-entry mode for that helper. An ordinary invocation returns
+// Packaged-app activation is isolated for the same reason as Explorer and
+// ShellExecute: a hung activation helper is terminated instead of occupying a
+// launcher worker forever.
+[[nodiscard]] LaunchResult activateApplicationToken(
+    const QString& token,
+    const QString& arguments,
+    const LaunchDeadline& deadline
+);
+
+// Internal early-entry mode for launch helpers. An ordinary invocation returns
 // nullopt so it can continue through the normal CLI.
 [[nodiscard]] std::optional<DWORD> runShellOpenHelper(int argc, char** argv);
 
@@ -96,13 +118,50 @@ struct LaunchCommand {
     const QString& workingDirectory = QString(),
     HWND owner = nullptr
 );
+[[nodiscard]] LaunchResult launchCommandWithin(
+    const QString& command,
+    const QString& workingDirectory,
+    HWND owner,
+    const LaunchDeadline& deadline
+);
 [[nodiscard]] LaunchResult launchElevatedCommand(
     const QString& command,
     const QString& workingDirectory = QString(),
     HWND owner = nullptr
 );
+[[nodiscard]] LaunchResult launchElevatedCommandWithin(
+    const QString& command,
+    const QString& workingDirectory,
+    HWND owner,
+    const LaunchDeadline& deadline
+);
 
 namespace detail {
+
+enum class IsolatedProcessOutcome : quint8 {
+	Exited,
+	TimedOut,
+	Failed,
+	NotStarted,
+};
+
+struct IsolatedProcessResult {
+	IsolatedProcessOutcome outcome = IsolatedProcessOutcome::Failed;
+	DWORD error = ERROR_GEN_FAILURE;
+	DWORD exitCode = ERROR_GEN_FAILURE;
+	DWORD processId = 0;
+};
+
+// Small process boundary shared by production launch helpers and the launch
+// regression fixtures. It never inherits handles and never waits without a
+// deadline; a timed-out child is terminated and reaped with a bounded wait.
+[[nodiscard]] IsolatedProcessResult runIsolatedLaunchProcess(
+    const QString& executable,
+    const QStringList& arguments,
+    std::wstring& environment,
+    const LaunchDeadline& deadline,
+    const QString& processWorkingDirectory = QString()
+);
 
 [[nodiscard]] inline LaunchResult launchResultForError(DWORD error) {
 	return {
