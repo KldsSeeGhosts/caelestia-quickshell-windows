@@ -5,7 +5,10 @@
 #include <qlist.h>
 #include <qmutex.h>
 #include <qtest.h>
+#include <qvector.h>
 #include <qwaitcondition.h>
+
+#include <qt_windows.h>
 
 #include "../core/common.hpp"
 #include "../launch_request.hpp"
@@ -46,7 +49,7 @@ struct CompletionCapture {
 		};
 	}
 
-	bool waitFor(quint64 requestId, LaunchCompletion& completion, int timeoutMs = 3000) {
+	bool waitFor(quint64 requestId, LaunchCompletion& completion, int timeoutMs = 5000) {
 		QMutexLocker lock(&this->mutex);
 		const auto deadline = QDeadlineTimer(timeoutMs);
 		for (;;) {
@@ -59,11 +62,47 @@ struct CompletionCapture {
 			if (!this->condition.wait(&this->mutex, deadline)) return false;
 		}
 	}
+
+	int countFor(quint64 requestId) {
+		QMutexLocker lock(&this->mutex);
+		auto count = 0;
+		for (const auto& item: this->completions) {
+			if (item.requestId == requestId) ++count;
+		}
+		return count;
+	}
 };
 
+struct BlockingChildRecord {
+	DWORD processId = 0;
+	bool terminationSucceeded = false;
+	bool reapSucceeded = false;
+};
 
 process::LaunchResult startedResult() {
 	return {.status = process::LaunchStatus::Started, .error = ERROR_SUCCESS};
+}
+
+process::LaunchResult resultForIsolatedChild(const process::detail::IsolatedProcessResult& isolated) {
+	if (isolated.outcome == process::detail::IsolatedProcessOutcome::Exited) return startedResult();
+	if (isolated.outcome == process::detail::IsolatedProcessOutcome::Failed && isolated.processId == 0) {
+		return process::detail::launchResultForError(isolated.error);
+	}
+	return {.status = process::LaunchStatus::Indeterminate, .error = isolated.error};
+}
+
+process::LaunchResult runExitChild(const LaunchDeadline& deadline, const QString& executable) {
+	auto environment = process::cleanEnvironmentBlock();
+	const auto isolated = process::detail::runIsolatedLaunchProcess(
+	    executable,
+	    {QStringLiteral("--suite"), QStringLiteral("launch_request"), QString::fromLatin1(EXIT_CHILD_ARG)},
+	    environment,
+	    deadline
+	);
+	if (isolated.outcome == process::detail::IsolatedProcessOutcome::Exited && isolated.exitCode == 42) {
+		return startedResult();
+	}
+	return resultForIsolatedChild(isolated);
 }
 
 } // namespace
@@ -73,51 +112,57 @@ class LaunchRequestTest: public QObject {
 
 private slots:
 	void blockedWorkersDoNotStarveLaterRequests() {
-		EventHandle firstGate;
-		EventHandle secondGate;
-		std::atomic<int> started {0};
+		const auto executable = QCoreApplication::applicationFilePath();
+		const auto firstKey = QStringLiteral("test-starvation-first");
+		std::atomic<int> blockingStarted {0};
 		std::atomic<int> thirdStarted {0};
+		std::atomic<int> reuseStarted {0};
+		QMutex recordsMutex;
+		QVector<BlockingChildRecord> records;
 		CompletionCapture capture;
 
-		const auto blocking = [&](const LaunchDeadline&) {
-			++started;
-			WaitForSingleObject(firstGate.get(), INFINITE);
-			return startedResult();
+		const auto blocking = [&](const LaunchDeadline& deadline) {
+			++blockingStarted;
+			auto environment = process::cleanEnvironmentBlock();
+			const auto isolated = process::detail::runIsolatedLaunchProcess(
+			    executable,
+			    {QStringLiteral("--suite"), QStringLiteral("launch_request"), QString::fromLatin1(BLOCKING_CHILD_ARG)},
+			    environment,
+			    deadline
+			);
+			if (isolated.processId != 0) {
+				QMutexLocker lock(&recordsMutex);
+				records.append({
+				    .processId = isolated.processId,
+				    .terminationSucceeded = isolated.terminationSucceeded,
+				    .reapSucceeded = isolated.reapSucceeded,
+				});
+			}
+			return resultForIsolatedChild(isolated);
 		};
-		const auto first = submitLaunchRequest(QStringLiteral("test-first"), blocking, capture.callback(), 400);
-		const auto second = submitLaunchRequest(
-		    QStringLiteral("test-second"),
-		    [&](const LaunchDeadline&) {
-			    ++started;
-			    WaitForSingleObject(secondGate.get(), INFINITE);
-			    return startedResult();
-		    },
-		    capture.callback(),
-		    400
-		);
+
+		const auto first = submitLaunchRequest(firstKey, blocking, capture.callback(), 500);
+		const auto second = submitLaunchRequest(QStringLiteral("test-starvation-second"), blocking, capture.callback(), 500);
 		QVERIFY(first.accepted);
 		QVERIFY(second.accepted);
-		QTRY_VERIFY_WITH_TIMEOUT(started.load() == 2, 2000);
+		QTRY_VERIFY_WITH_TIMEOUT(blockingStarted.load() == 2, 2000);
 
 		const auto third = submitLaunchRequest(
-		    QStringLiteral("test-third"),
-		    [&](const LaunchDeadline&) {
+		    QStringLiteral("test-starvation-third"),
+		    [&](const LaunchDeadline& deadline) {
 			    ++thirdStarted;
-			    return startedResult();
+			    return runExitChild(deadline, executable);
 		    },
 		    capture.callback(),
-		    150
+		    4000
 		);
 		QVERIFY(third.accepted);
 
 		LaunchCompletion thirdCompletion;
 		QVERIFY(capture.waitFor(third.requestId, thirdCompletion));
-		QCOMPARE(thirdCompletion.outcome, LaunchOutcome::TimedOut);
-		QCOMPARE(thirdStarted.load(), 0);
+		QCOMPARE(thirdCompletion.outcome, LaunchOutcome::Started);
+		QCOMPARE(thirdStarted.load(), 1);
 
-		Sleep(450);
-		firstGate.set();
-		secondGate.set();
 		LaunchCompletion firstCompletion;
 		LaunchCompletion secondCompletion;
 		QVERIFY(capture.waitFor(first.requestId, firstCompletion));
@@ -125,27 +170,70 @@ private slots:
 		QCOMPARE(firstCompletion.outcome, LaunchOutcome::OutcomeUnknown);
 		QCOMPARE(secondCompletion.outcome, LaunchOutcome::OutcomeUnknown);
 
-		std::atomic<int> fourthStarted {0};
-		const auto fourth = submitLaunchRequest(
-		    QStringLiteral("test-fourth"),
-		    [&](const LaunchDeadline&) {
-			    ++fourthStarted;
+		QCOMPARE(records.size(), 2);
+		for (const auto& record: records) {
+			QVERIFY(record.processId != 0);
+			QVERIFY(record.terminationSucceeded);
+			QVERIFY(record.reapSucceeded);
+		}
+
+		const auto reused = submitLaunchRequest(
+		    firstKey,
+		    [&](const LaunchDeadline& deadline) {
+			    ++reuseStarted;
+			    return runExitChild(deadline, executable);
+		    },
+		    capture.callback(),
+		    2000
+		);
+		QVERIFY(reused.accepted);
+		LaunchCompletion reusedCompletion;
+		QVERIFY(capture.waitFor(reused.requestId, reusedCompletion));
+		QCOMPARE(reusedCompletion.outcome, LaunchOutcome::Started);
+		QCOMPARE(reuseStarted.load(), 1);
+
+		for (const auto requestId: {first.requestId, second.requestId, third.requestId, reused.requestId}) {
+			QCOMPARE(capture.countFor(requestId), 1);
+		}
+	}
+
+	void elevationHandoffRunsOffTheGeneralWorkers() {
+		std::atomic<int> calls {0};
+		std::atomic<bool> sawElevationContext {false};
+		CompletionCapture capture;
+		const auto admission = submitLaunchRequest(
+		    QStringLiteral("test-elevation-handoff"),
+		    [&](const LaunchDeadline& deadline) {
+			    ++calls;
+			    if (deadline.executionContext() == LaunchExecutionContext::GeneralWorker) {
+				    return process::LaunchResult {
+				        .status = process::LaunchStatus::ElevationRequired,
+				        .error = ERROR_ELEVATION_REQUIRED,
+				    };
+			    }
+			    if (deadline.executionContext() == LaunchExecutionContext::ElevationWorker) {
+				    sawElevationContext = true;
+			    }
 			    return startedResult();
 		    },
 		    capture.callback(),
 		    2000
 		);
-		QVERIFY(fourth.accepted);
-		LaunchCompletion fourthCompletion;
-		QVERIFY(capture.waitFor(fourth.requestId, fourthCompletion));
-		QCOMPARE(fourthCompletion.outcome, LaunchOutcome::Started);
-		QCOMPARE(fourthStarted.load(), 1);
+		QVERIFY(admission.accepted);
+
+		LaunchCompletion completion;
+		QVERIFY(capture.waitFor(admission.requestId, completion));
+		QCOMPARE(completion.outcome, LaunchOutcome::Started);
+		QCOMPARE(calls.load(), 2);
+		QVERIFY(sawElevationContext.load());
+		QCOMPARE(capture.countFor(admission.requestId), 1);
 	}
 
 	void duplicatesAndCapacityAreRefused() {
 		EventHandle firstGate;
 		EventHandle secondGate;
 		std::atomic<int> started {0};
+		CompletionCapture capture;
 		const auto blocking = [&](HANDLE gate) {
 			return [&, gate](const LaunchDeadline&) {
 				++started;
@@ -153,31 +241,51 @@ private slots:
 				return startedResult();
 			};
 		};
-		const auto first = submitLaunchRequest(QStringLiteral("dedupe-target"), blocking(firstGate.get()), {}, 1500);
-		const auto second = submitLaunchRequest(QStringLiteral("capacity-second"), blocking(secondGate.get()), {}, 1500);
+		const auto first = submitLaunchRequest(
+		    QStringLiteral("dedupe-target"), blocking(firstGate.get()), capture.callback(), 5000
+		);
+		const auto second = submitLaunchRequest(
+		    QStringLiteral("capacity-second"), blocking(secondGate.get()), capture.callback(), 5000
+		);
 		QVERIFY(first.accepted);
 		QVERIFY(second.accepted);
 		QTRY_VERIFY_WITH_TIMEOUT(started.load() == 2, 2000);
 
-		const auto duplicate = submitLaunchRequest(QStringLiteral("dedupe-target"), blocking(firstGate.get()), {}, 1500);
+		const auto duplicate = submitLaunchRequest(
+		    QStringLiteral("dedupe-target"), blocking(firstGate.get()), capture.callback(), 5000
+		);
 		QVERIFY(!duplicate.accepted);
 		QCOMPARE(duplicate.refusal, LaunchAdmissionRefusal::Duplicate);
 
-		int acceptedQueued = 0;
+		QList<quint64> acceptedIds {first.requestId, second.requestId};
+		auto acceptedQueued = 0;
 		for (int i = 0; i < static_cast<int>(LAUNCH_QUEUE_CAPACITY); ++i) {
 			const auto admission = submitLaunchRequest(
-			    QStringLiteral("capacity-queued-%1").arg(i), blocking(firstGate.get()), {}, 1500
+			    QStringLiteral("capacity-queued-%1").arg(i), blocking(firstGate.get()), capture.callback(), 5000
 			);
-			if (admission.accepted) ++acceptedQueued;
+			if (admission.accepted) {
+				++acceptedQueued;
+				acceptedIds.append(admission.requestId);
+			}
 		}
 		QCOMPARE(acceptedQueued, static_cast<int>(LAUNCH_QUEUE_CAPACITY));
-		const auto overflow = submitLaunchRequest(QStringLiteral("capacity-overflow"), blocking(firstGate.get()), {}, 1500);
+		const auto overflow = submitLaunchRequest(
+		    QStringLiteral("capacity-overflow"), blocking(firstGate.get()), capture.callback(), 5000
+		);
 		QVERIFY(!overflow.accepted);
 		QCOMPARE(overflow.refusal, LaunchAdmissionRefusal::QueueFull);
 
 		firstGate.set();
 		secondGate.set();
-		QTRY_VERIFY_WITH_TIMEOUT(started.load() >= 4, 3000);
+		for (const auto requestId: acceptedIds) {
+			LaunchCompletion completion;
+			QVERIFY(capture.waitFor(requestId, completion));
+			QCOMPARE(completion.outcome, LaunchOutcome::Started);
+			QCOMPARE(capture.countFor(requestId), 1);
+		}
+		QCOMPARE(started.load(), acceptedIds.size());
+		QCOMPARE(capture.countFor(duplicate.requestId), 0);
+		QCOMPARE(capture.countFor(overflow.requestId), 0);
 	}
 
 	void isolatedProcessTimesOutAndTerminatesChild() {
@@ -192,6 +300,8 @@ private slots:
 		);
 		QCOMPARE(blocked.outcome, process::detail::IsolatedProcessOutcome::TimedOut);
 		QVERIFY(blocked.processId != 0);
+		QVERIFY(blocked.terminationSucceeded);
+		QVERIFY(blocked.reapSucceeded);
 
 		const auto cmd = QString::fromLocal8Bit(qgetenv("SystemRoot")) + QStringLiteral("\\System32\\cmd.exe");
 		auto successEnvironment = process::cleanEnvironmentBlock();

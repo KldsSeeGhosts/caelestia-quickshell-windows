@@ -263,6 +263,8 @@ struct Variant {
 	VARIANT value;
 };
 
+bool explorerRpcMayHaveStarted(HRESULT hr);
+
 HRESULT explorerShellExecute(
     const QString& target,
     const QString& arguments,

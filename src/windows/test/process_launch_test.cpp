@@ -643,6 +643,104 @@ private slots:
 		QVERIFY(!canonicalPackageTargetInsideRoot(junctionInput, packageRoot, resolver).has_value());
 	}
 
+	void helperReplyProtocolSeparatesFailureFromUncertainty() {
+		using namespace qs::windows::process;
+		const auto isolated = [](detail::IsolatedProcessOutcome outcome, DWORD error, DWORD exitCode, DWORD pid) {
+			auto result = detail::IsolatedProcessResult();
+			result.outcome = outcome;
+			result.error = error;
+			result.exitCode = exitCode;
+			result.processId = pid;
+			return result;
+		};
+
+		const auto preCreateFailure = detail::isolatedHelperLaunchResult(
+		    isolated(detail::IsolatedProcessOutcome::Failed, ERROR_ACCESS_DENIED, 0, 0)
+		);
+		QCOMPARE(preCreateFailure.status, LaunchStatus::Failed);
+		QCOMPARE(preCreateFailure.error, DWORD(ERROR_ACCESS_DENIED));
+
+		for (const auto& uncertain: {
+		         isolated(detail::IsolatedProcessOutcome::Failed, ERROR_GEN_FAILURE, 0, 123),
+		         isolated(detail::IsolatedProcessOutcome::TimedOut, ERROR_TIMEOUT, 0, 123),
+		         isolated(detail::IsolatedProcessOutcome::Exited, ERROR_SUCCESS, 42, 123),
+		         isolated(detail::IsolatedProcessOutcome::Exited, ERROR_SUCCESS, DWORD(0xc0000005), 123),
+		     }) {
+			QCOMPARE(detail::isolatedHelperLaunchResult(uncertain).status, LaunchStatus::Indeterminate);
+		}
+
+		const auto failed = detail::isolatedHelperLaunchResult(isolated(
+		    detail::IsolatedProcessOutcome::Exited,
+		    ERROR_SUCCESS,
+		    detail::encodeHelperLaunchReply(LaunchStatus::Failed, ERROR_FILE_NOT_FOUND),
+		    123
+		));
+		QCOMPARE(failed.status, LaunchStatus::Failed);
+		QCOMPARE(failed.error, DWORD(ERROR_FILE_NOT_FOUND));
+
+		const auto started = detail::isolatedHelperLaunchResult(isolated(
+		    detail::IsolatedProcessOutcome::Exited,
+		    ERROR_SUCCESS,
+		    detail::encodeHelperLaunchReply(LaunchStatus::Started, ERROR_SUCCESS),
+		    123
+		));
+		QCOMPARE(started.status, LaunchStatus::Started);
+
+		const auto cancelled = detail::isolatedHelperLaunchResult(isolated(
+		    detail::IsolatedProcessOutcome::Exited,
+		    ERROR_SUCCESS,
+		    detail::encodeHelperLaunchReply(LaunchStatus::Cancelled, ERROR_CANCELLED),
+		    123
+		));
+		QCOMPARE(cancelled.status, LaunchStatus::Cancelled);
+	}
+
+	void generalWorkerRunasRequestsElevationHandoff() {
+		using namespace qs::windows::process;
+		QTemporaryDir root;
+		QVERIFY(root.isValid());
+		const auto missingExe = QDir::toNativeSeparators(root.filePath(QStringLiteral("missing-fixture.exe")));
+
+		const auto generalDeadline = LaunchDeadline::afterMilliseconds(1000)
+		    .forExecutionContext(qs::windows::LaunchExecutionContext::GeneralWorker);
+		const auto handoff = shellExecuteTargetWithin(
+		    missingExe,
+		    {},
+		    {},
+		    QStringLiteral("runas"),
+		    nullptr,
+		    false,
+		    false,
+		    generalDeadline
+		);
+		QCOMPARE(handoff.status, LaunchStatus::ElevationRequired);
+		QCOMPARE(handoff.error, DWORD(ERROR_ELEVATION_REQUIRED));
+
+		const auto callerDeadline = LaunchDeadline::afterMilliseconds(1000);
+		const auto caller = shellExecuteTargetWithin(
+		    missingExe,
+		    {},
+		    {},
+		    QStringLiteral("runas"),
+		    nullptr,
+		    false,
+		    false,
+		    callerDeadline
+		);
+		QCOMPARE(caller.status, LaunchStatus::Failed);
+		QCOMPARE(caller.error, DWORD(ERROR_FILE_NOT_FOUND));
+	}
+
+	void fileLocationSelectionHonorsAnExpiredDeadline() {
+		using namespace qs::windows::process;
+		const auto expired = LaunchDeadline::afterMilliseconds(0);
+		const auto result = openFileLocationWithin(
+		    QStringLiteral("C:\\missing-fixture.lnk"), QStringLiteral("C:\\missing-fixture.exe"), expired
+		);
+		QCOMPARE(result.status, LaunchStatus::TimedOut);
+		QCOMPARE(result.error, DWORD(ERROR_TIMEOUT));
+	}
+
 	void shellActionRequestIdsAreMonotonic() {
 		const auto first = qs::windows::sys::detail::nextShellActionRequestId();
 		const auto second = qs::windows::sys::detail::nextShellActionRequestId();
