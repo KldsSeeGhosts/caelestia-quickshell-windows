@@ -16,11 +16,14 @@
 #include <wtsapi32.h>
 
 #include "input_mask.hpp"
+#include "input_timing.hpp"
 #include "util.hpp"
 
 namespace qs::windows::hotkeys {
 
 namespace {
+
+namespace input_timing = qs::windows::input_timing;
 
 Q_LOGGING_CATEGORY(logKeyboardHook, "quickshell.windows.hotkeys", QtInfoMsg);
 
@@ -348,11 +351,28 @@ struct HookRecovery {
 			}
 		}
 		if (now < this->nextAttempt) return false;
+		const bool trace = input_timing::enabled();
+		const auto eventKind = this->sessionPending
+		                         ? input_timing::WatchdogEvent::SessionRecovery
+		                         : (hook.active ? input_timing::WatchdogEvent::UnmatchedEviction
+		                                        : input_timing::WatchdogEvent::Rearm);
+		const uint64_t startNs = trace ? input_timing::nowNs() : 0ULL;
 		this->sessionPending = false;
 		this->rawTick = 0;
 		this->unmatchedSince = 0;
 		this->unmatchedCallbackTick = 0;
 		this->nextAttempt = attempt() + this->retryDelay;
+		if (trace) {
+			input_timing::record(
+			    input_timing::TimingKind::HookWatchdog,
+			    startNs,
+			    input_timing::nowNs(),
+			    input_timing::nextOperationId(),
+			    1,
+			    0,
+			    static_cast<uint32_t>(eventKind)
+			);
+		}
 		if (this->retryDelay < HOOK_MAX_RETRY_MS) this->retryDelay *= 2;
 		return true;
 	}
@@ -436,7 +456,20 @@ private:
 		// the mouse hook and preserve its session request if focus changed.
 		if (triedKeyboard && mouseHookState.needed) safe = safeToRearm();
 		this->mouseRecovery.poll(mouseHookState, GetTickCount64(), safe, [] {
+			const bool trace = input_timing::enabled();
+			const uint64_t startNs = trace ? input_timing::nowNs() : 0ULL;
 			InputMaskTracker::recoverMouseHook();
+			if (trace) {
+				input_timing::record(
+				    input_timing::TimingKind::HookWatchdog,
+				    startNs,
+				    input_timing::nowNs(),
+				    input_timing::nextOperationId(),
+				    1,
+				    0,
+				    static_cast<uint32_t>(input_timing::WatchdogEvent::MouseRearm)
+				);
+			}
 			return GetTickCount64();
 		});
 	}
@@ -982,8 +1015,21 @@ void CALLBACK inputDesktopChanged(
 ) {
 	if (event != EVENT_SYSTEM_DESKTOPSWITCH || gStopRequested.load()) return;
 
+	const bool trace = input_timing::enabled();
+	const uint64_t startNs = trace ? input_timing::nowNs() : 0ULL;
 	resetPhysicalState();
 	notifyInputReset();
+	if (trace) {
+		input_timing::record(
+		    input_timing::TimingKind::HookWatchdog,
+		    startNs,
+		    input_timing::nowNs(),
+		    input_timing::nextOperationId(),
+		    1,
+		    gHookGeneration.load(std::memory_order_relaxed),
+		    static_cast<uint32_t>(input_timing::WatchdogEvent::DesktopSwitch)
+		);
+	}
 }
 
 // Replay the deferred downs AND this event in one batch. Passing the physical
@@ -1406,9 +1452,40 @@ LRESULT onKey(
 }
 
 LRESULT CALLBACK hookProc(int code, WPARAM wParam, LPARAM lParam) {
-	if (code != HC_ACTION || gStopRequested.load()) return CallNextHookEx(nullptr, code, wParam, lParam);
+	const bool trace = input_timing::enabled();
+	const uint64_t entryNs = trace ? input_timing::nowNs() : 0ULL;
+	const uint64_t opId = trace ? input_timing::nextOperationId() : 0ULL;
+
+	if (code != HC_ACTION || gStopRequested.load()) {
+		if (!trace) return CallNextHookEx(nullptr, code, wParam, lParam);
+		const uint64_t beforeNextNs = input_timing::nowNs();
+		input_timing::record(
+		    input_timing::TimingKind::HookOwnedProcessing,
+		    entryNs,
+		    beforeNextNs,
+		    opId,
+		    0,
+		    0,
+		    input_timing::FlagHookNonAction
+		);
+		const LRESULT result = CallNextHookEx(nullptr, code, wParam, lParam);
+		input_timing::record(
+		    input_timing::TimingKind::HookNextHook,
+		    beforeNextNs,
+		    input_timing::nowNs(),
+		    opId,
+		    static_cast<int64_t>(result),
+		    0,
+		    input_timing::FlagHookNonAction
+		);
+		return result;
+	}
 
 	auto* info = reinterpret_cast<KBDLLHOOKSTRUCT*>(lParam); // NOLINT(performance-no-int-to-ptr)
+	const uint32_t traceFlags = (info->flags & LLKHF_INJECTED) != 0 ? input_timing::FlagHookInjected : 0u;
+	if (trace) {
+		input_timing::recordHookArrivalAge(info->time, entryNs, opId, traceFlags);
+	}
 	qs::windows::noteHookDelay(true, info->time);
 	if ((info->flags & LLKHF_INJECTED) == 0) hookwatch::noteInput(keyboardHookState);
 
@@ -1417,7 +1494,29 @@ LRESULT CALLBACK hookProc(int code, WPARAM wParam, LPARAM lParam) {
 			gTaskbarFilter
 			    .handle(static_cast<int>(info->vkCode), (info->flags & LLKHF_UP) != 0, true, 0, false);
 		}
-		return CallNextHookEx(nullptr, code, wParam, lParam);
+		if (!trace) return CallNextHookEx(nullptr, code, wParam, lParam);
+		const uint32_t ownFlags = traceFlags | input_timing::FlagHookOwnInjection;
+		const uint64_t beforeNextNs = input_timing::nowNs();
+		input_timing::record(
+		    input_timing::TimingKind::HookOwnedProcessing,
+		    entryNs,
+		    beforeNextNs,
+		    opId,
+		    0,
+		    0,
+		    ownFlags
+		);
+		const LRESULT result = CallNextHookEx(nullptr, code, wParam, lParam);
+		input_timing::record(
+		    input_timing::TimingKind::HookNextHook,
+		    beforeNextNs,
+		    input_timing::nowNs(),
+		    opId,
+		    static_cast<int64_t>(result),
+		    0,
+		    ownFlags
+		);
+		return result;
 	}
 
 	auto up = (info->flags & LLKHF_UP) != 0;
@@ -1512,9 +1611,44 @@ LRESULT CALLBACK hookProc(int code, WPARAM wParam, LPARAM lParam) {
 		}
 	}
 
-	if (swallow != 0) return 1;
+	if (swallow != 0) {
+		if (trace) {
+			input_timing::record(
+			    input_timing::TimingKind::HookOwnedProcessing,
+			    entryNs,
+			    input_timing::nowNs(),
+			    opId,
+			    1,
+			    0,
+			    traceFlags | input_timing::FlagHookSwallowed
+			);
+		}
+		return 1;
+	}
 
-	return CallNextHookEx(nullptr, code, wParam, lParam);
+	if (!trace) return CallNextHookEx(nullptr, code, wParam, lParam);
+
+	const uint64_t beforeNextNs = input_timing::nowNs();
+	input_timing::record(
+	    input_timing::TimingKind::HookOwnedProcessing,
+	    entryNs,
+	    beforeNextNs,
+	    opId,
+	    0,
+	    0,
+	    traceFlags
+	);
+	const LRESULT result = CallNextHookEx(nullptr, code, wParam, lParam);
+	input_timing::record(
+	    input_timing::TimingKind::HookNextHook,
+	    beforeNextNs,
+	    input_timing::nowNs(),
+	    opId,
+	    static_cast<int64_t>(result),
+	    0,
+	    traceFlags
+	);
+	return result;
 }
 
 void signalReady() {
@@ -1536,12 +1670,28 @@ void hookThreadMain(uint64_t generation) {
 
 	prioritizeInputThread(THREAD_PRIORITY_TIME_CRITICAL);
 
+	const bool traceInstall = input_timing::enabled();
+	const uint64_t installStartNs = traceInstall ? input_timing::nowNs() : 0ULL;
 	auto* hook = SetWindowsHookExW(WH_KEYBOARD_LL, &hookProc, GetModuleHandleW(nullptr), 0);
+	const DWORD installError = hook == nullptr ? GetLastError() : 0;
+	if (traceInstall) {
+		input_timing::record(
+		    input_timing::TimingKind::HookWatchdog,
+		    installStartNs,
+		    input_timing::nowNs(),
+		    input_timing::nextOperationId(),
+		    hook != nullptr ? 1 : static_cast<int64_t>(installError),
+		    generation,
+		    static_cast<uint32_t>(
+		        hook != nullptr ? input_timing::WatchdogEvent::Install
+		                        : input_timing::WatchdogEvent::InstallFailed
+		    )
+		);
+	}
 
 	if (hook == nullptr) {
-		auto error = GetLastError();
 		gFailed.store(true);
-		qCWarning(logKeyboardHook) << "Failed to install the keyboard hook (error" << error
+		qCWarning(logKeyboardHook) << "Failed to install the keyboard hook (error" << installError
 		                           << "), binds with the Windows key are unavailable.";
 		gThreadId.store(0);
 		signalReady();
@@ -1582,7 +1732,20 @@ void hookThreadMain(uint64_t generation) {
 
 	if (desktopHook != nullptr) UnhookWinEvent(desktopHook);
 	resetPhysicalState();
-	UnhookWindowsHookEx(hook);
+	const bool traceUninstall = input_timing::enabled();
+	const uint64_t uninstallStartNs = traceUninstall ? input_timing::nowNs() : 0ULL;
+	const BOOL unhooked = UnhookWindowsHookEx(hook);
+	if (traceUninstall) {
+		input_timing::record(
+		    input_timing::TimingKind::HookWatchdog,
+		    uninstallStartNs,
+		    input_timing::nowNs(),
+		    input_timing::nextOperationId(),
+		    unhooked != FALSE ? 1 : 0,
+		    generation,
+		    static_cast<uint32_t>(input_timing::WatchdogEvent::Uninstall)
+		);
+	}
 
 	// Last write to the thread id: a request that observes this event knows the
 	// thread will not touch physical state or its request any more.
@@ -1607,6 +1770,8 @@ void setKeyboardActive(bool active) {
 }
 
 void stopHookThread(bool notifyReset) {
+	const bool trace = input_timing::enabled();
+	const uint64_t startNs = trace ? input_timing::nowNs() : 0ULL;
 	gStopRequested.store(true);
 	// Invalidate queued hook input before publishing the reset. Events posted
 	// by a thread that outlives its join deadline keep its older generation.
@@ -1615,12 +1780,27 @@ void stopHookThread(bool notifyReset) {
 		gHookGeneration.fetch_add(1, std::memory_order_acq_rel);
 	auto threadId = gThreadId.load();
 	if (threadId != 0) PostThreadMessageW(threadId, WM_QUIT, 0, 0);
-	if (!reapHookThread(HOOK_STOP_TIMEOUT_MS))
+	const bool reaped = reapHookThread(HOOK_STOP_TIMEOUT_MS);
+	if (!reaped)
 		qCWarning(logKeyboardHook) << "Keyboard hook did not stop within its deadline";
 	if (notifyReset) notifyInputReset();
 	gInputObserver.store(nullptr);
 	gObserverRequest.store(nullptr);
 	setKeyboardActive(false);
+	if (trace) {
+		input_timing::record(
+		    input_timing::TimingKind::HookWatchdog,
+		    startNs,
+		    input_timing::nowNs(),
+		    input_timing::nextOperationId(),
+		    reaped ? 1 : 0,
+		    gHookGeneration.load(std::memory_order_relaxed),
+		    static_cast<uint32_t>(
+		        reaped ? input_timing::WatchdogEvent::Stop
+		               : input_timing::WatchdogEvent::StopTimeout
+		    )
+		);
+	}
 }
 
 // Installs the thread unless it is already up. Routing target and message base
@@ -1663,13 +1843,30 @@ bool startHookThread() {
 }
 
 void restartKeyboardHookThread() {
+	const bool trace = input_timing::enabled();
+	const uint64_t startNs = trace ? input_timing::nowNs() : 0ULL;
 	if (keyboardHookState.active) {
 		qCWarning(logKeyboardHook) << "Re-arming the keyboard low-level hook";
 		stopHookThread(true);
 	}
 	// Keep the routing target and owner demand even when the old thread has
 	// not exited or installation of the replacement fails.
-	if (!startHookThread()) qCWarning(logKeyboardHook) << "Could not re-arm the keyboard low-level hook";
+	const bool restarted = startHookThread();
+	if (!restarted) qCWarning(logKeyboardHook) << "Could not re-arm the keyboard low-level hook";
+	if (trace) {
+		input_timing::record(
+		    input_timing::TimingKind::HookWatchdog,
+		    startNs,
+		    input_timing::nowNs(),
+		    input_timing::nextOperationId(),
+		    restarted ? 1 : 0,
+		    gHookGeneration.load(std::memory_order_relaxed),
+		    static_cast<uint32_t>(
+		        restarted ? input_timing::WatchdogEvent::Rearm
+		                  : input_timing::WatchdogEvent::RearmFailed
+		    )
+		);
+	}
 }
 
 bool inputDesktopIsForeign() {

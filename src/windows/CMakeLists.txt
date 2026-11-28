@@ -8,6 +8,7 @@ qt_add_library(quickshell-windows STATIC
 	supervisor_bridge.hpp
 	supervisor_protocol.hpp
 	input_mask.cpp
+	input_timing.cpp
 	panel_window.cpp
 	panel_animation.cpp
 	panel_effects.cpp

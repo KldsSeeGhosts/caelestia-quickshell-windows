@@ -31,7 +31,7 @@ find_program(QS_SDK_MT NAMES mt.exe
 # it cannot pull unrelated platform implementations across a fake boundary.
 set(QS_SHARED_TEST_SOURCES
 	../core/redact ../core/model ../core/qmlscreen ../core/instanceinfo
-	activation_policy window_selectors transition_trace util screen_identity process_launch
+	activation_policy window_selectors transition_trace input_timing util screen_identity process_launch
 	tiling_scope tiling_layout tiling_persistence system_surface fullscreen_occluders
 	layer_rules panel_effects panel_animation startup input_settle
 	capture_device capture_format capture_texture
@@ -61,6 +61,8 @@ foreach(source IN LISTS QS_SHARED_TEST_SOURCES)
 		target_compile_definitions(${library} PRIVATE QS_TEST)
 	elseif(source STREQUAL "tiling")
 		target_compile_definitions(${library} PRIVATE QS_TILING_FAKE_DESKTOP)
+	elseif(source STREQUAL "util")
+		target_link_libraries(${library} PRIVATE fixture_input_timing)
 	endif()
 	target_include_directories(${library} PRIVATE "${QS_WINDOWS_SRC}" "${QS_WINDOWS_SRC}/../core")
 	target_link_libraries(${library} PRIVATE Qt6::GuiPrivate Qt6::QuickPrivate Qt6::Qml)
@@ -776,10 +778,26 @@ add_test(NAME keyboard_layout COMMAND keyboard_layout_test)
 qs_add_portable_suite(keyboard_hook
 	keyboard_hook_test.cpp
 	${QS_WINDOWS_SRC}/input_mask.hpp
+	${QS_WINDOWS_SRC}/input_timing.cpp
 )
 target_compile_definitions(qs_suite_keyboard_hook PRIVATE QS_TEST NOMINMAX WIN32_LEAN_AND_MEAN)
 target_link_libraries(qs_suite_keyboard_hook PRIVATE
 	Qt6::Gui Qt6::GuiPrivate Qt6::Qml Qt6::Test user32 advapi32
+)
+
+# Opt-in content-free input timing instrumentation: exercises the real hook
+# callback, hook recovery state machine, foreground attach/detach escalation,
+# and GUI heartbeat monitor against fake Win32 calls and a synthetic clock.
+qs_add_portable_suite(input_timing
+	input_timing_test.cpp
+	${QS_WINDOWS_SRC}/input_timing.cpp
+	${QS_WINDOWS_SRC}/input_mask.hpp
+	${QS_WINDOWS_SRC}/activation_policy.cpp
+)
+target_compile_definitions(qs_suite_input_timing PRIVATE QS_TEST NOMINMAX WIN32_LEAN_AND_MEAN)
+target_include_directories(qs_suite_input_timing PRIVATE ${QS_WINDOWS_SRC})
+target_link_libraries(qs_suite_input_timing PRIVATE
+	Qt6::Gui Qt6::GuiPrivate Qt6::Qml Qt6::Test user32 advapi32 dwmapi ole32
 )
 
 qs_add_test_executable(native_lifetime_test
@@ -1401,6 +1419,7 @@ add_test(NAME keyboard_hook_taskbar_filter COMMAND portable_input
 	taskbarNewSequenceAndResetClearPendingMask
 	taskbarBindsWinWithoutClaimingTheirRelease
 )
+qs_add_portable_runner(portable_input_timing SUITES input_timing)
 qs_add_portable_runner(portable_network SUITES
 	network_wifi_identity native_desktop_recovery
 )
@@ -1409,7 +1428,7 @@ set_tests_properties(hotkeys_routing_taskbar_filter keyboard_hook_taskbar_filter
 	ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QS_WINDOWS_TASKBAR_SHORTCUT_FILTER=1")
 set_tests_properties(screen_identity hyprland_monitor panel_animation screenshot_jobs
 	lazyloader foreground_observer display_identity window_stack
-	erm625_native_desktop_facade capture_dimensions fileview_transaction
+	erm625_native_desktop_facade capture_dimensions fileview_transaction input_timing
 	PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 set_tests_properties(clipboard_capture clipboard_writer PROPERTIES ENVIRONMENT
 	"QS_CLIPBOARD_FIXTURE_ROOT=${CMAKE_CURRENT_BINARY_DIR}/clipboard-fixture-data;QT_QPA_PLATFORM=offscreen"
@@ -1430,7 +1449,7 @@ set(QS_TESTS_PORTABLE
 	supervisor_protocol
 	crash_relaunch_policy crash_retention
 	tiling_layout dispatcher virtual_desktops hotkeys_routing hotkeys_routing_taskbar_filter
-	keyboard_hook keyboard_hook_taskbar_filter
+	keyboard_hook keyboard_hook_taskbar_filter input_timing
 	bt_pairing_policy mpris_status mpris_art_cache pw_audio_control
 	upower_status tiling_observability tiling_manager tiling_drag tiling_reload
 	transition_trace foreground_observer activation_policy fullscreen_app_state
