@@ -2808,21 +2808,38 @@ int resizeHitMargin(qreal dpi) { return qMax(6, qRound(8 * dpi)); }
 
 bool nearLine(int value, int line, int margin) { return qAbs(value - line) <= margin; }
 
+struct ResizeHit {
+	bool left = false;
+	bool right = false;
+	bool top = false;
+	bool bottom = false;
+
+	[[nodiscard]] bool any() const { return this->left || this->right || this->top || this->bottom; }
+};
+
 // The visible DWM frame excludes the invisible resize border, so the hit area
 // extends a little inside and outside the frame's edges.
-bool cursorOnResizeHit(const QRect& frame, const QPoint& cursor, int margin) {
+ResizeHit resizeHitEdges(const QRect& frame, const QPoint& cursor, int margin) {
 	auto insideX = cursor.x() >= frame.left() - margin && cursor.x() <= rightOf(frame) + margin;
 	auto insideY = cursor.y() >= frame.top() - margin && cursor.y() <= bottomOf(frame) + margin;
-	auto vertical = nearLine(cursor.x(), frame.left(), margin)
-	             || nearLine(cursor.x(), rightOf(frame), margin);
-	auto horizontal = nearLine(cursor.y(), frame.top(), margin)
-	               || nearLine(cursor.y(), bottomOf(frame), margin);
-	return (vertical && insideY) || (horizontal && insideX);
+
+	ResizeHit hit;
+	hit.left = insideY && nearLine(cursor.x(), frame.left(), margin);
+	hit.right = insideY && nearLine(cursor.x(), rightOf(frame), margin);
+	hit.top = insideX && nearLine(cursor.y(), frame.top(), margin);
+	hit.bottom = insideX && nearLine(cursor.y(), bottomOf(frame), margin);
+	return hit;
 }
 
-// A border resize keeps exactly one edge of this axis in place. The opposite
+struct AxisResize {
+	bool any = false;
+	bool minEdge = false;
+	bool maxEdge = false;
+};
+
+// A border resize keeps exactly one edge of this axis in place. The moving
 // edge either follows the cursor displacement or remains under the cursor.
-bool axisResizeEvidence(
+AxisResize axisResizeEvidence(
     int startMin,
     int startMax,
     int currentMin,
@@ -2833,13 +2850,14 @@ bool axisResizeEvidence(
 ) {
 	auto minMoved = qAbs(currentMin - startMin) > EDGE_TOLERANCE;
 	auto maxMoved = qAbs(currentMax - startMax) > EDGE_TOLERANCE;
-	if (minMoved == maxMoved) return false;
+	if (minMoved == maxMoved) return {};
 
 	auto movingDelta = minMoved ? currentMin - startMin : currentMax - startMax;
 	auto movingEdge = minMoved ? currentMin : currentMax;
 	auto tracks = qAbs(movingDelta - (cursor - cursorStart)) <= margin;
 	auto atEdge = nearLine(cursor, movingEdge, margin);
-	return tracks || atEdge;
+	if (!tracks && !atEdge) return {};
+	return {.any = true, .minEdge = minMoved, .maxEdge = maxMoved};
 }
 
 // Opposite edges moving the same way translate the window even when rounding
@@ -2904,9 +2922,10 @@ void TilingManager::onMoveSizeStarted(TrackedWindow* window, MoveSizeOperation o
 // Native move-size events do not say whether the user grabbed the caption or
 // a border. Size changes are therefore only evidence, not a verdict: a DPI
 // boundary can rescale every edge of a move, and Aero Snap can reshape one.
-// Positive resize evidence is an anchored opposite edge that tracks the cursor
-// or a start inside the border hit area. Caption movement, cursor-following
-// geometry and DPI-invariant logical size are the corresponding move evidence.
+// Positive resize evidence is the grabbed edge moving while its opposite edge
+// stays anchored. Starting inside the border hit area identifies that edge but
+// is not itself a verdict. Caption movement, cursor-following translation and
+// DPI-invariant logical size are the corresponding move evidence.
 TilingManager::DragKind TilingManager::classifyNativeDrag(
     const Drag& drag, const QRect& frame, const QPoint& cursor, qreal currentDpi
 ) {
@@ -2929,48 +2948,51 @@ TilingManager::DragKind TilingManager::classifyNativeDrag(
 	currentDpi = currentDpi > 0.0 ? currentDpi : 1.0;
 	auto startMargin = resizeHitMargin(startDpi);
 	auto margin = resizeHitMargin(qMax(startDpi, currentDpi));
-	auto borderStart = cursorOnResizeHit(drag.frame, drag.cursor, startMargin);
-	auto captionStart = drag.frame.contains(drag.cursor) && !borderStart
+	auto hit = resizeHitEdges(drag.frame, drag.cursor, startMargin);
+	auto captionStart = drag.frame.contains(drag.cursor) && !hit.any()
 	                 && drag.cursor.y() < drag.frame.top() + qRound(32 * startDpi);
 
-	auto horizontalResize = widthChanged
-	                     && axisResizeEvidence(
-	                         drag.frame.left(),
-	                         rightOf(drag.frame),
-	                         frame.left(),
-	                         rightOf(frame),
-	                         drag.cursor.x(),
-	                         cursor.x(),
-	                         margin
-	                     );
-	auto verticalResize = heightChanged
-	                   && axisResizeEvidence(
-	                       drag.frame.top(),
-	                       bottomOf(drag.frame),
-	                       frame.top(),
-	                       bottomOf(frame),
-	                       drag.cursor.y(),
-	                       cursor.y(),
-	                       margin
-	                   );
-	auto resizeEvidence = horizontalResize || verticalResize;
+	AxisResize horizontalResize;
+	if (widthChanged) {
+		horizontalResize = axisResizeEvidence(
+		    drag.frame.left(),
+		    rightOf(drag.frame),
+		    frame.left(),
+		    rightOf(frame),
+		    drag.cursor.x(),
+		    cursor.x(),
+		    margin
+		);
+	}
+	AxisResize verticalResize;
+	if (heightChanged) {
+		verticalResize = axisResizeEvidence(
+		    drag.frame.top(),
+		    bottomOf(drag.frame),
+		    frame.top(),
+		    bottomOf(frame),
+		    drag.cursor.y(),
+		    cursor.y(),
+		    margin
+		);
+	}
+	auto anyResize = horizontalResize.any || verticalResize.any;
+	auto grabbedResize = (hit.left && horizontalResize.minEdge)
+	                  || (hit.right && horizontalResize.maxEdge)
+	                  || (hit.top && verticalResize.minEdge)
+	                  || (hit.bottom && verticalResize.maxEdge);
+	auto resizeEvidence = hit.any() ? grabbedResize : anyResize;
 
 	auto dpiChanged = qAbs(currentDpi - startDpi) > 0.01;
 	auto logicalWidthDelta = qAbs(frame.width() / currentDpi - drag.frame.width() / startDpi);
 	auto logicalHeightDelta = qAbs(frame.height() / currentDpi - drag.frame.height() / startDpi);
-	if (borderStart) return DragKind::Resize;
-	if (dpiChanged && logicalWidthDelta <= 2.0 && logicalHeightDelta <= 2.0) {
-		return DragKind::Move;
-	}
-
-	if (resizeEvidence && !captionStart) return DragKind::Resize;
+	auto dpiInvariantMove = dpiChanged && logicalWidthDelta <= 2.0 && logicalHeightDelta <= 2.0;
 
 	auto cursorDelta = cursor - drag.cursor;
 	auto cursorMoved = qAbs(cursorDelta.x()) >= drag.threshold.width()
 	                || qAbs(cursorDelta.y()) >= drag.threshold.height();
 	auto translated = qAbs(frame.left() - drag.frame.left()) > EDGE_TOLERANCE
 	               || qAbs(frame.top() - drag.frame.top()) > EDGE_TOLERANCE;
-	if (captionStart && cursorMoved && translated) return DragKind::Move;
 
 	auto grabX = (drag.cursor.x() - drag.frame.left()) / startDpi;
 	auto grabY = (drag.cursor.y() - drag.frame.top()) / startDpi;
@@ -2983,7 +3005,11 @@ TilingManager::DragKind TilingManager::classifyNativeDrag(
 	auto rightMoved = qAbs(rightOf(frame) - rightOf(drag.frame)) > EDGE_TOLERANCE;
 	auto bottomMoved = qAbs(bottomOf(frame) - bottomOf(drag.frame)) > EDGE_TOLERANCE;
 	auto allEdgesMoved = leftMoved && topMoved && rightMoved && bottomMoved;
+	auto cursorFollowingTranslation = followsCursor && allEdgesMoved;
 
+	if (dpiInvariantMove || cursorFollowingTranslation) return DragKind::Move;
+	if (resizeEvidence && !captionStart) return DragKind::Resize;
+	if (captionStart && cursorMoved && translated) return DragKind::Move;
 	if (resizeEvidence && !followsCursor) return DragKind::Resize;
 	if (followsCursor || allEdgesMoved) return DragKind::Move;
 	return DragKind::Unknown;

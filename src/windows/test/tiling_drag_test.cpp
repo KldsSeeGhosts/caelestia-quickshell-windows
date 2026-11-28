@@ -870,6 +870,30 @@ private slots:
 		QCOMPARE(manager->managed.at(a).layout->screen.data(), QGuiApplication::primaryScreen());
 	}
 
+	// A draggable custom caption can begin inside the resize-hit margin of the
+	// frame. Crossing a monitor boundary still translates the whole frame, so
+	// that proximity is only a hint and cannot lock the gesture into Resize.
+	void nearEdgeCaptionDpiCrossingStillMoves() {
+		constexpr auto dpr = 2.0;
+		auto* destination = addMonitor(
+		    QRect(-3840, -403, 3840, 2160), dpr, QStringLiteral("fixture-near-edge-dpi")
+		);
+		auto* a = add(1, 0);
+		add(2, 0);
+		enable();
+		const auto tile = frame(a);
+		beginOperation(a, MoveSizeOperation::Inferred, QPoint(tile.center().x(), tile.top() + 4));
+		moveToScaled(a, fakeDesktop.monitors.at(1).monitor.center(), dpr);
+		QCOMPARE(manager->drag.kind, TilingManager::DragKind::Move);
+		QVERIFY(manager->dragActive());
+		QCOMPARE(manager->drag.plan.mode, Mode::Move);
+		QCOMPARE(manager->drag.plan.screen, destination);
+		const auto landing = manager->drag.plan.landing;
+		finish(a);
+		QCOMPARE(frame(a), landing);
+		QCOMPARE(manager->managed.at(a).layout->screen.data(), destination);
+	}
+
 	// Aero Snap can be part of the first delivered frame too. The caption
 	// start and cursor translation keep this a move even though one edge of
 	// the snapped rectangle happens to stay anchored.
@@ -988,6 +1012,32 @@ private slots:
 		finish(a);
 		QCOMPARE(changed.count(), 0);
 		QCOMPARE(box(a).left(), boxA.left());
+		QVERIFY(box(a).width() > boxA.width() + 50);
+		QVERIFY(box(b).left() > boxA.right());
+	}
+
+	// The corner control for edge-aware inference: both grabbed edges move
+	// while their opposite edges stay anchored, so this is positive resize evidence.
+	void cornerResizeIsNotMove() {
+		auto* a = add(1);
+		auto* b = add(2);
+		enable();
+		const auto boxA = box(a);
+		QSignalSpy changed(manager, &TilingManager::dragChanged);
+		auto& native = fakeWindow(a->hwnd());
+		const auto grab = native.frame.bottomRight();
+		beginOperation(a, MoveSizeOperation::Inferred, grab);
+
+		native.frame.setWidth(native.frame.width() + 100);
+		native.frame.setHeight(native.frame.height() + 80);
+		fakeDesktop.cursor = grab + QPoint(100, 80);
+		emit WindowTracker::instance()->movingLocationChanged(a);
+		QCOMPARE(manager->drag.kind, TilingManager::DragKind::Resize);
+		QVERIFY(!manager->dragActive());
+		finish(a);
+		QCOMPARE(changed.count(), 0);
+		QCOMPARE(box(a).left(), boxA.left());
+		QCOMPARE(box(a).top(), boxA.top());
 		QVERIFY(box(a).width() > boxA.width() + 50);
 		QVERIFY(box(b).left() > boxA.right());
 	}
