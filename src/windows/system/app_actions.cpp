@@ -709,6 +709,12 @@ void clearShortcutCache() {
 	cache.localPaths.clear();
 }
 
+QString cachedStartMenuShortcut(const AppActionInfo& app) {
+	auto& cache = shortcutCache();
+	QMutexLocker locker(&cache.mutex);
+	return cache.paths.value(app.token);
+}
+
 QString startMenuShortcut(const AppActionInfo& app, ShortcutLookupMode mode) {
 	const auto registered = existingCandidatePath(app.shortcutPath, mode);
 	if (!registered.isEmpty()) return registered;
@@ -900,8 +906,22 @@ DWORD showProperties(const QString& path, HWND owner) {
 }
 
 process::LaunchResult openLocation(const QString& id, const AppActionInfo& app, const LaunchDeadline& deadline) {
-	const auto shortcut = startMenuShortcut(app, ShortcutLookupMode::Unfiltered);
-	const auto result = process::openFileLocationWithin(shortcut, app.target, deadline);
+	auto request = process::FileLocationRequest();
+	request.shortcutPath = app.shortcutPath;
+	request.cachedShortcutPath = cachedStartMenuShortcut(app);
+	request.targetPath = app.target;
+	request.token = app.token;
+	request.name = app.name;
+	request.linkTarget = app.linkTarget;
+	request.discoverShortcut = true;
+#ifdef QS_TEST
+	if (shortcutRootsForTest.has_value()) {
+		request.useDefaultShortcutRoots = false;
+		request.shortcutRoots = *shortcutRootsForTest;
+	}
+#endif
+
+	const auto result = process::openFileLocationWithin(request, deadline);
 	if (!result.started()) {
 		qCWarning(logAppActions) << "Could not open the file location of"
 		                         << qs::windows::logId(id) << ":" << result.error;

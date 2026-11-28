@@ -12,6 +12,11 @@
 #include <qtest.h>
 #include <qtenvironmentvariables.h>
 
+#include <objbase.h>
+#include <shlobj.h>
+#include <shobjidl.h>
+#include <wrl/client.h>
+
 #include "../core/common.hpp"
 #include "../process_launch.hpp"
 #include "../system/app_exec_alias.hpp"
@@ -45,6 +50,32 @@ QByteArray appExecPayload(
 	appendUtf16Le(data, target);
 	appendUtf16Le(data, QStringLiteral("0"));
 	return data;
+}
+
+bool createShortcut(const QString& shortcutPath, const QString& target) {
+	const auto com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+	if (FAILED(com)) return false;
+
+	auto ok = false;
+	Microsoft::WRL::ComPtr<IShellLinkW> link;
+	if (SUCCEEDED(CoCreateInstance(
+	        CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&link)
+	    )))
+	{
+		const auto wideTarget = QDir::toNativeSeparators(target).toStdWString();
+		if (SUCCEEDED(link->SetPath(wideTarget.c_str()))) {
+			Microsoft::WRL::ComPtr<IPersistFile> persist;
+			const auto query = link->QueryInterface(IID_PPV_ARGS(&persist));
+			if (SUCCEEDED(query)) {
+				const auto wideShortcut = QDir::toNativeSeparators(shortcutPath).toStdWString();
+				ok = SUCCEEDED(persist->Save(wideShortcut.c_str(), TRUE));
+			}
+		}
+	}
+
+	link.Reset();
+	CoUninitialize();
+	return ok;
 }
 
 } // namespace
@@ -768,6 +799,56 @@ private slots:
 		QCOMPARE(result.error, DWORD(ERROR_TIMEOUT));
 	}
 
+	void fileLocationShortcutScanRunsInsideRealHelper() {
+		using namespace qs::windows::process;
+		QTemporaryDir root;
+		QVERIFY(root.isValid());
+		QVERIFY(QDir(root.path()).mkpath(QStringLiteral("scan")));
+		const auto scanRoot = QDir::toNativeSeparators(root.filePath(QStringLiteral("scan")));
+		const auto target = QDir::toNativeSeparators(root.filePath(QStringLiteral("fixture target.exe")));
+		QFile targetFile(target);
+		QVERIFY(targetFile.open(QIODevice::WriteOnly));
+		targetFile.write("fixture");
+		targetFile.close();
+
+		const auto discovered = QDir::toNativeSeparators(
+		    QDir(scanRoot).filePath(QStringLiteral("Fixture.lnk"))
+		);
+		QVERIFY(createShortcut(discovered, target));
+		const auto missingPreferred = QDir::toNativeSeparators(
+		    root.filePath(QStringLiteral("missing-preferred.lnk"))
+		);
+		const auto tracePath = QDir::toNativeSeparators(
+		    root.filePath(QStringLiteral("location-trace.txt"))
+		);
+
+		const auto savedEnvironment = qs::Common::INITIAL_ENVIRONMENT;
+		const auto restoreEnvironment = qScopeGuard([&] {
+			qs::Common::INITIAL_ENVIRONMENT = savedEnvironment;
+		});
+		qs::Common::INITIAL_ENVIRONMENT = QProcessEnvironment::systemEnvironment();
+		qs::Common::INITIAL_ENVIRONMENT.insert(QStringLiteral("QS_PORTABLE_SUITE"), QStringLiteral("process_launch"));
+		qs::Common::INITIAL_ENVIRONMENT.insert(QStringLiteral("QS_TEST_OPEN_LOCATION_TRACE"), tracePath);
+		qs::Common::INITIAL_ENVIRONMENT.insert(QStringLiteral("QS_TEST_OPEN_LOCATION_MODE"), QStringLiteral("success"));
+
+		auto request = FileLocationRequest();
+		request.shortcutPath = missingPreferred;
+		request.targetPath = target;
+		request.name = QStringLiteral("Fixture");
+		request.discoverShortcut = true;
+		request.useDefaultShortcutRoots = false;
+		request.shortcutRoots = {scanRoot};
+
+		const auto result = openFileLocationWithin(request, qs::windows::LaunchDeadline::afterMilliseconds(5000));
+		QCOMPARE(result.status, LaunchStatus::Started);
+		QCOMPARE(result.error, DWORD(ERROR_SUCCESS));
+
+		QFile trace(tracePath);
+		QVERIFY(trace.open(QIODevice::ReadOnly));
+		const auto attempts = QString::fromUtf8(trace.readAll()).split(u'\n', Qt::SkipEmptyParts);
+		QCOMPARE(attempts, QStringList({discovered}));
+	}
+
 	void shellActionRequestIdsAreMonotonic() {
 		const auto first = qs::windows::sys::detail::nextShellActionRequestId();
 		const auto second = qs::windows::sys::detail::nextShellActionRequestId();
@@ -903,6 +984,10 @@ private slots:
 };
 
 int main(int argc, char** argv) {
+	if (const auto result = qs::windows::process::runShellOpenHelper(argc, argv)) {
+		return static_cast<int>(*result);
+	}
+
 	QCoreApplication app(argc, argv);
 	ProcessLaunchTest test;
 	return QTest::qExec(&test, argc, argv);

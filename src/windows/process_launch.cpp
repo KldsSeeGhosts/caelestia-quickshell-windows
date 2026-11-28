@@ -4,6 +4,7 @@
 
 #include <objbase.h>
 #include <exdisp.h>
+#include <propkey.h>
 #include <shellapi.h>
 #include <shldisp.h>
 #include <shlobj.h>
@@ -18,6 +19,7 @@
 
 #include <qcoreapplication.h>
 #include <qdir.h>
+#include <qdiriterator.h>
 #include <qendian.h>
 #include <qfile.h>
 #include <qfileinfo.h>
@@ -428,6 +430,21 @@ LaunchResult activationResultForHresult(HRESULT hr) {
 }
 
 HRESULT selectFileLocationInProcess(const QString& path) {
+#ifdef QS_TEST
+	const auto tracePath = qEnvironmentVariable("QS_TEST_OPEN_LOCATION_TRACE");
+	if (!tracePath.isEmpty()) {
+		QFile trace(tracePath);
+		if (trace.open(QIODevice::WriteOnly | QIODevice::Append)) {
+			trace.write(QDir::toNativeSeparators(path).toUtf8());
+			trace.write("\n");
+		}
+
+		const auto mode = qEnvironmentVariable("QS_TEST_OPEN_LOCATION_MODE");
+		if (mode == QStringLiteral("success")) return S_OK;
+		return HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
+	}
+#endif
+
 	auto wpath = path.toStdWString();
 	PIDLIST_ABSOLUTE pidl = nullptr;
 	auto hr = SHParseDisplayName(wpath.c_str(), nullptr, &pidl, 0, nullptr);
@@ -439,7 +456,154 @@ HRESULT selectFileLocationInProcess(const QString& path) {
 	return hr;
 }
 
-LaunchResult openLocationInProcess(const QString& shortcutPath, const QString& targetPath) {
+QString takeLocationComString(PWSTR raw) {
+	if (raw == nullptr) return QString();
+	auto str = QString::fromWCharArray(raw);
+	CoTaskMemFree(raw);
+	return str;
+}
+
+struct LocationLinkIdentity {
+	QString aumid;
+	QString target;
+};
+
+QString normalizedLocationNamespaceTarget(const QString& target) {
+	auto normalized = target;
+	if (normalized.startsWith(QStringLiteral("shell:::"), Qt::CaseInsensitive)) {
+		normalized.remove(0, QStringLiteral("shell:").size());
+	}
+	return normalized.startsWith(QStringLiteral("::{")) ? normalized.toLower() : QString();
+}
+
+bool sameLocationLinkTarget(const QString& left, const QString& right) {
+	if (left.compare(right, Qt::CaseInsensitive) == 0) return true;
+	const auto leftNamespace = normalizedLocationNamespaceTarget(left);
+	return !leftNamespace.isEmpty() && leftNamespace == normalizedLocationNamespaceTarget(right);
+}
+
+LocationLinkIdentity readLocationLink(const QString& path) {
+	const auto com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+	if (FAILED(com) && com != RPC_E_CHANGED_MODE) return {};
+
+	auto wpath = path.toStdWString();
+	auto link = LocationLinkIdentity();
+	ComPtr<IShellItem2> item;
+	if (SUCCEEDED(SHCreateItemFromParsingName(wpath.c_str(), nullptr, IID_PPV_ARGS(&item)))) {
+		PWSTR raw = nullptr;
+		if (SUCCEEDED(item->GetString(PKEY_AppUserModel_ID, &raw))) {
+			link.aumid = takeLocationComString(raw);
+		}
+
+		raw = nullptr;
+		if (SUCCEEDED(item->GetString(PKEY_Link_TargetParsingPath, &raw))) {
+			link.target = QDir::toNativeSeparators(takeLocationComString(raw));
+		}
+	}
+
+	ComPtr<IShellLinkW> shellLink;
+	if (SUCCEEDED(CoCreateInstance(
+	        CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&shellLink)
+	    )))
+	{
+		ComPtr<IPersistFile> persist;
+		if (SUCCEEDED(shellLink->QueryInterface(IID_PPV_ARGS(&persist)))
+		    && SUCCEEDED(persist->Load(wpath.c_str(), STGM_READ)))
+		{
+			PIDLIST_ABSOLUTE pidl = nullptr;
+			if (SUCCEEDED(shellLink->GetIDList(&pidl)) && pidl != nullptr) {
+				PWSTR parsingName = nullptr;
+				if (SUCCEEDED(SHGetNameFromIDList(pidl, SIGDN_DESKTOPABSOLUTEPARSING, &parsingName))) {
+					link.target = takeLocationComString(parsingName);
+				}
+				CoTaskMemFree(pidl);
+			}
+
+			wchar_t target[MAX_PATH] = {};
+			if (link.target.isEmpty()
+			    && SUCCEEDED(shellLink->GetPath(target, MAX_PATH, nullptr, SLGP_RAWPATH)))
+			{
+				link.target = QDir::toNativeSeparators(QString::fromWCharArray(target));
+			}
+		}
+	}
+
+	item.Reset();
+	shellLink.Reset();
+	if (SUCCEEDED(com)) CoUninitialize();
+	return link;
+}
+
+QStringList locationShortcutRoots(const FileLocationRequest& request) {
+	if (!request.useDefaultShortcutRoots) return request.shortcutRoots;
+
+	auto roots = QStringList();
+	for (const auto& folderId: {FOLDERID_StartMenu, FOLDERID_CommonStartMenu}) {
+		PWSTR raw = nullptr;
+		const auto hr = SHGetKnownFolderPath(folderId, KF_FLAG_DEFAULT, nullptr, &raw);
+		auto root = takeLocationComString(raw);
+		if (SUCCEEDED(hr) && !root.isEmpty()) roots.append(QDir::toNativeSeparators(root));
+	}
+	return roots;
+}
+
+QString discoverLocationShortcut(const FileLocationRequest& request) {
+	auto named = QStringList();
+	auto others = QStringList();
+
+	for (const auto& root: locationShortcutRoots(request)) {
+		auto iter = QDirIterator(
+		    root,
+		    {QStringLiteral("*.lnk")},
+		    QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoSymLinks,
+		    QDirIterator::Subdirectories
+		);
+
+		while (iter.hasNext()) {
+			auto path = QDir::toNativeSeparators(iter.next());
+			auto baseName = iter.fileInfo().completeBaseName();
+			auto isNamed = baseName.compare(request.name, Qt::CaseInsensitive) == 0;
+			(isNamed ? named : others).append(path);
+		}
+	}
+
+	auto fallback = QString();
+	for (const auto* list: {&named, &others}) {
+		for (const auto& path: *list) {
+			auto link = readLocationLink(path);
+
+			if (!link.aumid.isEmpty()) {
+				if (link.aumid.compare(request.token, Qt::CaseInsensitive) == 0) return path;
+				continue;
+			}
+
+			const auto matchesTarget = !link.target.isEmpty()
+			    && (sameLocationLinkTarget(link.target, request.targetPath)
+			        || (!request.linkTarget.isEmpty() && sameLocationLinkTarget(link.target, request.linkTarget)));
+			if (!matchesTarget) continue;
+
+			if (list == &named) return path;
+			if (fallback.isEmpty()) fallback = path;
+		}
+	}
+
+	return fallback;
+}
+
+bool locationFileExists(const QString& path) {
+	const auto wide = QDir::toNativeSeparators(path).toStdWString();
+	return GetFileAttributesW(wide.c_str()) != INVALID_FILE_ATTRIBUTES;
+}
+
+QString resolveLocationShortcut(const FileLocationRequest& request) {
+	for (const auto* candidate: {&request.shortcutPath, &request.cachedShortcutPath}) {
+		if (!candidate->isEmpty() && locationFileExists(*candidate)) return *candidate;
+	}
+	if (!request.discoverShortcut) return {};
+	return discoverLocationShortcut(request);
+}
+
+LaunchResult selectLocationPaths(const QString& shortcutPath, const QString& targetPath) {
 	auto lastError = DWORD(ERROR_FILE_NOT_FOUND);
 	for (const auto& path: {shortcutPath, targetPath}) {
 		if (path.isEmpty()) continue;
@@ -451,6 +615,10 @@ LaunchResult openLocationInProcess(const QString& shortcutPath, const QString& t
 		lastError = errorForHresult(hr);
 	}
 	return detail::launchResultForError(lastError);
+}
+
+LaunchResult openLocationInProcess(const FileLocationRequest& request) {
+	return selectLocationPaths(resolveLocationShortcut(request), request.targetPath);
 }
 
 LaunchResult cleanShellExecute(
@@ -762,6 +930,7 @@ std::optional<DWORD> runShellOpenHelper(int argc, char** argv) {
 	QString target;
 	QString parameters;
 	QString directory;
+	auto locationRequest = FileLocationRequest();
 	auto invokeIdList = false;
 	auto valid = false;
 	if (shellMode) {
@@ -774,10 +943,22 @@ std::optional<DWORD> runShellOpenHelper(int argc, char** argv) {
 			directory = QString::fromWCharArray(args[5]);
 		}
 	} else if (locationMode) {
-		valid = count == 4 && (args[2][0] != L'\0' || args[3][0] != L'\0');
+		valid = count == 11 && (std::wcscmp(args[8], L"0") == 0 || std::wcscmp(args[8], L"1") == 0)
+		    && (std::wcscmp(args[9], L"0") == 0 || std::wcscmp(args[9], L"1") == 0)
+		    && (args[2][0] != L'\0' || args[3][0] != L'\0' || args[4][0] != L'\0');
 		if (valid) {
-			target = QString::fromWCharArray(args[2]);
-			parameters = QString::fromWCharArray(args[3]);
+			locationRequest.shortcutPath = QString::fromWCharArray(args[2]);
+			locationRequest.cachedShortcutPath = QString::fromWCharArray(args[3]);
+			locationRequest.targetPath = QString::fromWCharArray(args[4]);
+			locationRequest.token = QString::fromWCharArray(args[5]);
+			locationRequest.name = QString::fromWCharArray(args[6]);
+			locationRequest.linkTarget = QString::fromWCharArray(args[7]);
+			locationRequest.discoverShortcut = args[8][0] == L'1';
+			locationRequest.useDefaultShortcutRoots = args[9][0] == L'1';
+			const auto roots = QString::fromWCharArray(args[10]);
+			if (!roots.isEmpty()) {
+				locationRequest.shortcutRoots = roots.split(u'|', Qt::SkipEmptyParts);
+			}
 		}
 	} else {
 		const auto expected = activateMode ? 4 : 5;
@@ -803,7 +984,7 @@ std::optional<DWORD> runShellOpenHelper(int argc, char** argv) {
 		auto mayHaveStarted = false;
 		result = explorerResultForHresult(explorerShellExecute(target, parameters, directory, mayHaveStarted));
 	} else if (locationMode) {
-		result = openLocationInProcess(target, parameters);
+		result = openLocationInProcess(locationRequest);
 	} else {
 		result = activationResultForHresult(activateApplicationTokenInProcess(target, parameters));
 	}
@@ -1021,22 +1202,39 @@ LaunchResult activateApplicationToken(
 }
 
 LaunchResult openFileLocationWithin(
-    const QString& shortcutPath,
-    const QString& targetPath,
+    const FileLocationRequest& request,
     const LaunchDeadline& deadline
 ) {
-	if (shortcutPath.contains(QChar::Null) || targetPath.contains(QChar::Null)
-	    || (shortcutPath.isEmpty() && targetPath.isEmpty()))
+	const auto invalidText = [](const QString& value) { return value.contains(QChar::Null); };
+	auto invalid = invalidText(request.shortcutPath) || invalidText(request.cachedShortcutPath)
+	    || invalidText(request.targetPath) || invalidText(request.token) || invalidText(request.name)
+	    || invalidText(request.linkTarget);
+	for (const auto& root: request.shortcutRoots) {
+		invalid = invalid || root.contains(QChar::Null) || root.contains(u'|');
+	}
+	if (invalid
+	    || (request.shortcutPath.isEmpty() && request.cachedShortcutPath.isEmpty()
+	        && request.targetPath.isEmpty()))
 	{
 		return detail::launchResultForError(ERROR_INVALID_PARAMETER);
 	}
+
 	const auto executable = QDir::toNativeSeparators(QCoreApplication::applicationFilePath());
 	if (executable.isEmpty()) return detail::launchResultForError(ERROR_FILE_NOT_FOUND);
 	auto environment = cleanEnvironmentBlock();
 	const auto helperDirectory = QDir::toNativeSeparators(QFileInfo(executable).absolutePath());
 	const auto isolated = detail::runIsolatedLaunchProcess(
 	    executable,
-	    {QString::fromLatin1(OPEN_LOCATION_HELPER_ARG), shortcutPath, targetPath},
+	    {QString::fromLatin1(OPEN_LOCATION_HELPER_ARG),
+	     request.shortcutPath,
+	     request.cachedShortcutPath,
+	     request.targetPath,
+	     request.token,
+	     request.name,
+	     request.linkTarget,
+	     request.discoverShortcut ? QStringLiteral("1") : QStringLiteral("0"),
+	     request.useDefaultShortcutRoots ? QStringLiteral("1") : QStringLiteral("0"),
+	     request.shortcutRoots.join(u'|')},
 	    environment,
 	    deadline,
 	    helperDirectory
@@ -1044,6 +1242,17 @@ LaunchResult openFileLocationWithin(
 	auto result = detail::isolatedHelperLaunchResult(isolated);
 	if (isolated.outcome != detail::IsolatedProcessOutcome::NotStarted) result.usedExplorer = true;
 	return result;
+}
+
+LaunchResult openFileLocationWithin(
+    const QString& shortcutPath,
+    const QString& targetPath,
+    const LaunchDeadline& deadline
+) {
+	auto request = FileLocationRequest();
+	request.shortcutPath = shortcutPath;
+	request.targetPath = targetPath;
+	return openFileLocationWithin(request, deadline);
 }
 
 LaunchResult shellExecuteTarget(

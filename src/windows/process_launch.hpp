@@ -110,8 +110,25 @@ struct LaunchCommand {
     const LaunchDeadline& deadline
 );
 
+struct FileLocationRequest {
+	QString shortcutPath;
+	QString cachedShortcutPath;
+	QString targetPath;
+	QString token;
+	QString name;
+	QString linkTarget;
+	QStringList shortcutRoots;
+	bool discoverShortcut = false;
+	bool useDefaultShortcutRoots = true;
+};
+
 // Explorer file-location selection uses the same replaceable helper boundary.
-// The helper tries the registered shortcut first and then the target path.
+// The helper validates known shortcut candidates, performs any requested Start
+// Menu discovery, and then falls back to the target path.
+[[nodiscard]] LaunchResult openFileLocationWithin(
+    const FileLocationRequest& request,
+    const LaunchDeadline& deadline
+);
 [[nodiscard]] LaunchResult openFileLocationWithin(
     const QString& shortcutPath,
     const QString& targetPath,
