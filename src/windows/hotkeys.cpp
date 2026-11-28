@@ -1426,19 +1426,23 @@ void HotkeyManager::runExec(const Bind& bind) const {
 		commands.append(command);
 	}
 
-	runLauncher([commands, argument = bind.argument, elevate = bind.elevate](const LaunchDeadline& deadline) {
-		auto lastError = DWORD(ERROR_SUCCESS);
-		for (const auto& command: commands) {
-			const auto result = elevate
-			    ? process::launchElevatedCommandWithin(command, {}, nullptr, deadline)
-			    : process::launchCommandWithin(command, {}, nullptr, deadline);
-			if (!shouldTryNextAlternative(result.status)) return;
-			lastError = result.error;
-		}
+	submitLaunchRequest(
+	    QString(),
+	    [commands, argument = bind.argument, elevate = bind.elevate](const LaunchDeadline& deadline) {
+		    auto lastError = DWORD(ERROR_SUCCESS);
+		    for (const auto& command: commands) {
+			    const auto result = elevate
+			        ? process::launchElevatedCommandWithin(command, {}, nullptr, deadline)
+			        : process::launchCommandWithin(command, {}, nullptr, deadline);
+			    if (!shouldTryNextAlternative(result.status)) return result;
+			    lastError = result.error;
+		    }
 
-		qCWarning(logHotkeys) << "Failed to start any alternative of"
-		                      << qs::windows::logId(argument) << "error" << lastError;
-	});
+		    qCWarning(logHotkeys) << "Failed to start any alternative of"
+		                          << qs::windows::logId(argument) << "error" << lastError;
+		    return process::detail::launchResultForError(lastError);
+	    }
+	);
 }
 
 void HotkeyManager::runIpc(const Bind& bind) {

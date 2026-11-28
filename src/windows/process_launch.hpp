@@ -18,8 +18,9 @@ enum class LaunchStatus : quint8 {
 	Started,
 	Cancelled,
 	Failed,
-	Indeterminate, // Explorer disconnected after receiving the request; do not retry.
-	TimedOut,      // The deadline expired before activation was dispatched.
+	Indeterminate,     // Explorer disconnected after receiving the request; do not retry.
+	TimedOut,          // The deadline expired before activation was dispatched.
+	ElevationRequired, // Internal handoff marker; never a terminal scheduler outcome.
 };
 
 struct LaunchResult {

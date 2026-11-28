@@ -37,12 +37,33 @@ struct LaunchRequest {
 	    , deadline(deadline) {}
 };
 
+enum class LaunchLane : quint8 {
+	General,
+	Elevation,
+};
+
 struct LauncherState {
 	std::mutex mutex;
 	std::condition_variable changed;
-	std::deque<std::shared_ptr<LaunchRequest>> queue;
+	std::deque<std::shared_ptr<LaunchRequest>> generalQueue;
+	std::deque<std::shared_ptr<LaunchRequest>> elevationQueue;
 	QHash<QString, quint64> keys;
 };
+
+using LaunchQueue = std::deque<std::shared_ptr<LaunchRequest>>;
+
+LaunchQueue& queueFor(LauncherState& state, LaunchLane lane) {
+	return lane == LaunchLane::General ? state.generalQueue : state.elevationQueue;
+}
+
+const LaunchQueue& queueFor(const LauncherState& state, LaunchLane lane) {
+	return lane == LaunchLane::General ? state.generalQueue : state.elevationQueue;
+}
+
+LaunchExecutionContext executionContextFor(LaunchLane lane) {
+	return lane == LaunchLane::General ? LaunchExecutionContext::GeneralWorker
+	                                   : LaunchExecutionContext::ElevationWorker;
+}
 
 std::atomic<quint64> gNextRequestId {1}; // NOLINT
 
@@ -66,21 +87,25 @@ void removeKeyLocked(LauncherState& state, const LaunchRequest& request) {
 
 std::vector<std::shared_ptr<LaunchRequest>> collectExpiredLocked(LauncherState& state) {
 	std::vector<std::shared_ptr<LaunchRequest>> expired;
-	for (auto it = state.queue.begin(); it != state.queue.end();) {
-		if (!(*it)->deadline.expired()) {
-			++it;
-			continue;
+	for (auto* queue: {&state.generalQueue, &state.elevationQueue}) {
+		for (auto it = queue->begin(); it != queue->end();) {
+			if (!(*it)->deadline.expired()) {
+				++it;
+				continue;
+			}
+			removeKeyLocked(state, **it);
+			expired.push_back(*it);
+			it = queue->erase(it);
 		}
-		removeKeyLocked(state, **it);
-		expired.push_back(*it);
-		it = state.queue.erase(it);
 	}
 	return expired;
 }
 
 LaunchDeadline::Clock::time_point nearestDeadlineLocked(const LauncherState& state) {
 	auto nearest = LaunchDeadline::Clock::time_point::max();
-	for (const auto& request: state.queue) nearest = std::min(nearest, request->deadline.timePoint());
+	for (const auto* queue: {&state.generalQueue, &state.elevationQueue}) {
+		for (const auto& request: *queue) nearest = std::min(nearest, request->deadline.timePoint());
+	}
 	return nearest;
 }
 
@@ -108,7 +133,8 @@ LaunchOutcome outcomeForStatus(process::LaunchStatus status) {
 	case process::LaunchStatus::Cancelled: return LaunchOutcome::Cancelled;
 	case process::LaunchStatus::TimedOut: return LaunchOutcome::TimedOut;
 	case process::LaunchStatus::Indeterminate: return LaunchOutcome::OutcomeUnknown;
-	case process::LaunchStatus::Failed: return LaunchOutcome::Refused;
+	case process::LaunchStatus::Failed:
+	case process::LaunchStatus::ElevationRequired: return LaunchOutcome::Refused;
 	}
 	return LaunchOutcome::Refused;
 }
@@ -129,7 +155,7 @@ LaunchCompletion completionForResult(
 	return {request.requestId, outcomeForStatus(result.status), result.error};
 }
 
-void workerLoop(LauncherState* state) {
+void workerLoop(LauncherState* state, LaunchLane lane) {
 	for (;;) {
 		std::vector<std::shared_ptr<LaunchRequest>> expired;
 		std::shared_ptr<LaunchRequest> request;
@@ -138,9 +164,10 @@ void workerLoop(LauncherState* state) {
 			for (;;) {
 				expired = collectExpiredLocked(*state);
 				if (!expired.empty()) break;
-				if (!state->queue.empty()) {
-					request = state->queue.front();
-					state->queue.pop_front();
+				auto& queue = queueFor(*state, lane);
+				if (!queue.empty()) {
+					request = queue.front();
+					queue.pop_front();
 					break;
 				}
 				state->changed.wait(lock);
@@ -153,13 +180,43 @@ void workerLoop(LauncherState* state) {
 		process::LaunchResult result;
 		{
 			WorkerComApartment com;
+			const auto operationDeadline = request->deadline.forExecutionContext(executionContextFor(lane));
 			try {
-				result = request->operation(request->deadline);
+				if (operationDeadline.expired()) {
+					result = {.status = process::LaunchStatus::TimedOut, .error = ERROR_TIMEOUT};
+				} else {
+					result = request->operation(operationDeadline);
+				}
 			} catch (...) {
 				result = process::detail::launchResultForError(ERROR_GEN_FAILURE);
 			}
 		}
-		const auto completion = completionForResult(*request, result);
+
+		if (result.status == process::LaunchStatus::ElevationRequired && lane == LaunchLane::General) {
+			auto requeued = false;
+			{
+				std::lock_guard lock(state->mutex);
+				if (!request->deadline.expired() && state->elevationQueue.size() < LAUNCH_QUEUE_CAPACITY) {
+					try {
+						state->elevationQueue.push_back(request);
+						requeued = true;
+					} catch (...) {
+						// A failed handoff is terminal below; the dedup key is removed once.
+					}
+				}
+			}
+			if (requeued) {
+				state->changed.notify_all();
+				continue;
+			}
+		}
+
+		auto completion = completionForResult(*request, result);
+		if (result.status == process::LaunchStatus::ElevationRequired && lane == LaunchLane::General
+		    && !request->deadline.expired())
+		{
+			completion = {request->requestId, LaunchOutcome::Refused, ERROR_BUSY};
+		}
 		{
 			std::lock_guard lock(state->mutex);
 			removeKeyLocked(*state, *request);
@@ -176,7 +233,7 @@ void deadlineLoop(LauncherState* state) {
 			std::unique_lock lock(state->mutex);
 			expired = collectExpiredLocked(*state);
 			if (expired.empty()) {
-				if (state->queue.empty()) {
+				if (state->generalQueue.empty() && state->elevationQueue.empty()) {
 					state->changed.wait(lock);
 				} else {
 					state->changed.wait_until(lock, nearestDeadlineLocked(*state));
@@ -191,8 +248,9 @@ LauncherState& launcherState() {
 	static auto* state = [] {
 		auto* state = new LauncherState(); // process-lifetime; workers are never joined at exit
 		for (int i = 0; i < LAUNCH_WORKER_COUNT; ++i) {
-			std::thread(workerLoop, state).detach();
+			std::thread(workerLoop, state, LaunchLane::General).detach();
 		}
+		std::thread(workerLoop, state, LaunchLane::Elevation).detach();
 		std::thread(deadlineLoop, state).detach();
 		return state;
 	}();
@@ -263,7 +321,7 @@ LaunchAdmission submitLaunchRequest(
 			    .error = ERROR_ALREADY_EXISTS,
 			};
 		}
-		if (state.queue.size() >= LAUNCH_QUEUE_CAPACITY) {
+		if (state.generalQueue.size() >= LAUNCH_QUEUE_CAPACITY) {
 			return {
 			    .accepted = false,
 			    .requestId = requestId,
@@ -279,7 +337,12 @@ LaunchAdmission submitLaunchRequest(
 		    LaunchDeadline::afterMilliseconds(timeoutMs)
 		);
 		if (!key.isEmpty()) state.keys.insert(key, requestId);
-		state.queue.push_back(std::move(request));
+		try {
+			state.generalQueue.push_back(std::move(request));
+		} catch (...) {
+			if (!key.isEmpty() && state.keys.value(key) == requestId) state.keys.remove(key);
+			throw;
+		}
 	}
 	state.changed.notify_all();
 	return {

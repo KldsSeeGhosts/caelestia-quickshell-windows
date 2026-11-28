@@ -953,8 +953,12 @@ LaunchResult shellExecuteTargetWithin(
 		if (const auto error = validateElevatedTarget(target); error != ERROR_SUCCESS) {
 			return detail::launchResultForError(error);
 		}
+		if (deadline.executionContext() == LaunchExecutionContext::GeneralWorker) {
+			return {.status = LaunchStatus::ElevationRequired, .error = ERROR_ELEVATION_REQUIRED};
+		}
 		// Runas intentionally stays synchronous so consent.exe keeps the caller's
-		// foreground owner. This path is not retried or hidden behind a worker.
+		// foreground owner. Scheduled work reaches this point only on the dedicated
+		// elevation worker; direct callers keep their existing caller-owned path.
 		return shellExecuteExTarget(target, arguments, directory, verb, owner, invokeIdList);
 	}
 	return detail::launchResultForError(ERROR_NOT_SUPPORTED);
