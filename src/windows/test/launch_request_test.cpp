@@ -4,6 +4,7 @@
 #include <qcoreapplication.h>
 #include <qlist.h>
 #include <qmutex.h>
+#include <qprocess.h>
 #include <qtest.h>
 #include <qvector.h>
 #include <qwaitcondition.h>
@@ -95,7 +96,7 @@ process::LaunchResult runExitChild(const LaunchDeadline& deadline, const QString
 	auto environment = process::cleanEnvironmentBlock();
 	const auto isolated = process::detail::runIsolatedLaunchProcess(
 	    executable,
-	    {QStringLiteral("--suite"), QStringLiteral("launch_request"), QString::fromLatin1(EXIT_CHILD_ARG)},
+	    {QString::fromLatin1(EXIT_CHILD_ARG)},
 	    environment,
 	    deadline
 	);
@@ -110,7 +111,16 @@ process::LaunchResult runExitChild(const LaunchDeadline& deadline, const QString
 class LaunchRequestTest: public QObject {
 	Q_OBJECT
 
+private:
+	QProcessEnvironment savedEnvironment;
+
 private slots:
+	void initTestCase() {
+		this->savedEnvironment = qs::Common::INITIAL_ENVIRONMENT;
+		qs::Common::INITIAL_ENVIRONMENT = QProcessEnvironment::systemEnvironment();
+	}
+
+	void cleanupTestCase() { qs::Common::INITIAL_ENVIRONMENT = this->savedEnvironment; }
 	void blockedWorkersDoNotStarveLaterRequests() {
 		const auto executable = QCoreApplication::applicationFilePath();
 		const auto firstKey = QStringLiteral("test-starvation-first");
@@ -126,7 +136,7 @@ private slots:
 			auto environment = process::cleanEnvironmentBlock();
 			const auto isolated = process::detail::runIsolatedLaunchProcess(
 			    executable,
-			    {QStringLiteral("--suite"), QStringLiteral("launch_request"), QString::fromLatin1(BLOCKING_CHILD_ARG)},
+			    {QString::fromLatin1(BLOCKING_CHILD_ARG)},
 			    environment,
 			    deadline
 			);
