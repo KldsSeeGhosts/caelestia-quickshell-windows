@@ -7,6 +7,7 @@
 #include <qsignalspy.h>
 #include <qtest.h>
 
+#include "../super_drag_flags.hpp"
 #include "../tiling.hpp"
 #include "tiling_fake_desktop.hpp"
 
@@ -987,6 +988,21 @@ private slots:
 		finish(a);
 		QCOMPARE(box(a), boxB);
 		QCOMPARE(box(b), boxA);
+	}
+
+	void superDragFlagMapsToMoveSizeOperation() {
+		QCOMPARE(moveSizeOperationForSuperDragFlags(0), MoveSizeOperation::Move);
+		QCOMPARE(moveSizeOperationForSuperDragFlags(SUPER_DRAG_FLAG_RESIZE), MoveSizeOperation::Resize);
+		QCOMPARE(
+		    moveSizeOperationForSuperDragFlags(
+		        SUPER_DRAG_FLAG_RESIZE | SUPER_DRAG_FLAG_LEFT | SUPER_DRAG_FLAG_TOP
+		    ),
+		    MoveSizeOperation::Resize
+		);
+		QCOMPARE(
+		    moveSizeOperationForSuperDragFlags(SUPER_DRAG_FLAG_LEFT | SUPER_DRAG_FLAG_TOP),
+		    MoveSizeOperation::Move
+		);
 	}
 
 	// The Super-drag controller's explicit resize is authoritative even when
