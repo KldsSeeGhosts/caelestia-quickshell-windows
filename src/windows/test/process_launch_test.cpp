@@ -1,4 +1,4 @@
-#include <array>
+﻿#include <array>
 #include <tuple>
 
 #include <qbuffer.h>
@@ -701,7 +701,7 @@ private slots:
 		QVERIFY(root.isValid());
 		const auto missingExe = QDir::toNativeSeparators(root.filePath(QStringLiteral("missing-fixture.exe")));
 
-		const auto generalDeadline = LaunchDeadline::afterMilliseconds(1000)
+		const auto generalDeadline = qs::windows::LaunchDeadline::afterMilliseconds(1000)
 		    .forExecutionContext(qs::windows::LaunchExecutionContext::GeneralWorker);
 		const auto handoff = shellExecuteTargetWithin(
 		    missingExe,
@@ -716,7 +716,7 @@ private slots:
 		QCOMPARE(handoff.status, LaunchStatus::ElevationRequired);
 		QCOMPARE(handoff.error, DWORD(ERROR_ELEVATION_REQUIRED));
 
-		const auto callerDeadline = LaunchDeadline::afterMilliseconds(1000);
+		const auto callerDeadline = qs::windows::LaunchDeadline::afterMilliseconds(1000);
 		const auto caller = shellExecuteTargetWithin(
 		    missingExe,
 		    {},
@@ -733,7 +733,7 @@ private slots:
 
 	void fileLocationSelectionHonorsAnExpiredDeadline() {
 		using namespace qs::windows::process;
-		const auto expired = LaunchDeadline::afterMilliseconds(0);
+		const auto expired = qs::windows::LaunchDeadline::afterMilliseconds(0);
 		const auto result = openFileLocationWithin(
 		    QStringLiteral("C:\\missing-fixture.lnk"), QStringLiteral("C:\\missing-fixture.exe"), expired
 		);
