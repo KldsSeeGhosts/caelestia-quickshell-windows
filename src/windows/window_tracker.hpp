@@ -26,6 +26,7 @@
 #include "activation_policy.hpp"
 #include "fullscreen_geometry.hpp"
 #include "fullscreen_ownership.hpp"
+#include "move_size_operation.hpp"
 #include "window_style_snapshot.hpp"
 
 namespace qs::windows {
@@ -450,16 +451,16 @@ public:
 	    const std::shared_ptr<WindowActionOrderState>& actionOrder = {}
 	);
 	// The start or end of a Super drag, which moves the window without a
-	// native move-size loop.
-	void noteMoveSize(HWND hwnd, bool started);
+	// native move-size loop. The controller already knows its operation.
+	void noteMoveSize(HWND hwnd, bool started, MoveSizeOperation operation);
 
 signals:
 	void windowAdded(TrackedWindow* window);
 	void windowRemoved(TrackedWindow* window);
 	void activeWindowChanged();
 	void flushed();
-	// `super` is a Super drag (noteMoveSize); otherwise the native loop.
-	void moveSizeStarted(TrackedWindow* window, bool super);
+	// Inferred for the native loop; Super drags report their explicit operation.
+	void moveSizeStarted(TrackedWindow* window, MoveSizeOperation operation);
 	void moveSizeEnded(TrackedWindow* window);
 	// Every location change of a window inside a move-size loop, before the
 	// tracker's own coalesced refresh. Keep handlers cheap.
@@ -496,7 +497,7 @@ private:
 
 	void startEventThread();
 	void onEvent(DWORD event, HWND hwnd, DWORD time, quint64 sequence);
-	void moveSize(HWND hwnd, bool started, bool super);
+	void moveSize(HWND hwnd, bool started, MoveSizeOperation operation);
 	void schedule();
 	void flush();
 

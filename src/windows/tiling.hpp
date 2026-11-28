@@ -23,6 +23,7 @@
 #include <qtmetamacros.h>
 #include <qtypes.h>
 
+#include "move_size_operation.hpp"
 #include "tiling_layout.hpp"
 #include "tiling_persistence.hpp"
 #include "tiling_result.hpp"
@@ -332,8 +333,8 @@ private:
 		}
 	};
 
-	// A move-size loop is classified at its first location change: a resize
-	// changed the size of a window that was not maximized when it started.
+	// Native loops start Unknown and are classified from cursor and edge
+	// evidence; Super drags start with the operation their controller used.
 	enum class DragKind : quint8 { Unknown, Move, Resize };
 
 	struct Drag {
@@ -342,6 +343,7 @@ private:
 		QRect frame;
 		QPoint cursor;
 		QSize threshold;
+		qreal startDpi = 1.0;
 		// The cursor moved past the system drag threshold; the plan is shown.
 		bool active = false;
 		// A plan was shown at some point. Only a drag that never showed one
@@ -433,9 +435,14 @@ private:
 
 	void onActiveWindowChanged();
 	void onRectChanged(TrackedWindow* window);
-	void onMoveSizeStarted(TrackedWindow* window, bool super = false);
+	void onMoveSizeStarted(
+	    TrackedWindow* window, MoveSizeOperation operation = MoveSizeOperation::Inferred
+	);
 	void onMoveSizeEnded(TrackedWindow* window);
 	void onDragMoved(TrackedWindow* window);
+	[[nodiscard]] static DragKind classifyNativeDrag(
+	    const Drag& drag, const QRect& frame, const QPoint& cursor, qreal currentDpi
+	);
 	void onScreensChanged();
 	void verify();
 	void onDeadline();

@@ -94,7 +94,9 @@ class TilingDragTest: public QObject {
 	void begin(TrackedWindow* window, bool super) {
 		const auto& rect = frame(window);
 		fakeDesktop.cursor = super ? rect.center() : QPoint(rect.center().x(), rect.top() + 12);
-		emit WindowTracker::instance()->moveSizeStarted(window, super);
+		emit WindowTracker::instance()->moveSizeStarted(
+		    window, super ? MoveSizeOperation::Move : MoveSizeOperation::Inferred
+		);
 	}
 
 	// The window follows the cursor, as in a native move loop or a Super drag,

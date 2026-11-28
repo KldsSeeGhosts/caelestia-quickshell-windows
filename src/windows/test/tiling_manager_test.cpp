@@ -1153,7 +1153,7 @@ private slots:
 		case 2: cursor.setY(targetBox.top() + 1); break;
 		case 3: cursor.setY(targetBox.bottom() - 1); break;
 		}
-		manager->onMoveSizeStarted(dragged, true);
+		manager->onMoveSizeStarted(dragged, MoveSizeOperation::Move);
 		QCOMPARE(manager->dragging, dragged);
 		fakeDesktop.cursor = cursor;
 		fakeWindow(dragged->hwnd()).frame.moveTopLeft(cursor - QPoint(100, 50));

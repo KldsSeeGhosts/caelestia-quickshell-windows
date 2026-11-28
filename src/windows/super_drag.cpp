@@ -1189,7 +1189,11 @@ LRESULT SuperDragManager::onStarted(HWND hwnd, LPARAM flags) {
 		}
 	}
 
-	tracker->noteMoveSize(hwnd, true);
+	tracker->noteMoveSize(
+	    hwnd,
+	    true,
+	    (flags & FLAG_RESIZE) != 0 ? MoveSizeOperation::Resize : MoveSizeOperation::Move
+	);
 	this->guiDrag.notified = true;
 	return STARTED_WATCHED;
 }
@@ -1229,7 +1233,7 @@ void SuperDragManager::finishGuiDrag(const POINT* delta) {
 			tiling->endEdgeDrag();
 		}
 	} else if (drag.notified) {
-		WindowTracker::instance()->noteMoveSize(drag.hwnd, false);
+		WindowTracker::instance()->noteMoveSize(drag.hwnd, false, MoveSizeOperation::Inferred);
 	}
 }
 

@@ -1063,7 +1063,11 @@ void WindowTracker::onEvent(DWORD event, HWND hwnd, DWORD time, quint64 sequence
 		break;
 	case EVENT_SYSTEM_MOVESIZESTART:
 	case EVENT_SYSTEM_MOVESIZEEND:
-		if (tracked) this->moveSize(hwnd, event == EVENT_SYSTEM_MOVESIZESTART, false);
+		if (tracked) {
+			this->moveSize(
+			    hwnd, event == EVENT_SYSTEM_MOVESIZESTART, MoveSizeOperation::Inferred
+			);
+		}
 		return;
 	default: return;
 	}
@@ -1071,14 +1075,14 @@ void WindowTracker::onEvent(DWORD event, HWND hwnd, DWORD time, quint64 sequence
 	this->schedule();
 }
 
-void WindowTracker::moveSize(HWND hwnd, bool started, bool super) {
+void WindowTracker::moveSize(HWND hwnd, bool started, MoveSizeOperation operation) {
 	auto* window = this->byHwnd.value(hwnd);
 	if (window == nullptr) return;
 	this->dirty[hwnd].state = true;
 
 	if (started) {
 		this->moving.insert(hwnd);
-		emit this->moveSizeStarted(window, super);
+		emit this->moveSizeStarted(window, operation);
 	} else {
 		this->moving.remove(hwnd);
 		emit this->moveSizeEnded(window);
@@ -1087,9 +1091,9 @@ void WindowTracker::moveSize(HWND hwnd, bool started, bool super) {
 	this->schedule();
 }
 
-void WindowTracker::noteMoveSize(HWND hwnd, bool started) {
+void WindowTracker::noteMoveSize(HWND hwnd, bool started, MoveSizeOperation operation) {
 	// Synthetic move-size event, not queued and never a foreground event.
-	this->moveSize(hwnd, started, true);
+	this->moveSize(hwnd, started, operation);
 }
 
 void WindowTracker::schedule() {
