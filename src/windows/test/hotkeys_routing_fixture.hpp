@@ -57,19 +57,6 @@ QString IpcFunction::toString() const { return {}; }
 }
 namespace qs::windows {
 void runLauncher(qs::windows::LauncherTask, const QString&) {}
-LaunchAdmission submitLaunchRequest(
-    const QString&,
-    LaunchOperation,
-    LaunchCompletionCallback,
-    qint64
-) {
-	return {
-	    .accepted = false,
-	    .requestId = 0,
-	    .refusal = LaunchAdmissionRefusal::Invalid,
-	    .error = ERROR_NOT_SUPPORTED,
-	};
-}
 // Inert services keep their real Qt signals but have no platform observers.
 InputMaskTracker::InputMaskTracker(QObject* parent): QObject(parent) {}
 InputMaskTracker::~InputMaskTracker() = default;
