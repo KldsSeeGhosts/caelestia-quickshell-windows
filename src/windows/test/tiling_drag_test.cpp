@@ -1,3 +1,4 @@
+#include <cmath>
 #include <utility>
 
 #include <qguiapplication.h>
@@ -89,14 +90,23 @@ class TilingDragTest: public QObject {
 
 	static QRect& frame(TrackedWindow* window) { return fakeWindow(window->hwnd()).frame; }
 
+	void beginOperation(TrackedWindow* window, MoveSizeOperation operation, const QPoint& cursor) {
+		fakeDesktop.cursor = cursor;
+		emit WindowTracker::instance()->moveSizeStarted(window, operation);
+	}
+
 	// A title-bar drag holds the window 12 px below its top edge; a Super drag
 	// grabs wherever the cursor is, here the middle of the window.
 	void begin(TrackedWindow* window, bool super) {
 		const auto& rect = frame(window);
-		fakeDesktop.cursor = super ? rect.center() : QPoint(rect.center().x(), rect.top() + 12);
-		emit WindowTracker::instance()->moveSizeStarted(
-		    window, super ? MoveSizeOperation::Move : MoveSizeOperation::Inferred
-		);
+		const auto cursor = super ? rect.center() : QPoint(rect.center().x(), rect.top() + 12);
+		beginOperation(window, super ? MoveSizeOperation::Move : MoveSizeOperation::Inferred, cursor);
+	}
+
+	void updateMonitor(FakeWindow& native, const QPoint& cursor) {
+		for (qsizetype i = 0; i < fakeDesktop.monitors.size(); i++) {
+			if (fakeDesktop.monitors.at(i).monitor.contains(cursor)) native.monitor = static_cast<int>(i);
+		}
 	}
 
 	// The window follows the cursor, as in a native move loop or a Super drag,
@@ -105,9 +115,30 @@ class TilingDragTest: public QObject {
 		auto& native = fakeWindow(window->hwnd());
 		native.frame.translate(cursor - fakeDesktop.cursor);
 		fakeDesktop.cursor = cursor;
-		for (qsizetype i = 0; i < fakeDesktop.monitors.size(); i++) {
-			if (fakeDesktop.monitors.at(i).monitor.contains(cursor)) native.monitor = static_cast<int>(i);
-		}
+		updateMonitor(native, cursor);
+		emit WindowTracker::instance()->movingLocationChanged(window);
+	}
+
+	// A coalesced first location event after a DPI crossing: the frame has
+	// jumped with the cursor and Windows has scaled its physical size once.
+	void moveToScaled(TrackedWindow* window, const QPoint& cursor, qreal scale) {
+		auto& native = fakeWindow(window->hwnd());
+		const auto grab = fakeDesktop.cursor - native.frame.topLeft();
+		native.frame.setSize(
+		    QSize(
+		        static_cast<int>(std::lround(native.frame.width() * scale)),
+		        static_cast<int>(std::lround(native.frame.height() * scale))
+		    )
+		);
+		native.frame.moveTopLeft(
+		    cursor
+		    - QPoint(
+		        static_cast<int>(std::lround(grab.x() * scale)),
+		        static_cast<int>(std::lround(grab.y() * scale))
+		    )
+		);
+		fakeDesktop.cursor = cursor;
+		updateMonitor(native, cursor);
 		emit WindowTracker::instance()->movingLocationChanged(window);
 	}
 
@@ -782,17 +813,143 @@ private slots:
 		QCOMPARE(box(b), boxA);
 	}
 
+	// The first delivered location event already crosses a DPI boundary: the
+	// window both jumps to the destination monitor and physically rescales.
+	// No smaller intermediate event exists for Windows to deliver first.
+	void coalescedFirstLocationDpiResizeStillMoves_data() {
+		QTest::addColumn<qreal>("dpr");
+		QTest::addColumn<bool>("super");
+		for (auto dpr: {1.5, 2.0}) {
+			for (auto super: {false, true}) {
+				auto name = QByteArray::number(dpr) + (super ? "-super" : "-caption");
+				QTest::newRow(name.constData()) << qreal(dpr) << super;
+			}
+		}
+	}
+
+	void coalescedFirstLocationDpiResizeStillMoves() {
+		QFETCH(qreal, dpr);
+		QFETCH(bool, super);
+		auto* destination = addMonitor(
+		    QRect(-3840, -403, 3840, 2160), dpr, QStringLiteral("fixture-dpi-destination")
+		);
+		auto* a = add(1, 0);
+		add(2, 0);
+		enable();
+		begin(a, super);
+		moveToScaled(a, fakeDesktop.monitors.at(1).monitor.center(), dpr);
+		QCOMPARE(manager->drag.kind, TilingManager::DragKind::Move);
+		QVERIFY(manager->dragActive());
+		QCOMPARE(manager->drag.plan.mode, Mode::Move);
+		QCOMPARE(manager->drag.plan.screen, destination);
+		const auto landing = manager->drag.plan.landing;
+		finish(a);
+		QCOMPARE(frame(a), landing);
+		QCOMPARE(manager->managed.at(a).layout->screen.data(), destination);
+	}
+
+	// The reverse crossing physically shrinks the window on its first event.
+	void reverseFirstLocationDpiResizeStillMoves_data() { gestures(); }
+
+	void reverseFirstLocationDpiResizeStillMoves() {
+		QFETCH(bool, super);
+		addMonitor(QRect(1920, 0, 3840, 2160), 2.0, QStringLiteral("fixture-dpi-source"));
+		auto* a = add(1, 1);
+		add(2, 1);
+		enable();
+		begin(a, super);
+		moveToScaled(a, fakeDesktop.monitors.at(0).monitor.center(), 0.5);
+		QCOMPARE(manager->drag.kind, TilingManager::DragKind::Move);
+		QVERIFY(manager->dragActive());
+		QCOMPARE(manager->drag.plan.mode, Mode::Move);
+		const auto landing = manager->drag.plan.landing;
+		finish(a);
+		QCOMPARE(frame(a), landing);
+		QCOMPARE(manager->managed.at(a).layout->screen.data(), QGuiApplication::primaryScreen());
+	}
+
+	// Aero Snap can be part of the first delivered frame too. The caption
+	// start and cursor translation keep this a move even though one edge of
+	// the snapped rectangle happens to stay anchored.
+	void firstLocationSnapResizeStillMoves() {
+		auto* a = add(1);
+		auto* b = add(2);
+		enable();
+		const auto boxA = box(a);
+		const auto boxB = box(b);
+		const auto tile = frame(a);
+		begin(a, false);
+		frame(a) = QRect(boxB.left(), tile.top(), boxB.width(), boxB.height() / 2);
+		fakeDesktop.cursor = boxB.center();
+		emit WindowTracker::instance()->movingLocationChanged(a);
+		QCOMPARE(manager->drag.kind, TilingManager::DragKind::Move);
+		QVERIFY(manager->dragActive());
+		QCOMPARE(manager->drag.plan.mode, Mode::Swap);
+		finish(a);
+		QCOMPARE(box(a), boxB);
+		QCOMPARE(box(b), boxA);
+	}
+
+	// A maximized window restored by the move changes size on its first
+	// location event. That restore is still part of the move, not a resize.
+	void maximizedRestoreFirstLocationStillMoves() {
+		auto* a = add(1);
+		auto* b = add(2);
+		enable();
+		const auto boxA = box(a);
+		const auto boxB = box(b);
+		fakeWindow(a->hwnd()).maximized = true;
+		emit a->maximizedChanged();
+		manager->sync();
+		begin(a, false);
+		const auto cursor = boxB.center();
+		const auto delta = cursor - fakeDesktop.cursor;
+		auto& native = fakeWindow(a->hwnd());
+		native.maximized = false;
+		emit a->maximizedChanged();
+		native.frame.setSize(QSize(native.frame.width() / 2, native.frame.height() / 2));
+		native.frame.translate(delta);
+		fakeDesktop.cursor = cursor;
+		emit WindowTracker::instance()->movingLocationChanged(a);
+		QCOMPARE(manager->drag.kind, TilingManager::DragKind::Move);
+		QVERIFY(manager->dragActive());
+		finish(a);
+		QCOMPARE(box(a), boxB);
+		QCOMPARE(box(b), boxA);
+	}
+
+	// The Super-drag controller's explicit resize is authoritative even when
+	// the first rectangle has not yet formed enough native resize evidence.
+	void superResizeIsNotReinferred() {
+		auto* a = add(1);
+		auto* b = add(2);
+		enable();
+		const auto boxA = box(a);
+		beginOperation(a, MoveSizeOperation::Resize, frame(a).center());
+		QCOMPARE(manager->drag.kind, TilingManager::DragKind::Resize);
+		auto& native = fakeWindow(a->hwnd());
+		native.frame.setWidth(native.frame.width() + 100);
+		fakeDesktop.cursor += QPoint(100, 0);
+		emit WindowTracker::instance()->movingLocationChanged(a);
+		QVERIFY(!manager->dragActive());
+		finish(a);
+		QCOMPARE(box(a).left(), boxA.left());
+		QVERIFY(box(a).width() > boxA.width() + 50);
+		QVERIFY(box(b).left() > boxA.right());
+	}
+
 	void borderResizeKeepsMoveEdge() {
 		auto* a = add(1);
 		auto* b = add(2);
 		enable();
 		const auto boxA = box(a);
 		QSignalSpy changed(manager, &TilingManager::dragChanged);
-		begin(a, false);
-		// The right border follows the cursor 100 px into B.
+		// The gesture starts on the right border, which follows the cursor 100 px into B.
 		auto& native = fakeWindow(a->hwnd());
+		const auto grab = QPoint(native.frame.left() + native.frame.width() - 1, native.frame.center().y());
+		beginOperation(a, MoveSizeOperation::Inferred, grab);
 		native.frame.setWidth(native.frame.width() + 100);
-		fakeDesktop.cursor = QPoint(native.frame.right(), native.frame.center().y());
+		fakeDesktop.cursor = grab + QPoint(100, 0);
 		emit WindowTracker::instance()->movingLocationChanged(a);
 		QCOMPARE(manager->drag.kind, TilingManager::DragKind::Resize);
 		QVERIFY(!manager->dragActive());
