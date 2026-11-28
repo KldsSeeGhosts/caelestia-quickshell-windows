@@ -19,6 +19,7 @@
 
 #include "activation_policy.hpp"
 #include "focus_monitor.hpp"
+#include "input_timing.hpp"
 #include "window_responsiveness.hpp"
 
 namespace qs::windows {
@@ -172,6 +173,8 @@ void runLauncher(std::function<void()> task) {
 
 namespace {
 
+thread_local uint64_t tActiveForegroundOpId = 0; // NOLINT
+
 // Accepted Windows limitation, kept from the old forceForegroundWindow(): a
 // key swallowed by the WH_KEYBOARD_LL hook was never delivered to this process,
 // so Windows does not treat the shell as having received the last input event
@@ -191,9 +194,42 @@ bool forceForegroundFromHook(HWND hwnd) {
 	if (foregroundThread == 0 || foregroundThread == ownThread) return false;
 	if (!windowResponding(foreground)) return false;
 
-	if (!AttachThreadInput(ownThread, foregroundThread, TRUE)) return false;
+	const bool trace = input_timing::enabled();
+	const uint64_t opId =
+	    trace ? (tActiveForegroundOpId != 0 ? tActiveForegroundOpId : input_timing::nextOperationId())
+	          : 0ULL;
+	const uint64_t threadToken = trace ? input_timing::opaqueToken(foregroundThread) : 0ULL;
+
+	const uint64_t attachStartNs = trace ? input_timing::nowNs() : 0ULL;
+	const BOOL attached = AttachThreadInput(ownThread, foregroundThread, TRUE);
+	if (trace) {
+		input_timing::record(
+		    input_timing::TimingKind::ForegroundAttach,
+		    attachStartNs,
+		    input_timing::nowNs(),
+		    opId,
+		    attached != FALSE ? 1 : 0,
+		    threadToken,
+		    0
+		);
+	}
+	if (!attached) return false;
+
 	auto ok = SetForegroundWindow(hwnd) != FALSE;
-	AttachThreadInput(ownThread, foregroundThread, FALSE);
+
+	const uint64_t detachStartNs = trace ? input_timing::nowNs() : 0ULL;
+	const BOOL detached = AttachThreadInput(ownThread, foregroundThread, FALSE);
+	if (trace) {
+		input_timing::record(
+		    input_timing::TimingKind::ForegroundDetach,
+		    detachStartNs,
+		    input_timing::nowNs(),
+		    opId,
+		    detached != FALSE ? 1 : 0,
+		    threadToken,
+		    ok ? 1u : 0u
+		);
+	}
 
 	if (ok) SetFocus(hwnd);
 	return ok;
@@ -202,10 +238,32 @@ bool forceForegroundFromHook(HWND hwnd) {
 } // namespace
 
 bool requestForegroundWindow(HWND hwnd, ActivationSource source) {
-	if (hwnd == nullptr) return false;
+	const bool trace = input_timing::enabled();
+	const uint64_t prevOpId = tActiveForegroundOpId;
+	const uint64_t opId = trace ? input_timing::nextOperationId() : 0ULL;
+	const uint64_t startNs = trace ? input_timing::nowNs() : 0ULL;
+	if (trace) tActiveForegroundOpId = opId;
+
+	auto finish = [&](bool granted) {
+		if (trace) {
+			tActiveForegroundOpId = prevOpId;
+			input_timing::record(
+			    input_timing::TimingKind::ForegroundRequest,
+			    startNs,
+			    input_timing::nowNs(),
+			    opId,
+			    granted ? 1 : 0,
+			    input_timing::opaqueToken(reinterpret_cast<uintptr_t>(hwnd)),
+			    static_cast<uint32_t>(source)
+			);
+		}
+		return granted;
+	};
+
+	if (hwnd == nullptr) return finish(false);
 
 	auto* foreground = GetForegroundWindow();
-	if (foreground == hwnd) return true;
+	if (foreground == hwnd) return finish(true);
 
 	DWORD targetPid = 0;
 	GetWindowThreadProcessId(hwnd, &targetPid);
@@ -221,11 +279,11 @@ bool requestForegroundWindow(HWND hwnd, ActivationSource source) {
 
 	// One request. A refusal means the foreground lock did not recognize an
 	// input event for the shell; report it instead of forcing or retrying.
-	if (SetForegroundWindow(hwnd)) return true;
+	if (SetForegroundWindow(hwnd)) return finish(true);
 
 	// Only a swallowed hook key has no documented permission. The escalation
 	// is still a single call, never a retry loop.
-	return mayForceForeground(source) && forceForegroundFromHook(hwnd);
+	return finish(mayForceForeground(source) && forceForegroundFromHook(hwnd));
 }
 
 ActivationSource activationSourceForCurrentState() {
