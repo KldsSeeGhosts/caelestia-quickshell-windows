@@ -899,37 +899,14 @@ DWORD showProperties(const QString& path, HWND owner) {
 	return error;
 }
 
-bool selectInExplorer(const QString& id, const QString& path) {
-	auto wpath = path.toStdWString();
-	PIDLIST_ABSOLUTE pidl = nullptr;
-
-	auto hr = SHParseDisplayName(wpath.c_str(), nullptr, &pidl, 0, nullptr);
-	if (FAILED(hr)) {
-		qCDebug(logAppActions) << "SHParseDisplayName failed for"
-		                       << qs::windows::logId(id) << ":" << Qt::hex << hr;
-		return false;
+process::LaunchResult openLocation(const QString& id, const AppActionInfo& app, const LaunchDeadline& deadline) {
+	const auto shortcut = startMenuShortcut(app, ShortcutLookupMode::Unfiltered);
+	const auto result = process::openFileLocationWithin(shortcut, app.target, deadline);
+	if (!result.started()) {
+		qCWarning(logAppActions) << "Could not open the file location of"
+		                         << qs::windows::logId(id) << ":" << result.error;
 	}
-
-	AllowSetForegroundWindow(ASFW_ANY);
-	hr = SHOpenFolderAndSelectItems(pidl, 0, nullptr, 0);
-	ILFree(pidl);
-
-	if (FAILED(hr)) {
-		qCDebug(logAppActions) << "SHOpenFolderAndSelectItems failed for"
-		                       << qs::windows::logId(id) << ":" << Qt::hex << hr;
-		return false;
-	}
-
-	return true;
-}
-
-void openLocation(const QString& id, const AppActionInfo& app) {
-	auto shortcut = startMenuShortcut(app, ShortcutLookupMode::Unfiltered);
-	if (!shortcut.isEmpty() && selectInExplorer(id, shortcut)) return;
-	if (selectInExplorer(id, app.target)) return;
-
-	qCWarning(logAppActions) << "Could not open the file location of"
-	                         << qs::windows::logId(id);
+	return result;
 }
 
 void openSettings(const QString& id, const QString& uri) {
@@ -1205,9 +1182,9 @@ bool AppActions::openFileLocation(const QString& entryId) {
 	auto app = this->details(entryId);
 	if (!app.canOpenLocation) return false;
 
-	runLauncher(
-		[id = entryId, app](const LaunchDeadline&) { openLocation(id, app); },
-		launchRequestKey(QStringLiteral("open-location"), entryId)
+	submitLaunchRequest(
+	    launchRequestKey(QStringLiteral("open-location"), entryId),
+	    [id = entryId, app](const LaunchDeadline& deadline) { return openLocation(id, app, deadline); }
 	);
 	return true;
 }

@@ -109,6 +109,14 @@ struct LaunchCommand {
     const LaunchDeadline& deadline
 );
 
+// Explorer file-location selection uses the same replaceable helper boundary.
+// The helper tries the registered shortcut first and then the target path.
+[[nodiscard]] LaunchResult openFileLocationWithin(
+    const QString& shortcutPath,
+    const QString& targetPath,
+    const LaunchDeadline& deadline
+);
+
 // Internal early-entry mode for launch helpers. An ordinary invocation returns
 // nullopt so it can continue through the normal CLI.
 [[nodiscard]] std::optional<DWORD> runShellOpenHelper(int argc, char** argv);
@@ -151,6 +159,10 @@ struct IsolatedProcessResult {
 	DWORD error = ERROR_GEN_FAILURE;
 	DWORD exitCode = ERROR_GEN_FAILURE;
 	DWORD processId = 0;
+	bool terminationSucceeded = false;
+	DWORD terminationError = ERROR_SUCCESS;
+	bool reapSucceeded = false;
+	DWORD reapError = ERROR_SUCCESS;
 };
 
 // Small process boundary shared by production launch helpers and the launch
@@ -163,6 +175,12 @@ struct IsolatedProcessResult {
     const LaunchDeadline& deadline,
     const QString& processWorkingDirectory = QString()
 );
+
+// Production helpers answer with a tagged status word. Anything missing or
+// malformed after process creation is indeterminate and must not be retried.
+[[nodiscard]] DWORD encodeHelperLaunchReply(LaunchStatus status, DWORD error);
+[[nodiscard]] bool decodeHelperLaunchReply(DWORD exitCode, LaunchResult& result);
+[[nodiscard]] LaunchResult isolatedHelperLaunchResult(const IsolatedProcessResult& isolated);
 
 [[nodiscard]] inline LaunchResult launchResultForError(DWORD error) {
 	return {

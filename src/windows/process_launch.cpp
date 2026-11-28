@@ -20,16 +20,20 @@
 #include <qendian.h>
 #include <qfile.h>
 #include <qfileinfo.h>
+#include <qloggingcategory.h>
 #include <qstandardpaths.h>
 #include <qtenvironmentvariables.h>
 
 #include "../core/common.hpp"
+#include "../core/logcat.hpp"
 
 using Microsoft::WRL::ComPtr;
 
 namespace qs::windows::process {
 
 namespace {
+
+QS_LOGGING_CATEGORY(logProcessLaunch, "quickshell.windows.processlaunch", QtWarningMsg);
 
 #ifndef IO_REPARSE_TAG_APPEXECLINK
 constexpr DWORD IO_REPARSE_TAG_APPEXECLINK = 0x8000001BL;
@@ -38,6 +42,7 @@ constexpr DWORD IO_REPARSE_TAG_APPEXECLINK = 0x8000001BL;
 constexpr auto SHELL_OPEN_HELPER_ARG = "--internal-windows-shell-open";
 constexpr auto EXPLORER_OPEN_HELPER_ARG = "--internal-windows-explorer-open";
 constexpr auto ACTIVATE_TOKEN_HELPER_ARG = "--internal-windows-activate-token";
+constexpr auto OPEN_LOCATION_HELPER_ARG = "--internal-windows-open-location";
 constexpr DWORD HELPER_REAP_TIMEOUT_MS = 1000;
 
 bool looksLikePath(QStringView program) {
@@ -338,8 +343,7 @@ HRESULT explorerShellExecute(
 	hr = shell->ShellExecute(file.get(), args.value, directory.value, operation.value, show.value);
 	// A disconnect during the call is not proof that Explorer did not launch
 	// the target. Failures during discovery, before ShellExecute, are retryable.
-	mayHaveStarted = hr == RPC_E_SERVER_DIED || hr == RPC_E_DISCONNECTED
-	              || hr == RPC_E_CALL_CANCELED || hr == HRESULT_FROM_WIN32(RPC_S_CALL_FAILED);
+	mayHaveStarted = explorerRpcMayHaveStarted(hr);
 	return hr;
 }
 
@@ -383,22 +387,9 @@ DWORD errorForHresult(HRESULT hr) {
 	return ERROR_GEN_FAILURE;
 }
 
-template <typename Interpret>
-LaunchResult isolatedLaunchResult(
-    const detail::IsolatedProcessResult& isolated,
-    Interpret&& interpret
-) {
-	switch (isolated.outcome) {
-	case detail::IsolatedProcessOutcome::NotStarted:
-		return {.status = LaunchStatus::TimedOut, .error = ERROR_TIMEOUT};
-	case detail::IsolatedProcessOutcome::TimedOut:
-		return {.status = LaunchStatus::Indeterminate, .error = ERROR_TIMEOUT};
-	case detail::IsolatedProcessOutcome::Failed:
-		return detail::launchResultForError(isolated.error);
-	case detail::IsolatedProcessOutcome::Exited:
-		return interpret(isolated.exitCode);
-	}
-	return detail::launchResultForError(ERROR_GEN_FAILURE);
+bool explorerRpcMayHaveStarted(HRESULT hr) {
+	return hr == RPC_E_SERVER_DIED || hr == RPC_E_DISCONNECTED || hr == RPC_E_CALL_CANCELED
+	    || hr == HRESULT_FROM_WIN32(RPC_S_CALL_FAILED);
 }
 
 HRESULT activateApplicationTokenInProcess(const QString& token, const QString& arguments) {
@@ -422,18 +413,43 @@ HRESULT activateApplicationTokenInProcess(const QString& token, const QString& a
 	);
 }
 
-LaunchResult explorerResultForHresult(DWORD value) {
-	// Helper argument and COM initialization failures are ordinary positive
-	// Win32 codes, while Explorer's RPC result is a bit-cast HRESULT.
-	if (value != ERROR_SUCCESS && static_cast<int32_t>(value) > 0) {
-		return detail::launchResultForError(value);
+LaunchResult explorerResultForHresult(HRESULT hr) {
+	if (explorerRpcMayHaveStarted(hr)) {
+		return {.status = LaunchStatus::Indeterminate, .error = ERROR_GEN_FAILURE};
 	}
-	const auto hr = static_cast<HRESULT>(value);
-	const auto mayHaveStarted = hr == RPC_E_SERVER_DIED || hr == RPC_E_DISCONNECTED
-	    || hr == RPC_E_CALL_CANCELED || hr == HRESULT_FROM_WIN32(RPC_S_CALL_FAILED);
-	if (mayHaveStarted) return {.status = LaunchStatus::Indeterminate, .error = ERROR_GEN_FAILURE};
 	if (FAILED(hr)) return detail::launchResultForError(errorForHresult(hr));
 	return {.status = LaunchStatus::Started, .error = ERROR_SUCCESS, .usedExplorer = true};
+}
+
+LaunchResult activationResultForHresult(HRESULT hr) {
+	if (FAILED(hr)) return detail::launchResultForError(errorForHresult(hr));
+	return {.status = LaunchStatus::Started, .error = ERROR_SUCCESS};
+}
+
+HRESULT selectFileLocationInProcess(const QString& path) {
+	auto wpath = path.toStdWString();
+	PIDLIST_ABSOLUTE pidl = nullptr;
+	auto hr = SHParseDisplayName(wpath.c_str(), nullptr, &pidl, 0, nullptr);
+	if (FAILED(hr)) return hr;
+
+	AllowSetForegroundWindow(ASFW_ANY);
+	hr = SHOpenFolderAndSelectItems(pidl, 0, nullptr, 0);
+	ILFree(pidl);
+	return hr;
+}
+
+LaunchResult openLocationInProcess(const QString& shortcutPath, const QString& targetPath) {
+	auto lastError = DWORD(ERROR_FILE_NOT_FOUND);
+	for (const auto& path: {shortcutPath, targetPath}) {
+		if (path.isEmpty()) continue;
+		const auto hr = selectFileLocationInProcess(path);
+		if (SUCCEEDED(hr)) return {.status = LaunchStatus::Started, .error = ERROR_SUCCESS};
+		if (explorerRpcMayHaveStarted(hr)) {
+			return {.status = LaunchStatus::Indeterminate, .error = ERROR_GEN_FAILURE};
+		}
+		lastError = errorForHresult(hr);
+	}
+	return detail::launchResultForError(lastError);
 }
 
 LaunchResult cleanShellExecute(
@@ -462,9 +478,7 @@ LaunchResult cleanShellExecute(
 	    helperDirectory
 	);
 
-	auto result = isolatedLaunchResult(isolated, [](DWORD exitCode) {
-		return detail::launchResultForError(exitCode);
-	});
+	auto result = detail::isolatedHelperLaunchResult(isolated);
 	if (isolated.outcome != detail::IsolatedProcessOutcome::NotStarted) result.usedShell = true;
 	return result;
 }
@@ -550,7 +564,7 @@ LaunchResult explorerOpen(
 	    deadline,
 	    helperDirectory
 	);
-	auto result = isolatedLaunchResult(isolated, explorerResultForHresult);
+	auto result = detail::isolatedHelperLaunchResult(isolated);
 	if (isolated.outcome != detail::IsolatedProcessOutcome::NotStarted) result.usedExplorer = true;
 	return result;
 }
@@ -558,6 +572,81 @@ LaunchResult explorerOpen(
 } // namespace
 
 namespace detail {
+
+namespace {
+
+constexpr DWORD HELPER_REPLY_TAGGED_MASK = 0xfff00000;
+constexpr DWORD HELPER_REPLY_TAGGED_VALUE = 0x51100000;
+constexpr DWORD HELPER_REPLY_ERROR_MASK = 0x0000ffff;
+constexpr DWORD HELPER_REPLY_STATUS_SHIFT = 16;
+constexpr DWORD HELPER_REPLY_STATUS_MASK = 0x0f;
+constexpr DWORD HELPER_STATUS_STARTED = 1;
+constexpr DWORD HELPER_STATUS_FAILED = 2;
+constexpr DWORD HELPER_STATUS_CANCELLED = 3;
+constexpr DWORD HELPER_STATUS_INDETERMINATE = 4;
+
+DWORD helperStatusCode(LaunchStatus status) {
+	switch (status) {
+	case LaunchStatus::Started: return HELPER_STATUS_STARTED;
+	case LaunchStatus::Cancelled: return HELPER_STATUS_CANCELLED;
+	case LaunchStatus::Indeterminate: return HELPER_STATUS_INDETERMINATE;
+	case LaunchStatus::Failed:
+	case LaunchStatus::TimedOut:
+	case LaunchStatus::ElevationRequired: return HELPER_STATUS_FAILED;
+	}
+	return HELPER_STATUS_FAILED;
+}
+
+} // namespace
+
+DWORD encodeHelperLaunchReply(LaunchStatus status, DWORD error) {
+	const auto protocolError = error <= HELPER_REPLY_ERROR_MASK ? error : DWORD(ERROR_GEN_FAILURE);
+	return HELPER_REPLY_TAGGED_VALUE | (helperStatusCode(status) << HELPER_REPLY_STATUS_SHIFT)
+	    | protocolError;
+}
+
+bool decodeHelperLaunchReply(DWORD exitCode, LaunchResult& result) {
+	if ((exitCode & HELPER_REPLY_TAGGED_MASK) != HELPER_REPLY_TAGGED_VALUE) return false;
+	const auto statusCode = (exitCode >> HELPER_REPLY_STATUS_SHIFT) & HELPER_REPLY_STATUS_MASK;
+	const auto error = exitCode & HELPER_REPLY_ERROR_MASK;
+
+	switch (statusCode) {
+	case HELPER_STATUS_STARTED:
+		if (error != ERROR_SUCCESS) return false;
+		result = {.status = LaunchStatus::Started, .error = ERROR_SUCCESS};
+		return true;
+	case HELPER_STATUS_FAILED:
+		if (error == ERROR_SUCCESS) return false;
+		result = {.status = LaunchStatus::Failed, .error = error};
+		return true;
+	case HELPER_STATUS_CANCELLED:
+		if (error != ERROR_CANCELLED) return false;
+		result = {.status = LaunchStatus::Cancelled, .error = ERROR_CANCELLED};
+		return true;
+	case HELPER_STATUS_INDETERMINATE:
+		if (error == ERROR_SUCCESS) return false;
+		result = {.status = LaunchStatus::Indeterminate, .error = error};
+		return true;
+	default: return false;
+	}
+}
+
+LaunchResult isolatedHelperLaunchResult(const IsolatedProcessResult& isolated) {
+	if (isolated.outcome == IsolatedProcessOutcome::NotStarted) {
+		return {.status = LaunchStatus::TimedOut, .error = ERROR_TIMEOUT};
+	}
+	if (isolated.outcome == IsolatedProcessOutcome::Failed && isolated.processId == 0) {
+		return launchResultForError(isolated.error);
+	}
+	if (isolated.outcome == IsolatedProcessOutcome::Exited) {
+		auto result = LaunchResult();
+		if (decodeHelperLaunchReply(isolated.exitCode, result)) return result;
+	}
+	return {
+	    .status = LaunchStatus::Indeterminate,
+	    .error = isolated.error == ERROR_SUCCESS ? DWORD(ERROR_GEN_FAILURE) : isolated.error,
+	};
+}
 
 IsolatedProcessResult runIsolatedLaunchProcess(
     const QString& executable,
@@ -624,8 +713,28 @@ IsolatedProcessResult runIsolatedLaunchProcess(
 	}
 
 	if (result.outcome != IsolatedProcessOutcome::Exited) {
-		TerminateProcess(process.hProcess, ERROR_TIMEOUT);
-		WaitForSingleObject(process.hProcess, HELPER_REAP_TIMEOUT_MS);
+		if (TerminateProcess(process.hProcess, ERROR_TIMEOUT)) {
+			result.terminationSucceeded = true;
+		} else {
+			result.terminationError = GetLastError();
+		}
+
+		const auto reap = WaitForSingleObject(process.hProcess, HELPER_REAP_TIMEOUT_MS);
+		if (reap == WAIT_OBJECT_0) {
+			result.reapSucceeded = true;
+		} else if (reap == WAIT_FAILED) {
+			result.reapError = GetLastError();
+		} else if (reap == WAIT_TIMEOUT) {
+			result.reapError = ERROR_TIMEOUT;
+		} else {
+			result.reapError = ERROR_GEN_FAILURE;
+		}
+
+		if (!result.terminationSucceeded || !result.reapSucceeded) {
+			qCWarning(logProcessLaunch) << "Could not confirm launch helper cleanup for pid"
+			                          << result.processId << "termination error" << result.terminationError
+			                          << "reap error" << result.reapError;
+		}
 	}
 	CloseHandle(process.hProcess);
 	return result;
@@ -638,11 +747,16 @@ std::optional<DWORD> runShellOpenHelper(int argc, char** argv) {
 	const auto shellMode = qstrcmp(argv[1], SHELL_OPEN_HELPER_ARG) == 0;
 	const auto explorerMode = qstrcmp(argv[1], EXPLORER_OPEN_HELPER_ARG) == 0;
 	const auto activateMode = qstrcmp(argv[1], ACTIVATE_TOKEN_HELPER_ARG) == 0;
-	if (!shellMode && !explorerMode && !activateMode) return std::nullopt;
+	const auto locationMode = qstrcmp(argv[1], OPEN_LOCATION_HELPER_ARG) == 0;
+	if (!shellMode && !explorerMode && !activateMode && !locationMode) return std::nullopt;
+
+	const auto failure = [](DWORD error) {
+		return detail::encodeHelperLaunchReply(LaunchStatus::Failed, error);
+	};
 
 	int count = 0;
 	auto* args = CommandLineToArgvW(GetCommandLineW(), &count);
-	if (args == nullptr) return ERROR_INVALID_PARAMETER;
+	if (args == nullptr) return failure(ERROR_INVALID_PARAMETER);
 
 	QString target;
 	QString parameters;
@@ -658,6 +772,12 @@ std::optional<DWORD> runShellOpenHelper(int argc, char** argv) {
 			parameters = QString::fromWCharArray(args[4]);
 			directory = QString::fromWCharArray(args[5]);
 		}
+	} else if (locationMode) {
+		valid = count == 4 && (args[2][0] != L'\0' || args[3][0] != L'\0');
+		if (valid) {
+			target = QString::fromWCharArray(args[2]);
+			parameters = QString::fromWCharArray(args[3]);
+		}
 	} else {
 		const auto expected = activateMode ? 4 : 5;
 		valid = count == expected && args[2][0] != L'\0';
@@ -668,20 +788,25 @@ std::optional<DWORD> runShellOpenHelper(int argc, char** argv) {
 		}
 	}
 	LocalFree(args);
-	if (!valid) return ERROR_INVALID_PARAMETER;
+	if (!valid) return failure(ERROR_INVALID_PARAMETER);
 
 	auto com = ComApartment(COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-	if (FAILED(com.hr)) return ERROR_GEN_FAILURE;
+	if (FAILED(com.hr)) return failure(errorForHresult(com.hr));
+
+	auto result = LaunchResult();
 	if (shellMode) {
-		return shellExecuteExTarget(
+		result = shellExecuteExTarget(
 		    target, parameters, directory, QStringLiteral("open"), nullptr, invokeIdList
-		).error;
-	}
-	if (explorerMode) {
+		);
+	} else if (explorerMode) {
 		auto mayHaveStarted = false;
-		return static_cast<DWORD>(explorerShellExecute(target, parameters, directory, mayHaveStarted));
+		result = explorerResultForHresult(explorerShellExecute(target, parameters, directory, mayHaveStarted));
+	} else if (locationMode) {
+		result = openLocationInProcess(target, parameters);
+	} else {
+		result = activationResultForHresult(activateApplicationTokenInProcess(target, parameters));
 	}
-	return static_cast<DWORD>(activateApplicationTokenInProcess(target, parameters));
+	return detail::encodeHelperLaunchReply(result.status, result.error);
 }
 
 QString quoteCommandArgument(const QString& argument) {
@@ -891,12 +1016,33 @@ LaunchResult activateApplicationToken(
 	    deadline,
 	    helperDirectory
 	);
-	return isolatedLaunchResult(isolated, [](DWORD exitCode) {
-		if (exitCode != ERROR_SUCCESS && static_cast<int32_t>(exitCode) > 0) {
-			return detail::launchResultForError(exitCode);
-		}
-		return detail::launchResultForError(errorForHresult(static_cast<HRESULT>(exitCode)));
-	});
+	return detail::isolatedHelperLaunchResult(isolated);
+}
+
+LaunchResult openFileLocationWithin(
+    const QString& shortcutPath,
+    const QString& targetPath,
+    const LaunchDeadline& deadline
+) {
+	if (shortcutPath.contains(QChar::Null) || targetPath.contains(QChar::Null)
+	    || (shortcutPath.isEmpty() && targetPath.isEmpty()))
+	{
+		return detail::launchResultForError(ERROR_INVALID_PARAMETER);
+	}
+	const auto executable = QDir::toNativeSeparators(QCoreApplication::applicationFilePath());
+	if (executable.isEmpty()) return detail::launchResultForError(ERROR_FILE_NOT_FOUND);
+	auto environment = cleanEnvironmentBlock();
+	const auto helperDirectory = QDir::toNativeSeparators(QFileInfo(executable).absolutePath());
+	const auto isolated = detail::runIsolatedLaunchProcess(
+	    executable,
+	    {QString::fromLatin1(OPEN_LOCATION_HELPER_ARG), shortcutPath, targetPath},
+	    environment,
+	    deadline,
+	    helperDirectory
+	);
+	auto result = detail::isolatedHelperLaunchResult(isolated);
+	if (isolated.outcome != detail::IsolatedProcessOutcome::NotStarted) result.usedExplorer = true;
+	return result;
 }
 
 LaunchResult shellExecuteTarget(

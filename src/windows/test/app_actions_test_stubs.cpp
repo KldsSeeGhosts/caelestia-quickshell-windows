@@ -167,6 +167,9 @@ LaunchResult shellExecuteTargetWithin(
 	return shellExecuteTarget(target, arguments, workingDirectory, verb, owner, invokeIdList, useExplorer);
 }
 
+LaunchResult openFileLocationWithin(const QString&, const QString&, const LaunchDeadline&) {
+	return detail::launchResultForError(ERROR_NOT_SUPPORTED);
+}
 
 LaunchResult shellExecuteTarget(
     const QString& target,
