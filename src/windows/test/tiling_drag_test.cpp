@@ -894,6 +894,51 @@ private slots:
 		QCOMPARE(manager->managed.at(a).layout->screen.data(), destination);
 	}
 
+	// This native crossing keeps the logical size constant but does not follow
+	// the cursor grab after the physical rescale, and its bottom edge stays
+	// anchored. Without the DPI-invariant logical-size check it has only
+	// resize-shaped edge evidence.
+	void logicalSizeAcrossDpiIdentifiesNativeMove() {
+		constexpr auto dpr = 2.0;
+		auto* destination = addMonitor(
+		    QRect(-3840, -403, 3840, 2160), dpr, QStringLiteral("fixture-logical-size-dpi")
+		);
+		auto* a = add(1, 0);
+		add(2, 0);
+		enable();
+		const auto tile = frame(a);
+		beginOperation(
+		    a,
+		    MoveSizeOperation::Inferred,
+		    QPoint(tile.center().x(), tile.bottom() - 20)
+		);
+
+		const auto dx = -(tile.left() + tile.width()) - tile.width() / 2;
+		const auto dy = -tile.height();
+		const auto cursor = fakeDesktop.cursor + QPoint(dx, dy);
+		QVERIFY(fakeDesktop.monitors.at(1).monitor.contains(cursor));
+		auto& native = fakeWindow(a->hwnd());
+		native.frame.setSize(
+		    QSize(
+		        static_cast<int>(std::lround(native.frame.width() * dpr)),
+		        static_cast<int>(std::lround(native.frame.height() * dpr))
+		    )
+		);
+		native.frame.translate(dx, dy);
+		fakeDesktop.cursor = cursor;
+		updateMonitor(native, cursor);
+		emit WindowTracker::instance()->movingLocationChanged(a);
+
+		QCOMPARE(manager->drag.kind, TilingManager::DragKind::Move);
+		QVERIFY(manager->dragActive());
+		QCOMPARE(manager->drag.plan.mode, Mode::Move);
+		QCOMPARE(manager->drag.plan.screen, destination);
+		const auto landing = manager->drag.plan.landing;
+		finish(a);
+		QCOMPARE(frame(a), landing);
+		QCOMPARE(manager->managed.at(a).layout->screen.data(), destination);
+	}
+
 	// Aero Snap can be part of the first delivered frame too. The caption
 	// start and cursor translation keep this a move even though one edge of
 	// the snapped rectangle happens to stay anchored.
