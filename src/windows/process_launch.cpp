@@ -1,4 +1,4 @@
-// The COM shell headers use the Windows SDK's interface macro, which
+﻿// The COM shell headers use the Windows SDK's interface macro, which
 // qt_windows.h undefines. Include them before process_launch.hpp pulls it in.
 #include <windows.h>
 
@@ -25,7 +25,6 @@
 #include <qtenvironmentvariables.h>
 
 #include "../core/common.hpp"
-#include "../core/logcat.hpp"
 
 using Microsoft::WRL::ComPtr;
 
@@ -33,7 +32,6 @@ namespace qs::windows::process {
 
 namespace {
 
-QS_LOGGING_CATEGORY(logProcessLaunch, "quickshell.windows.processlaunch", QtWarningMsg);
 
 #ifndef IO_REPARSE_TAG_APPEXECLINK
 constexpr DWORD IO_REPARSE_TAG_APPEXECLINK = 0x8000001BL;
@@ -733,7 +731,7 @@ IsolatedProcessResult runIsolatedLaunchProcess(
 		}
 
 		if (!result.terminationSucceeded || !result.reapSucceeded) {
-			qCWarning(logProcessLaunch) << "Could not confirm launch helper cleanup for pid"
+			qWarning() << "Could not confirm launch helper cleanup for pid"
 			                          << result.processId << "termination error" << result.terminationError
 			                          << "reap error" << result.reapError;
 		}
