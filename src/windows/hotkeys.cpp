@@ -1223,7 +1223,7 @@ void HotkeyManager::registerTriggers(bool drainHook) {
 	namespace eh = elevated_helper;
 	static_assert(unsigned(ModCtrl) == unsigned(eh::Ctrl) && unsigned(ModAlt) == unsigned(eh::Alt)
 		&& unsigned(ModShift) == unsigned(eh::Shift) && unsigned(ModSuper) == unsigned(eh::Super));
-	eh::Snapshot elevated {.serial = ++this->elevatedSerial, .nativeSuperTap = snapshot->nativeSuperTap};
+	eh::Snapshot elevated {++this->elevatedSerial, snapshot->nativeSuperTap, {}};
 	for (qsizetype i = 0; i < this->triggers.size(); ++i) {
 		const auto& trigger = this->triggers.at(i);
 		if (trigger.binds.isEmpty()) continue;

@@ -181,7 +181,7 @@ void Client::publish(Snapshot snapshot) {
 	if (!worker) return;
 	const auto serial = snapshot.serial;
 	auto frame = encode(snapshot);
-	if (frame.empty()) frame = encode(Snapshot {.serial = serial});
+	if (frame.empty()) frame = encode(Snapshot {.serial = serial, .nativeSuperTap = false, .bindings = {}});
 	{
 		const std::lock_guard lock(worker->mutex);
 		worker->snapshot = std::move(frame);

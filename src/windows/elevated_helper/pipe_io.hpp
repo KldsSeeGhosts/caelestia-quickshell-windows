@@ -40,6 +40,11 @@ public:
 
 	void write(std::span<const uint8_t> bytes) {
 		begin();
+		if (bytes.empty() || bytes.size() > buffer.size()) {
+			error = ERROR_INVALID_PARAMETER;
+			SetEvent(ready.get());
+			return;
+		}
 		std::ranges::copy(bytes, buffer.begin());
 		expected = DWORD(bytes.size());
 		const auto done = WriteFile(pipe, buffer.data(), expected, &size, &operation);
@@ -62,6 +67,7 @@ public:
 	}
 
 	[[nodiscard]] std::optional<Message> message() const {
+		if (size > buffer.size()) return {};
 		return decode(std::span(buffer).first(size));
 	}
 

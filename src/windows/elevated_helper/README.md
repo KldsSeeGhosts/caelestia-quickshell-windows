@@ -46,4 +46,7 @@ windows. Only measured frame borders may extend past the virtual screen.
 
 - Built the standalone helper with clang-cl 20.1.8 and VS 2022 14.44.
 - Wired authenticated hotkey routing, tiling and QML status into the Windows backend.
-- Added portable fixtures. The focused suites and full portable tier still need to run.
+- Passed all nine focused CTests and all 71 portable CTests with offscreen Qt.
+- Confirmed `cmake --install` puts the helper beside `qs.exe`, its PE imports
+  contain only Windows DLLs, and a Medium-integrity launch exits with 740
+  (`ERROR_ELEVATION_REQUIRED`). No Scheduled Task was enrolled for validation.

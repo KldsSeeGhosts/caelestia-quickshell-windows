@@ -31,10 +31,10 @@ struct KeyEvent {
 // No pipe calls, dynamic allocation, or token queries in the hook path.
 class Relay {
 public:
-	// Emit returns false if the transport can no longer queue the event.
+	// Post returns false if the transport can no longer queue the event.
 	// MaskRelease replays only the current physical modifier release.
-	template <typename Emit, typename MaskRelease, typename Mask>
-	bool handle(const Snapshot& snapshot, KeyEvent key, Emit emit, MaskRelease maskRelease, Mask mask) {
+	template <typename Post, typename MaskRelease, typename Mask>
+	bool handle(const Snapshot& snapshot, KeyEvent key, Post post, MaskRelease maskRelease, Mask mask) {
 		if (!key.elevatedForeground) return false;
 		const auto mod = modifier(key.vk);
 		const auto find = [&](Kind kind, uint8_t mods, uint8_t vk = 0) -> const Binding* {
@@ -43,7 +43,7 @@ public:
 			return nullptr;
 		};
 		const auto fire = [&](const Binding& b, Phase phase) {
-			return emit(Trigger {snapshot.serial, b.id, phase});
+			return post(Trigger {snapshot.serial, b.id, phase});
 		};
 
 		if (mod != 0) {
@@ -75,17 +75,17 @@ public:
 		if (key.up) {
 			if (!held.active) return false;
 			held.active = false;
-			return emit(Trigger {snapshot.serial, held.id, Phase::Release});
+			return post(Trigger {snapshot.serial, held.id, Phase::Release});
 		}
 		tapKey = 0;
 		if (held.active) {
 			if (key.time - held.time < 1200) {
 				held.time = key.time;
-				return !held.repeat || emit(Trigger {snapshot.serial, held.id, Phase::Repeat});
+				return !held.repeat || post(Trigger {snapshot.serial, held.id, Phase::Repeat});
 			}
 			held.active = false;
 			// A missed release cannot leave the shell's pressed state behind.
-			if (!emit(Trigger {snapshot.serial, held.id, Phase::Release})) return false;
+			if (!post(Trigger {snapshot.serial, held.id, Phase::Release})) return false;
 		}
 		if (key.alreadyDown) return false;
 		if (auto* b = find(Kind::Combo, key.otherMods, key.vk); b && fire(*b, Phase::Press)) {
