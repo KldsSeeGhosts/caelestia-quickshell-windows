@@ -818,7 +818,7 @@ qs_add_portable_suite(input_timing
 target_compile_definitions(qs_suite_input_timing PRIVATE QS_TEST NOMINMAX WIN32_LEAN_AND_MEAN)
 target_include_directories(qs_suite_input_timing PRIVATE ${QS_WINDOWS_SRC})
 target_link_libraries(qs_suite_input_timing PRIVATE
-	Qt6::Gui Qt6::GuiPrivate Qt6::Qml Qt6::Test user32 advapi32 dwmapi ole32
+	fixture_launch_request Qt6::Gui Qt6::GuiPrivate Qt6::Qml Qt6::Test user32 advapi32 dwmapi ole32
 )
 
 qs_add_test_executable(native_lifetime_test
