@@ -33,6 +33,7 @@
 #include "../core/rootwrapper.hpp"
 #include "../io/ipchandler.hpp"
 #include "activation_policy.hpp"
+#include "elevated_helper/binding_policy.hpp"
 #include "input_mask.hpp"
 #include "input_settle.hpp"
 #include "keyboard_hook.hpp"
@@ -261,41 +262,11 @@ QByteArray extendDefaults(const QJsonObject& user, const QByteArray& defaults, Q
 }
 
 bool policyBindable(const KeyCombo& combo) {
-	const auto mods = combo.mods;
-	const auto vk = combo.vk;
-	const auto super = (mods & ModSuper) != 0;
-	const auto ctrl = (mods & ModCtrl) != 0;
-	const auto alt = (mods & ModAlt) != 0;
-	const auto shift = (mods & ModShift) != 0;
-
-	// Keep system, language switching, and accessibility gestures native.
-	// Check parsed virtual keys so aliases and raw VK values cannot bypass this.
+	namespace eh = elevated_helper;
+	static_assert(unsigned(ModCtrl) == unsigned(eh::Ctrl) && unsigned(ModAlt) == unsigned(eh::Alt)
+		&& unsigned(ModShift) == unsigned(eh::Shift) && unsigned(ModSuper) == unsigned(eh::Super));
 	if (combo.lone != 0) return combo.lone == ModSuper;
-	if (vk == VK_CONTROL || vk == VK_MENU || vk == VK_SHIFT || vk == VK_LWIN || vk == VK_RWIN
-	    || (vk >= VK_LSHIFT && vk <= VK_RMENU) || vk == VK_CAPITAL || vk == VK_NUMLOCK
-	    || vk == VK_SCROLL || vk == VK_KANA || vk == VK_IME_ON || vk == VK_JUNJA
-	    || vk == VK_FINAL || vk == VK_HANJA || vk == VK_IME_OFF
-	    || (vk >= VK_CONVERT && vk <= VK_MODECHANGE) || vk == VK_PROCESSKEY || vk == VK_PACKET)
-	{
-		return false;
-	}
-	if (ctrl && alt && vk == VK_DELETE) return false;
-	if (ctrl && vk == VK_SPACE) return false;
-	if (ctrl && shift && vk == VK_ESCAPE) return false;
-	if (alt && (vk == VK_TAB || vk == VK_ESCAPE || vk == VK_F4)) return false;
-	if (alt && shift && (vk == VK_SNAPSHOT || vk == VK_NUMLOCK)) return false;
-	if (super) {
-		if (vk == 'L' || vk == 'U' || vk == 'H' || vk == VK_SPACE || vk == VK_RETURN || vk == VK_ESCAPE
-		    || vk == VK_ADD || vk == VK_SUBTRACT || vk == VK_OEM_PLUS || vk == VK_OEM_MINUS)
-		{
-			return false;
-		}
-		if (ctrl && (vk == 'C' || vk == 'O' || vk == 'N' || vk == 'S' || (shift && vk == 'B')))
-		{
-			return false;
-		}
-	}
-	return true;
+	return !eh::reservedCombo(combo.mods, combo.vk);
 }
 
 bool isSurfaceOff(const Bind& bind) {
@@ -1221,14 +1192,14 @@ void HotkeyManager::registerTriggers(bool drainHook) {
 
 #ifdef QS_ELEVATED_HELPER_CLIENT
 	namespace eh = elevated_helper;
-	static_assert(unsigned(ModCtrl) == unsigned(eh::Ctrl) && unsigned(ModAlt) == unsigned(eh::Alt)
-		&& unsigned(ModShift) == unsigned(eh::Shift) && unsigned(ModSuper) == unsigned(eh::Super));
 	eh::Snapshot elevated {++this->elevatedSerial, snapshot->nativeSuperTap, {}};
 	for (qsizetype i = 0; i < this->triggers.size(); ++i) {
 		const auto& trigger = this->triggers.at(i);
 		if (trigger.binds.isEmpty()) continue;
 		const auto kind = trigger.kind == HookTrigger::Tap ? eh::Kind::Tap
 		    : trigger.kind == HookTrigger::Hold ? eh::Kind::Hold : eh::Kind::Combo;
+		if (kind == eh::Kind::Combo && !eh::relayComboAllowed(trigger.combo.mods, trigger.combo.vk))
+			continue;
 		elevated.bindings.push_back({static_cast<uint32_t>(i), kind,
 		    kind == eh::Kind::Combo ? trigger.combo.mods : trigger.combo.lone,
 		    trigger.combo.vk, trigger.repeat});

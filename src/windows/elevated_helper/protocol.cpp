@@ -4,7 +4,7 @@
 #include <type_traits>
 #include <unordered_set>
 
-#include <windows.h>
+#include "binding_policy.hpp"
 
 namespace qs::windows::elevated_helper {
 namespace {
@@ -27,11 +27,6 @@ T take(std::span<const uint8_t>& bytes) {
 	return std::bit_cast<T>(static_cast<std::make_unsigned_t<T>>(bits));
 }
 
-bool modifierKey(uint8_t key) {
-	return key == VK_LWIN || key == VK_RWIN || key == VK_CONTROL || key == VK_MENU
-	    || key == VK_SHIFT || (key >= VK_LSHIFT && key <= VK_RMENU);
-}
-
 } // namespace
 
 bool valid(const Snapshot& snapshot) {
@@ -43,9 +38,7 @@ bool valid(const Snapshot& snapshot) {
 		if (!ids.insert(binding.id).second || binding.mods > 15) return false;
 		switch (binding.kind) {
 		case Kind::Combo: {
-			if (binding.key < VK_BACK || binding.key == 0xff || modifierKey(binding.key)
-			    || (binding.key == VK_DELETE && (binding.mods & (Ctrl | Alt)) == (Ctrl | Alt)))
-				return false;
+			if (!relayComboAllowed(binding.mods, binding.key)) return false;
 			auto& slot = combos[binding.mods * 256 + binding.key];
 			if (slot) return false;
 			slot = true;

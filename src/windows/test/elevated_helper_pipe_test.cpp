@@ -57,7 +57,8 @@ void ElevatedHelperPipeTest::localOverlappedTransport() {
 	QCOMPARE(receive.finish(), DWORD(ERROR_SUCCESS));
 	QVERIFY(receive.message());
 	QCOMPARE(std::get<Snapshot>(*receive.message()).serial, uint32_t(23));
-	QVERIFY(verifyPeer(server.get(), user, Peer::Shell));
+	// The transport works, but a same-user fixture is not the sibling qs.exe.
+	QVERIFY(!verifyPeer(server.get(), user, Peer::Shell));
 	QVERIFY(!verifyPeer(client.get(), user, Peer::Helper));
 
 	receive.read();

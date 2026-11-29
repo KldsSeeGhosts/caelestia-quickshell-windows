@@ -78,6 +78,22 @@ bool excludedWindow(HWND hwnd) {
 	return false;
 }
 
+bool siblingShell(HANDLE process) {
+	const auto imagePath = [](HANDLE target) -> std::wstring {
+		wchar_t path[32768];
+		DWORD length = DWORD(std::size(path));
+		if (!QueryFullProcessImageNameW(target, 0, path, &length)) return {};
+		return {path, length};
+	};
+	auto expected = imagePath(GetCurrentProcess());
+	const auto separator = expected.find_last_of(L'\\');
+	if (separator == std::wstring::npos) return false;
+	expected.replace(separator + 1, std::wstring::npos, L"qs.exe");
+	const auto actual = imagePath(process);
+	return !actual.empty() && CompareStringOrdinal(
+	    actual.c_str(), -1, expected.c_str(), -1, TRUE) == CSTR_EQUAL;
+}
+
 bool protectedProcess(HANDLE process) {
 	BOOL critical = FALSE;
 	if (!IsProcessCritical(process, &critical) || critical) return true;
@@ -184,6 +200,7 @@ Handle verifyPeer(HANDLE pipe, const Identity& user, Peer role) {
 	Handle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, pid));
 	if (!process || !allowedPeer(user, processIdentity(process.get()), role)) return {};
 	if (role == Peer::Shell) {
+		if (!siblingShell(process.get())) return {};
 		// The first read has completed. Check the token associated with that
 		// message as well as the process that opened the client endpoint.
 		if (!ImpersonateNamedPipeClient(pipe)) return {};

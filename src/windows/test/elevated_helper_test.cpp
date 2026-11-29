@@ -41,6 +41,7 @@ class ElevatedHelperTest: public QObject {
 private slots:
 	void frameRoundTrips();
 	void rejectsMalformedAndOversize();
+	void validatesBindingPolicy();
 	void strictAclAndSessionIdentity();
 	void relaysOnlyElevatedForeground();
 	void nativeStartAndMaskedTap();
@@ -107,6 +108,53 @@ void ElevatedHelperTest::rejectsMalformedAndOversize() {
 	QVERIFY(!decode(bad));
 	QVERIFY(!decode(encode(Place {1, 0, 3, {0, 0, 5, 5}, Geometry::Raw})));
 	QVERIFY(!decode(encode(Place {1, 2, 3, {0, 0, -5, 5}, Geometry::Raw})));
+}
+
+void ElevatedHelperTest::validatesBindingPolicy() {
+	struct Chord { uint8_t mods; uint8_t vk; };
+	const auto check = [](Chord chord, bool allowed) {
+		Snapshot snapshot {.bindings = {{1, Kind::Combo, Ctrl, 'J', false}}};
+		auto wire = encode(snapshot);
+		// Change the binding on the wire so a denial must come from decode(),
+		// even when the sender does not use our encoder.
+		wire[wire.size() - 3] = chord.mods;
+		wire[wire.size() - 2] = chord.vk;
+		snapshot.bindings[0].mods = chord.mods;
+		snapshot.bindings[0].key = chord.vk;
+		const auto context = QString("mods %1, vk 0x%2").arg(chord.mods).arg(chord.vk, 0, 16);
+		QVERIFY2(valid(snapshot) == allowed, qPrintable(context));
+		QVERIFY2(bool(decode(wire)) == allowed, qPrintable(context));
+	};
+	for (uint8_t mods: {0, int(Shift)}) {
+		for (uint8_t vk: {'A', 'Z', '1', char(VK_SPACE)}) check({mods, vk}, false);
+		check({mods, VK_OEM_PLUS}, false);
+		check({mods, VK_NUMPAD0}, false);
+		check({mods, VK_F12}, false);
+		for (uint8_t vk = VK_F13; vk <= VK_F24; ++vk) check({mods, vk}, true);
+		for (uint8_t vk = VK_VOLUME_MUTE; vk <= VK_MEDIA_PLAY_PAUSE; ++vk) check({mods, vk}, true);
+	}
+	for (uint8_t mods: {Ctrl, Alt, Super}) check({mods, 'J'}, true);
+	check({Ctrl | Alt, 'J'}, true);
+	QVERIFY(valid(Snapshot {.bindings = {{1, Kind::Tap, Super, 0, false}}}));
+
+	const Chord reserved[] {
+	    {Ctrl | Alt, VK_DELETE}, {Ctrl, VK_SPACE}, {Ctrl | Shift, VK_ESCAPE},
+	    {Alt, VK_TAB}, {Alt, VK_ESCAPE}, {Alt, VK_F4}, {Alt | Shift, VK_SNAPSHOT},
+	    {Super, 'L'}, {Super, 'U'}, {Super, 'H'}, {Super, VK_SPACE}, {Super, VK_RETURN},
+	    {Super, VK_ESCAPE}, {Super, VK_ADD}, {Super, VK_SUBTRACT},
+	    {Super, VK_OEM_PLUS}, {Super, VK_OEM_MINUS},
+	    {Super | Ctrl, 'C'}, {Super | Ctrl, 'O'}, {Super | Ctrl, 'N'}, {Super | Ctrl, 'S'},
+	    {Super | Ctrl | Shift, 'B'},
+	    {0, VK_CONTROL}, {0, VK_MENU}, {0, VK_SHIFT}, {0, VK_LWIN}, {0, VK_RWIN},
+	    {0, VK_LSHIFT}, {0, VK_RSHIFT}, {0, VK_LCONTROL}, {0, VK_RCONTROL},
+	    {0, VK_LMENU}, {0, VK_RMENU}, {0, VK_CAPITAL}, {0, VK_NUMLOCK}, {0, VK_SCROLL},
+	    {0, VK_KANA}, {0, VK_IME_ON}, {0, VK_JUNJA}, {0, VK_FINAL}, {0, VK_HANJA}, {0, VK_IME_OFF},
+	    {0, VK_CONVERT}, {0, VK_NONCONVERT}, {0, VK_ACCEPT}, {0, VK_MODECHANGE},
+	    {0, VK_PROCESSKEY}, {0, VK_PACKET},
+	};
+	for (const auto [required, vk]: reserved)
+		for (uint8_t mods = 0; mods <= (Ctrl | Alt | Shift | Super); ++mods)
+			if ((mods & required) == required) check({mods, vk}, false);
 }
 
 void ElevatedHelperTest::strictAclAndSessionIdentity() {

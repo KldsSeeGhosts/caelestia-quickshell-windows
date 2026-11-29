@@ -29,10 +29,13 @@ The local pipe uses message boundaries plus a versioned, size-checked binary
 frame. Its DACL grants only the account and Administrators the specific pipe
 access they need. Both ends verify the process token before accepting a
 handshake, and the helper checks the shell's initial message token under
-identification-only impersonation. The pipe name is not a secret.
+identification-only impersonation. The helper also checks that the client
+process image is the `qs.exe` beside it. The pipe name is not a secret.
 
 The helper uses the active binding map, including registered hotkeys and
-`nativeSuperTap`. Only configured hotkey IDs and phases cross the pipe. A
+`nativeSuperTap`. The helper refuses reserved OS chords and requires Ctrl,
+Alt or Super for combos other than F13 through F24 and media/volume keys.
+Only configured hotkey IDs and phases cross the pipe. A
 Medium or unknown foreground goes through the existing Windows hook chain.
 The client never replays placement requests on a replacement connection.
 
@@ -50,3 +53,5 @@ windows. Only measured frame borders may extend past the virtual screen.
 - Confirmed `cmake --install` puts the helper beside `qs.exe`, its PE imports
   contain only Windows DLLs, and a Medium-integrity launch exits with 740
   (`ERROR_ELEVATION_REQUIRED`). No Scheduled Task was enrolled for validation.
+- Round 2 enforces the shared reserved-chord policy in the helper's decoder
+  and checks the shell's image path before accepting a session.
