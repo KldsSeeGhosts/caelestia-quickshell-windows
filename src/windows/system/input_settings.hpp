@@ -1,10 +1,19 @@
 #pragma once
 
+#include <optional>
+
 #include <qobject.h>
+#include <qpoint.h>
+#include <qpointer.h>
 #include <qqmlintegration.h>
 #include <qstring.h>
 #include <qstringlist.h>
+#include <qtimer.h>
 #include <qtmetamacros.h>
+
+namespace qs::windows {
+class InputMaskTracker;
+}
 
 namespace qs::windows::sys {
 
@@ -43,6 +52,7 @@ class InputSettings: public QObject {
 
 public:
 	explicit InputSettings(QObject* parent = nullptr);
+	~InputSettings() override;
 
 	[[nodiscard]] int keyboardRepeatDelay() const { return this->mKeyboardRepeatDelay; }
 	void setKeyboardRepeatDelay(int value);
@@ -142,6 +152,11 @@ private:
 	void refreshCursor();
 	void refreshAnimations();
 	void onSettingChanged(quintptr wparam, const QString& lparam);
+	void startHoverTracking();
+	void stopHoverTracking();
+	void updateHoverCursor(QPoint position);
+	void onHoverTimeout();
+	void disableHoverFocus();
 
 	int mKeyboardRepeatDelay = 0;
 	int mKeyboardRepeatRate = 0;
@@ -155,6 +170,9 @@ private:
 	bool mFocusFollowsMouse = false;
 	bool mRaiseOnFocus = false;
 	int mFocusFollowsMouseDelayMs = 0;
+	QPointer<InputMaskTracker> hoverTracker;
+	QTimer hoverTimer;
+	std::optional<QPoint> hoverCursor;
 
 	bool mTouchpadAvailable = false;
 	bool mTouchpadEnabled = true;

@@ -37,6 +37,8 @@ public:
 
 	void acquireCursorEvents();
 	void releaseCursorEvents();
+	// Includes button presses swallowed by our Super drag hook.
+	[[nodiscard]] static bool mouseButtonsDown();
 
 	void acquireMonitorEvents();
 	void releaseMonitorEvents();

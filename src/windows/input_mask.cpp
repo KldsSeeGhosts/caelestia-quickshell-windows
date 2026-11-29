@@ -60,6 +60,7 @@ std::atomic<HWND> hookTarget = nullptr;              // NOLINT
 std::atomic<DWORD> hookThreadId = 0;                 // NOLINT
 std::atomic<bool> hookStopRequested = false;         // NOLINT
 std::atomic<int> buttonWatchers = 0;                 // NOLINT
+std::atomic<unsigned> hookButtonsDown = 0;           // NOLINT
 std::atomic<bool> cursorWatched = false;             // NOLINT
 std::atomic<DWORD> lastCursorWake = 0;               // NOLINT
 std::atomic<bool> monitorWatched = false;            // NOLINT
@@ -137,11 +138,26 @@ bool cursorWakeDue() {
 	return true;
 }
 
-bool mouseButtonsDown() {
-	const auto state = GetAsyncKeyState(VK_LBUTTON) | GetAsyncKeyState(VK_RBUTTON)
-	                 | GetAsyncKeyState(VK_MBUTTON) | GetAsyncKeyState(VK_XBUTTON1)
-	                 | GetAsyncKeyState(VK_XBUTTON2);
-	return (state & 0x8000) != 0;
+void noteMouseButton(WPARAM message, DWORD mouseData) {
+	unsigned bit = 0;
+	switch (message) {
+	case WM_LBUTTONDOWN:
+	case WM_LBUTTONUP: bit = 1u << 0; break;
+	case WM_RBUTTONDOWN:
+	case WM_RBUTTONUP: bit = 1u << 1; break;
+	case WM_MBUTTONDOWN:
+	case WM_MBUTTONUP: bit = 1u << 2; break;
+	case WM_XBUTTONDOWN:
+	case WM_XBUTTONUP: bit = HIWORD(mouseData) == XBUTTON1 ? 1u << 3 : 1u << 4; break;
+	default: return;
+	}
+	if (message == WM_LBUTTONDOWN || message == WM_RBUTTONDOWN || message == WM_MBUTTONDOWN
+	    || message == WM_XBUTTONDOWN)
+	{
+		hookButtonsDown.fetch_or(bit, std::memory_order_relaxed);
+	} else {
+		hookButtonsDown.fetch_and(~bit, std::memory_order_relaxed);
+	}
 }
 
 void noteCursorMonitor(POINT cursor) {
@@ -176,6 +192,14 @@ QPointer<InputMaskTracker>& trackerInstanceRef() {
 }
 
 } // namespace
+
+bool InputMaskTracker::mouseButtonsDown() {
+	if (hookButtonsDown.load(std::memory_order_relaxed) != 0) return true;
+	const auto state = GetAsyncKeyState(VK_LBUTTON) | GetAsyncKeyState(VK_RBUTTON)
+	                 | GetAsyncKeyState(VK_MBUTTON) | GetAsyncKeyState(VK_XBUTTON1)
+	                 | GetAsyncKeyState(VK_XBUTTON2);
+	return (state & 0x8000) != 0;
+}
 
 void noteHookDelay(bool keyboard, DWORD eventTime) {
 	auto delay = GetTickCount() - eventTime;
@@ -670,6 +694,7 @@ void InputMaskTracker::hookThreadMain(quint32 generation) {
 	auto error = result < 0 ? GetLastError() : ERROR_OPERATION_ABORTED;
 	UnhookWindowsHookEx(hook);
 	SuperDragManager::onHookStopped();
+	hookButtonsDown.store(0, std::memory_order_relaxed);
 	hookThreadId.store(0);
 	if (!hookStopRequested.load()) {
 		if (auto* target = hookTarget.load())
@@ -682,6 +707,7 @@ LRESULT CALLBACK InputMaskTracker::mouseHookProc(int code, WPARAM wParam, LPARAM
 		auto* info = reinterpret_cast<MSLLHOOKSTRUCT*>(lParam); // NOLINT(performance-no-int-to-ptr)
 		noteHookDelay(false, info->time);
 		if ((info->flags & LLMHF_INJECTED) == 0) hotkeys::hookwatch::noteInput(mouseHookState);
+		noteMouseButton(wParam, info->mouseData);
 		cursorX.store(info->pt.x);
 		cursorY.store(info->pt.y);
 

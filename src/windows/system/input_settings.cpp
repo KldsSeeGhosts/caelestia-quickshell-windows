@@ -1,20 +1,21 @@
 #include "input_settings.hpp"
-
 #include <algorithm>
 #include <thread>
 #include <utility>
 #include <vector>
-
-#include <qt_windows.h>
 
 #include <qlogging.h>
 #include <qloggingcategory.h>
 #include <qpointer.h>
 #include <qstring.h>
 #include <qstringlist.h>
+#include <qt_windows.h>
 
 #include "../../core/logcat.hpp"
+#include "../input_mask.hpp"
 #include "../services/message_window.hpp"
+#include "../system_surface.hpp"
+#include "../util.hpp"
 
 #ifndef SPI_GETTOUCHPADPARAMETERS
 #define SPI_GETTOUCHPADPARAMETERS 0x00AE
@@ -27,6 +28,110 @@ namespace qs::windows::sys {
 
 namespace {
 QS_LOGGING_CATEGORY(logInputSettings, "quickshell.windows.inputsettings", QtWarningMsg);
+
+// QML generations can overlap during reload. Only the newest enabled
+// singleton tracks the pointer, and only the last one out restores X-Mouse.
+QList<InputSettings*> hoverOwners;      // NOLINT
+bool nativeTrackingBeforeHover = false; // NOLINT
+
+bool setNativeTracking(bool enabled) {
+	// Do not persist our temporary override to the user's Windows profile.
+	if (SystemParametersInfoW(
+	        SPI_SETACTIVEWINDOWTRACKING,
+	        0,
+	        reinterpret_cast<PVOID>(static_cast<UINT_PTR>(enabled)), // NOLINT
+	        0
+	    )
+	    != 0)
+	{
+		return true;
+	}
+
+	qCWarning(logInputSettings) << "SPI_SETACTIVEWINDOWTRACKING failed:" << GetLastError();
+	return false;
+}
+
+bool hoverFocusBlocked(HWND foreground) {
+	if (foreground == nullptr || isOwnProcessWindow(foreground)
+	    || InputMaskTracker::mouseButtonsDown())
+	{
+		return true;
+	}
+
+	GUITHREADINFO info {};
+	info.cbSize = sizeof(info);
+	return !GetGUIThreadInfo(0, &info) || info.hwndCapture != nullptr
+	    || (info.flags & (GUI_INMOVESIZE | GUI_INMENUMODE | GUI_POPUPMENUMODE | GUI_SYSTEMMENUMODE));
+}
+
+HWND hoverWindowAt(POINT cursor) {
+	auto* hit = WindowFromPoint(cursor);
+	return hit == nullptr ? nullptr : GetAncestor(hit, GA_ROOT);
+}
+
+void focusHoveredWindow(POINT cursor, bool raise) {
+	auto* foreground = GetForegroundWindow();
+	if (hoverFocusBlocked(foreground)) return;
+
+	auto* target = hoverWindowAt(cursor);
+	if (target == nullptr || target == foreground || target == GetDesktopWindow()
+	    || target == GetShellWindow() || isOwnProcessWindow(target) || !IsWindowVisible(target)
+	    || !IsWindowEnabled(target) || IsIconic(target) || IsHungAppWindow(target))
+	{
+		return;
+	}
+
+	auto styles = GetWindowLongPtrW(target, GWL_EXSTYLE);
+	if ((styles & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) || system_surface::isCloaked(target)) return;
+
+	wchar_t name[256] {};
+	auto length = GetClassNameW(target, name, 256);
+	auto windowClass = QString::fromWCharArray(name, length);
+	if (length == 0 || system_surface::isShellClass(windowClass)) return;
+
+	DWORD pid = 0;
+	auto tid = GetWindowThreadProcessId(target, &pid);
+	if (tid == 0 || pid == 0) return;
+	auto image = hoverFocusProcessName(pid);
+	if (!image
+	    || system_surface::isShellSurface(
+	        {.windowClass = windowClass, .processName = *image, .title = {}, .processId = pid}
+	    ))
+	{
+		return;
+	}
+
+	DWORD currentPid = 0;
+	POINT current {};
+	if (!GetCursorPos(&current) || current.x != cursor.x || current.y != cursor.y
+	    || hoverWindowAt(current) != target || GetForegroundWindow() != foreground
+	    || GetWindowThreadProcessId(target, &currentPid) != tid || currentPid != pid
+	    || hoverFocusBlocked(foreground))
+	{
+		return;
+	}
+
+	// Activating without raising is best-effort. Remember the previous window
+	// in the same topmost band so we can return the target to its old place.
+	auto* above = raise ? nullptr : GetWindow(target, GW_HWNDPREV);
+	if (!requestForegroundWindow(target, ActivationSource::Ipc)) return;
+
+	if (above != nullptr && IsWindow(above)
+	    && ((GetWindowLongPtrW(above, GWL_EXSTYLE) ^ GetWindowLongPtrW(target, GWL_EXSTYLE))
+	        & WS_EX_TOPMOST)
+	           == 0)
+	{
+		SetWindowPos(
+		    target,
+		    above,
+		    0,
+		    0,
+		    0,
+		    0,
+		    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS
+		);
+	}
+}
 
 const wchar_t* const KEYBOARD_KEY = L"Control Panel\\Keyboard";
 const wchar_t* const PRECISION_TOUCHPAD_KEY =
@@ -227,6 +332,18 @@ void toggleNumLockOn() {
 } // namespace
 
 InputSettings::InputSettings(QObject* parent): QObject(parent) {
+	BOOL raise = FALSE;
+	if (SystemParametersInfoW(SPI_GETACTIVEWNDTRKZORDER, 0, &raise, 0) != 0)
+		this->mRaiseOnFocus = raise != FALSE;
+
+	DWORD timeout = 0;
+	if (SystemParametersInfoW(SPI_GETACTIVEWNDTRKTIMEOUT, 0, &timeout, 0) != 0)
+		this->mFocusFollowsMouseDelayMs = static_cast<int>(std::min<DWORD>(timeout, 5000));
+
+	this->hoverTimer.setSingleShot(true);
+	this->hoverTimer.setTimerType(Qt::PreciseTimer);
+	QObject::connect(&this->hoverTimer, &QTimer::timeout, this, &InputSettings::onHoverTimeout);
+
 	this->refresh();
 
 	auto* window = qs::windows::services::ServiceMessageWindow::instance();
@@ -241,6 +358,8 @@ InputSettings::InputSettings(QObject* parent): QObject(parent) {
 		self->onSettingChanged(wparam, name);
 	});
 }
+
+InputSettings::~InputSettings() { this->disableHoverFocus(); }
 
 void InputSettings::onSettingChanged(quintptr wparam, const QString& lparam) {
 	switch (wparam) {
@@ -423,31 +542,10 @@ void InputSettings::refreshMouse() {
 		}
 	}
 
-	BOOL tracking = FALSE;
-	if (SystemParametersInfoW(SPI_GETACTIVEWINDOWTRACKING, 0, &tracking, 0) != 0) {
-		auto value = tracking != FALSE;
-		if (value != this->mFocusFollowsMouse) {
-			this->mFocusFollowsMouse = value;
-			emit this->focusFollowsMouseChanged();
-		}
-	}
-
-	BOOL raise = FALSE;
-	if (SystemParametersInfoW(SPI_GETACTIVEWNDTRKZORDER, 0, &raise, 0) != 0) {
-		auto value = raise != FALSE;
-		if (value != this->mRaiseOnFocus) {
-			this->mRaiseOnFocus = value;
-			emit this->raiseOnFocusChanged();
-		}
-	}
-
-	DWORD trackTimeout = 0;
-	if (SystemParametersInfoW(SPI_GETACTIVEWNDTRKTIMEOUT, 0, &trackTimeout, 0) != 0) {
-		auto value = static_cast<int>(trackTimeout);
-		if (value != this->mFocusFollowsMouseDelayMs) {
-			this->mFocusFollowsMouseDelayMs = value;
-			emit this->focusFollowsMouseDelayMsChanged();
-		}
+	if (!hoverOwners.isEmpty() && hoverOwners.back() == this) {
+		BOOL tracking = FALSE;
+		if (SystemParametersInfoW(SPI_GETACTIVEWINDOWTRACKING, 0, &tracking, 0) != 0 && tracking)
+			setNativeTracking(false);
 	}
 }
 
@@ -558,37 +656,98 @@ void InputSettings::setWheelScrollLines(int value) {
 void InputSettings::setFocusFollowsMouse(bool value) {
 	if (value == this->mFocusFollowsMouse) return;
 
-	if (SystemParametersInfoW(
-	        SPI_SETACTIVEWINDOWTRACKING,
-	        0,
-	        reinterpret_cast<PVOID>(static_cast<UINT_PTR>(value ? TRUE : FALSE)), // NOLINT
-	        SPIF_UPDATEINIFILE | SPIF_SENDCHANGE
-	    )
-	    == 0)
-	{
-		qCWarning(logInputSettings) << "SPI_SETACTIVEWINDOWTRACKING failed:" << GetLastError();
+	if (value) {
+		auto* previous = hoverOwners.isEmpty() ? nullptr : hoverOwners.back();
+		if (previous == nullptr) {
+			BOOL tracking = FALSE;
+			if (!SystemParametersInfoW(SPI_GETACTIVEWINDOWTRACKING, 0, &tracking, 0)) {
+				qCWarning(logInputSettings) << "SPI_GETACTIVEWINDOWTRACKING failed:" << GetLastError();
+				return;
+			}
+			if (tracking && !setNativeTracking(false)) return;
+			nativeTrackingBeforeHover = tracking != FALSE;
+		}
+
+		this->mFocusFollowsMouse = true;
+		hoverOwners.push_back(this);
+		setManagedFocusFollowsMouse(true);
+		this->startHoverTracking();
+		if (previous != nullptr) previous->stopHoverTracking();
+	} else {
+		this->disableHoverFocus();
+	}
+
+	emit this->focusFollowsMouseChanged();
+}
+
+void InputSettings::disableHoverFocus() {
+	if (!this->mFocusFollowsMouse) return;
+	this->mFocusFollowsMouse = false;
+	auto wasOwner = hoverOwners.back() == this;
+	hoverOwners.removeOne(this);
+	if (wasOwner && !hoverOwners.isEmpty()) hoverOwners.back()->startHoverTracking();
+	this->stopHoverTracking();
+
+	if (hoverOwners.isEmpty()) {
+		if (nativeTrackingBeforeHover) setNativeTracking(true);
+		setManagedFocusFollowsMouse(false);
+	}
+}
+
+void InputSettings::startHoverTracking() {
+	POINT cursor {};
+	if (GetCursorPos(&cursor)) this->hoverCursor = QPoint(cursor.x, cursor.y);
+
+	auto* tracker = InputMaskTracker::instance();
+	this->hoverTracker = tracker;
+	QObject::connect(
+	    tracker,
+	    &InputMaskTracker::cursorMoved,
+	    this,
+	    &InputSettings::updateHoverCursor
+	);
+	QObject::connect(tracker, &InputMaskTracker::buttonPressed, this, [this] {
+		this->hoverTimer.stop();
+	});
+	tracker->acquireCursorEvents();
+	tracker->acquireButtonEvents();
+}
+
+void InputSettings::stopHoverTracking() {
+	this->hoverTimer.stop();
+	this->hoverCursor.reset();
+	if (auto* tracker = this->hoverTracker.data()) {
+		QObject::disconnect(tracker, nullptr, this, nullptr);
+		this->hoverTracker.clear();
+		tracker->releaseButtonEvents();
+		tracker->releaseCursorEvents();
+	}
+}
+
+void InputSettings::updateHoverCursor(QPoint position) {
+	if (position == this->hoverCursor) return;
+	this->hoverCursor = position;
+	if (InputMaskTracker::mouseButtonsDown()) this->hoverTimer.stop();
+	else this->hoverTimer.start(this->mFocusFollowsMouseDelayMs);
+}
+
+void InputSettings::onHoverTimeout() {
+	POINT cursor {};
+	if (!this->hoverTracker || InputMaskTracker::mouseButtonsDown() || !GetCursorPos(&cursor)) return;
+
+	// Cursor messages are coalesced. A newer physical position needs its own
+	// debounce interval even if the tracker has not delivered that move yet.
+	auto position = QPoint(cursor.x, cursor.y);
+	if (position != this->hoverCursor) {
+		this->updateHoverCursor(position);
 		return;
 	}
 
-	this->mFocusFollowsMouse = value;
-	emit this->focusFollowsMouseChanged();
+	focusHoveredWindow(cursor, this->mRaiseOnFocus);
 }
 
 void InputSettings::setRaiseOnFocus(bool value) {
 	if (value == this->mRaiseOnFocus) return;
-
-	if (SystemParametersInfoW(
-	        SPI_SETACTIVEWNDTRKZORDER,
-	        0,
-	        reinterpret_cast<PVOID>(static_cast<UINT_PTR>(value ? TRUE : FALSE)), // NOLINT
-	        SPIF_UPDATEINIFILE | SPIF_SENDCHANGE
-	    )
-	    == 0)
-	{
-		qCWarning(logInputSettings) << "SPI_SETACTIVEWNDTRKZORDER failed:" << GetLastError();
-		return;
-	}
-
 	this->mRaiseOnFocus = value;
 	emit this->raiseOnFocusChanged();
 }
@@ -597,19 +756,8 @@ void InputSettings::setFocusFollowsMouseDelayMs(int value) {
 	auto clamped = std::clamp(value, 0, 5000);
 	if (clamped == this->mFocusFollowsMouseDelayMs) return;
 
-	if (SystemParametersInfoW(
-	        SPI_SETACTIVEWNDTRKTIMEOUT,
-	        0,
-	        reinterpret_cast<PVOID>(static_cast<UINT_PTR>(clamped)), // NOLINT
-	        SPIF_UPDATEINIFILE | SPIF_SENDCHANGE
-	    )
-	    == 0)
-	{
-		qCWarning(logInputSettings) << "SPI_SETACTIVEWNDTRKTIMEOUT failed:" << GetLastError();
-		return;
-	}
-
 	this->mFocusFollowsMouseDelayMs = clamped;
+	if (this->hoverTimer.isActive()) this->hoverTimer.start(clamped);
 	emit this->focusFollowsMouseDelayMsChanged();
 }
 

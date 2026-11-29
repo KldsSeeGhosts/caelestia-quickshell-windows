@@ -2,7 +2,6 @@
 
 #include <atomic>
 #include <cmath>
-#include <string_view>
 
 #include <qbytearray.h>
 #include <qguiapplication.h>
@@ -336,58 +335,33 @@ struct IntegrityResult {
 	DWORD error = ERROR_SUCCESS;
 };
 
-IntegrityResult queryIntegrity(DWORD pid) {
+bool hoverIntegrityAllowed(DWORD level) {
+	return level != 0 && level < SECURITY_MANDATORY_HIGH_RID && level <= ownIntegrity();
+}
+
+IntegrityResult queryIntegrity(DWORD pid, QString* imageName = nullptr) {
 	auto* process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
 	if (process == nullptr) return {.error = GetLastError()};
 
 	HANDLE token = nullptr;
-	auto opened = OpenProcessToken(process, TOKEN_QUERY, &token) != FALSE;
-	auto tokenError = GetLastError();
-	CloseHandle(process);
-	if (!opened) return {.error = tokenError};
+	if (!OpenProcessToken(process, TOKEN_QUERY, &token)) {
+		auto error = GetLastError();
+		CloseHandle(process);
+		return {.error = error};
+	}
 
 	auto level = tokenIntegrity(token);
 	CloseHandle(token);
+	if (imageName != nullptr && hoverIntegrityAllowed(level)) {
+		wchar_t path[1024] {};
+		DWORD length = 1024;
+		if (QueryFullProcessImageNameW(process, 0, path, &length)) {
+			auto fullPath = QString::fromWCharArray(path, length);
+			*imageName = fullPath.sliced(fullPath.lastIndexOf(u'\\') + 1);
+		}
+	}
+	CloseHandle(process);
 	return {.level = level};
-}
-
-bool hoverFocusBlocked(HWND foreground) {
-	if (foreground == nullptr || isOwnProcessWindow(foreground)) return true;
-
-	GUITHREADINFO info {.cbSize = sizeof(info)};
-	return !GetGUIThreadInfo(0, &info) || info.hwndCapture != nullptr
-	    || (info.flags & (GUI_INMOVESIZE | GUI_INMENUMODE | GUI_POPUPMENUMODE | GUI_SYSTEMMENUMODE));
-}
-
-bool hoverWindowEligible(HWND hwnd) {
-	if (hwnd == nullptr || hwnd == GetDesktopWindow() || hwnd == GetShellWindow()
-	    || isOwnProcessWindow(hwnd) || !IsWindowVisible(hwnd) || !IsWindowEnabled(hwnd)
-	    || IsIconic(hwnd) || IsHungAppWindow(hwnd))
-	{
-		return false;
-	}
-
-	auto styles = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-	if (styles & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) return false;
-
-	wchar_t name[256] {};
-	auto length = GetClassNameW(hwnd, name, 256);
-	if (length == 0) return false;
-	std::wstring_view windowClass(name, static_cast<size_t>(length));
-	if (windowClass == L"Progman" || windowClass == L"WorkerW" || windowClass == L"Shell_TrayWnd"
-	    || windowClass == L"Shell_SecondaryTrayWnd")
-	{
-		return false;
-	}
-
-	DWORD cloaked = 0;
-	return FAILED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked)))
-	    || cloaked == 0;
-}
-
-HWND hoverWindowAt(POINT cursor) {
-	auto* hit = WindowFromPoint(cursor);
-	return hit == nullptr ? nullptr : GetAncestor(hit, GA_ROOT);
 }
 
 } // namespace
@@ -403,50 +377,13 @@ bool isMoreElevated(HWND hwnd) {
 	    || (integrity.error == ERROR_ACCESS_DENIED && own < SECURITY_MANDATORY_HIGH_RID);
 }
 
-bool focusHoveredWindow(POINT cursor, bool raise) {
-	auto* foreground = GetForegroundWindow();
-	if (hoverFocusBlocked(foreground)) return false;
-
-	auto* target = hoverWindowAt(cursor);
-	if (target == foreground || !hoverWindowEligible(target)) return false;
-
-	DWORD pid = 0;
-	auto tid = GetWindowThreadProcessId(target, &pid);
-	if (tid == 0 || pid == 0) return false;
-
+std::optional<QString> hoverFocusProcessName(DWORD pid) {
 	// Unlike an explicit click, hover must fail closed when we cannot
 	// establish the target's integrity (including access denied).
-	auto integrity = queryIntegrity(pid);
-	if (integrity.level == 0 || integrity.level >= SECURITY_MANDATORY_HIGH_RID
-	    || integrity.level > ownIntegrity())
-	{
-		return false;
-	}
-
-	DWORD currentPid = 0;
-	POINT current {};
-	if (!GetCursorPos(&current) || current.x != cursor.x || current.y != cursor.y
-	    || hoverWindowAt(current) != target || GetForegroundWindow() != foreground
-	    || GetWindowThreadProcessId(target, &currentPid) != tid || currentPid != pid)
-	{
-		return false;
-	}
-
-	// Activating without raising is best-effort. Remember the previous window
-	// in the same topmost band so we can return the target to its old place.
-	auto* above = raise ? nullptr : GetWindow(target, GW_HWNDPREV);
-	if (!requestForegroundWindow(target, ActivationSource::Ipc)) return false;
-
-	if (above != nullptr && IsWindow(above)
-	    && ((GetWindowLongPtrW(above, GWL_EXSTYLE) ^ GetWindowLongPtrW(target, GWL_EXSTYLE))
-	        & WS_EX_TOPMOST) == 0)
-	{
-		SetWindowPos(
-		    target, above, 0, 0, 0, 0,
-		    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS
-		);
-	}
-	return true;
+	QString name;
+	queryIntegrity(pid, &name);
+	if (name.isEmpty()) return std::nullopt;
+	return name;
 }
 
 bool isTrayHookWindow(HWND hwnd) {

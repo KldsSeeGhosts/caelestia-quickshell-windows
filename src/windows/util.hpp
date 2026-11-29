@@ -1,11 +1,12 @@
 #pragma once
 
-#include <qt_windows.h>
 #include <functional>
+#include <optional>
 
 #include <qpoint.h>
 #include <qrect.h>
 #include <qscreen.h>
+#include <qt_windows.h>
 #include <qtypes.h>
 #include <qwindow.h>
 
@@ -37,9 +38,9 @@ struct MonitorRects {
 // The managed controller and Windows X-Mouse are independent focus sources
 // for monitor placement. Only the controller's owner writes this flag.
 void setManagedFocusFollowsMouse(bool enabled);
-// GUI-thread-only: checks the window under the resting pointer, including its
-// process token, before making one foreground request.
-[[nodiscard]] bool focusHoveredWindow(POINT cursor, bool raise);
+// Off the hook thread only. No result means the process is elevated or
+// could not be verified, so it is not a hover-focus target.
+[[nodiscard]] std::optional<QString> hoverFocusProcessName(DWORD pid);
 void prioritizeInputThread(int priority);
 void optOutOfProcessPowerThrottling();
 [[nodiscard]] MonitorRects monitorRects(HMONITOR monitor);
