@@ -1586,7 +1586,8 @@ void stopForegroundIntegrityWorker(DWORD timeout) {
 }
 
 LRESULT onModifier(
-    const HookSnapshot& snapshot, const KBDLLHOOKSTRUCT* info, uint8_t bit, bool up, bool blocked
+    const HookSnapshot& snapshot, const KBDLLHOOKSTRUCT* info, uint8_t bit, bool up, bool blocked,
+    [[maybe_unused]] ForegroundIntegrity integrity
 ) {
 	auto vk = static_cast<int>(info->vkCode);
 	auto otherDown = isDown(otherSide(info->vkCode));
@@ -1603,7 +1604,7 @@ LRESULT onModifier(
 
 		if (!otherDown
 #ifdef QS_ELEVATED_HELPER_CLIENT
-		    && !(blocked && elevated_helper::relayConnected())
+		    && !(integrity == ForegroundIntegrity::KnownBlocked && elevated_helper::relayConnected())
 #endif
 		) {
 			gHoldActive |= bit;
@@ -1888,7 +1889,7 @@ LRESULT CALLBACK hookProc(int code, WPARAM wParam, LPARAM lParam) {
 			winReasons |= decision.reasons;
 			if (!decision.swallow) winReasons |= input_timing::FlagWinPassThrough;
 		} else {
-			swallow = bit != 0 ? onModifier(routing, info, bit, up, blocked)
+			swallow = bit != 0 ? onModifier(routing, info, bit, up, blocked, integrity)
 			                   : onKey(routing, info, up, taskbar, blocked);
 		}
 	}

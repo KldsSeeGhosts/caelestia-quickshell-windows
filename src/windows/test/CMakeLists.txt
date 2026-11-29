@@ -801,6 +801,7 @@ qs_add_portable_suite(keyboard_hook
 	${QS_WINDOWS_SRC}/input_mask.hpp
 	${QS_WINDOWS_SRC}/input_timing.cpp
 )
+target_compile_definitions(qs_suite_keyboard_hook PRIVATE QS_ELEVATED_HELPER_CLIENT)
 target_compile_definitions(qs_suite_keyboard_hook PRIVATE QS_TEST NOMINMAX WIN32_LEAN_AND_MEAN)
 target_link_libraries(qs_suite_keyboard_hook PRIVATE
 	Qt6::Gui Qt6::GuiPrivate Qt6::Qml Qt6::Test user32 advapi32

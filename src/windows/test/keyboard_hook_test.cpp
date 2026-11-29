@@ -65,6 +65,14 @@ BOOL WINAPI fakeGetTokenInformation(HANDLE token, TOKEN_INFORMATION_CLASS kind, 
 #undef OpenProcessToken
 #undef GetTokenInformation
 
+namespace {
+bool fakeRelayConnected = false;
+}
+
+namespace qs::windows::elevated_helper {
+bool relayConnected() { return fakeRelayConnected; }
+} // namespace qs::windows::elevated_helper
+
 namespace qs::windows {
 void prioritizeInputThread(int) {}
 HWND hwndOf(const QWindow*) { return nullptr; }
@@ -1491,8 +1499,52 @@ private slots:
 		QCOMPARE(std::ranges::count(desktop.posted, HookReleased), 1);
 	}
 
+	void holdRoutingWithElevatedRelay_data() {
+		QTest::addColumn<int>("integrity");
+		QTest::addColumn<bool>("bypassedSuper");
+		QTest::addColumn<bool>("relayReady");
+		QTest::addColumn<bool>("postsHold");
+		QTest::newRow("medium") << int(ForegroundIntegrity::KnownAllowed) << false << true << true;
+		QTest::newRow("medium-with-bypassed-super")
+		    << int(ForegroundIntegrity::KnownAllowed) << true << true << true;
+		QTest::newRow("unknown") << int(ForegroundIntegrity::Unknown) << false << true << true;
+		QTest::newRow("high-with-relay") << int(ForegroundIntegrity::KnownBlocked) << false << true << false;
+		QTest::newRow("high-without-relay") << int(ForegroundIntegrity::KnownBlocked) << false << false << true;
+	}
+
+	void holdRoutingWithElevatedRelay() {
+		QFETCH(int, integrity);
+		QFETCH(bool, bypassedSuper);
+		QFETCH(bool, relayReady);
+		QFETCH(bool, postsHold);
+		fakeRelayConnected = relayReady;
+		auto snapshot = std::make_shared<HookSnapshot>();
+		snapshot->triggers.push_back({.kind = HookTrigger::Hold, .combo = {.lone = ModCtrl}, .id = 32});
+		KeyboardHook::setSnapshot(snapshot);
+		if (bypassedSuper) {
+			desktop.foreground = nullptr;
+			physical(VK_LWIN, false, 100);
+			QVERIFY(gWin[0].bypassed);
+			desktop.foreground = foregroundA;
+		}
+		if (integrity != int(ForegroundIntegrity::KnownAllowed)) {
+			desktop.foreground = foregroundB;
+			desktop.windowPids[foregroundB] = PID_B;
+			if (integrity == int(ForegroundIntegrity::KnownBlocked)) {
+				addProcess(PID_B, SECURITY_MANDATORY_HIGH_RID);
+				sampleWindow(foregroundB);
+			}
+		}
+		QCOMPARE(int(foregroundIntegrity()), integrity);
+		physical(VK_LCONTROL, false, 110);
+		physical(VK_LCONTROL, true, 120);
+		QCOMPARE(std::ranges::count(desktop.posted, HookPressed), int(postsHold));
+		QCOMPARE(std::ranges::count(desktop.posted, HookReleased), int(postsHold));
+	}
+
 	void init() {
 		desktop = {};
+		fakeRelayConnected = false;
 		desktop.foreground = foregroundA;
 		desktop.foregroundPid = GetCurrentProcessId();
 		gTaskbarFilter.reset();

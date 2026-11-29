@@ -55,3 +55,6 @@ windows. Only measured frame borders may extend past the virtual screen.
   (`ERROR_ELEVATION_REQUIRED`). No Scheduled Task was enrolled for validation.
 - Round 2 enforces the shared reserved-chord policy in the helper's decoder
   and checks the shell's image path before accepting a session.
+- The connected relay only takes over Hold presses for a known blocked
+  foreground. The Medium hook still posts holds when foreground integrity is
+  unknown or a bypassed Super press blocks normal chord handling.
