@@ -70,6 +70,24 @@ if (WIN32)
 	target_include_directories(quickshell-gui PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 
 	install(TARGETS quickshell quickshell-gui RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+	if (WINDOWS_BACKEND)
+		set(helper_dir windows/elevated_helper)
+		add_executable(caelestia-elevated-helper WIN32
+			${helper_dir}/main.cpp
+			${helper_dir}/native.cpp
+			${helper_dir}/protocol.cpp
+			${helper_dir}/helper.rc
+		)
+		set_target_properties(caelestia-elevated-helper PROPERTIES AUTOMOC OFF)
+		set_property(SOURCE ${helper_dir}/helper.rc APPEND PROPERTY OBJECT_DEPENDS
+			"${CMAKE_CURRENT_SOURCE_DIR}/${helper_dir}/helper.manifest")
+		if (MSVC)
+			# The resource already contains the asInvoker manifest.
+			target_link_options(caelestia-elevated-helper PRIVATE /MANIFEST:NO)
+		endif()
+		target_link_libraries(caelestia-elevated-helper PRIVATE user32 advapi32 dwmapi)
+		install(TARGETS caelestia-elevated-helper RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+	endif()
 else()
 	install(TARGETS quickshell RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 endif()
