@@ -177,8 +177,8 @@ void resetAll(bool enableTracing) {
 	gHoldActive = 0;
 	gSuperChordConsumed = false;
 	gInputObserver.store(nullptr);
-	gForegroundBlocked.store(false);
-	gForegroundIntegrity.publish(nullptr, false);
+	const auto epoch = gForegroundEpoch.fetch_add(1) + 1;
+	gForegroundIntegrity.publish(epoch);
 }
 
 bool fakeEscapeFilter() {

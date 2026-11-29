@@ -23,6 +23,13 @@ namespace qs::windows::input_timing {
 
 namespace {
 
+constexpr std::array WIN_DECISIONS {
+	std::pair {FlagWinPassThrough, "passThrough"},
+	std::pair {FlagWinOwnershipLost, "ownershipLost"},
+	std::pair {FlagWinUnknownForeground, "unknownForeground"},
+	std::pair {FlagWinIntegrityRefusal, "integrityRefusal"},
+};
+
 bool readEnvEnabled() noexcept {
 	wchar_t buffer[16] {};
 	const DWORD len = GetEnvironmentVariableW(
@@ -271,6 +278,19 @@ TimingSummary summarize(
 		const size_t idx = static_cast<size_t>(rec.kind);
 		if (idx >= TIMING_KIND_COUNT) continue;
 		samples[idx].push_back(rec.durationNs);
+		if (rec.kind == TimingKind::HookOwnedProcessing) {
+			for (size_t i = 0; i < WIN_DECISIONS.size(); ++i) {
+				if ((rec.flags & WIN_DECISIONS[i].first) != 0) summary.winDecisionCounts[i]++;
+			}
+		} else if (rec.kind == TimingKind::HookWatchdog) {
+			const auto event = static_cast<WatchdogEvent>(rec.flags);
+			if (event == WatchdogEvent::Rearm || event == WatchdogEvent::RearmFailed) {
+				// The monitor's generic retry also uses Rearm, without a
+				// keyboard hook generation. Count only keyboard attempts.
+				if (rec.token != 0) summary.keyboardRearmCount++;
+			}
+			if (event == WatchdogEvent::WinLeaseExpired) summary.winDecisionCounts[1]++;
+		}
 		if (rec.durationNs >= stallThresholdNs) {
 			summary.buckets[idx].stallCount++;
 			stalls.push_back(rec);
@@ -354,6 +374,12 @@ QJsonObject summaryToJson(const TimingSummary& summary) {
 	root.insert(QStringLiteral("stallThresholdNs"), static_cast<qint64>(summary.stallThresholdNs));
 	root.insert(QStringLiteral("maxRecentStalls"), static_cast<qint64>(summary.maxRecentStalls));
 	root.insert(QStringLiteral("buckets"), bucketsObj);
+	QJsonObject wins;
+	for (size_t i = 0; i < WIN_DECISIONS.size(); ++i) {
+		wins.insert(QString::fromLatin1(WIN_DECISIONS[i].second), static_cast<qint64>(summary.winDecisionCounts[i]));
+	}
+	wins.insert(QStringLiteral("keyboardWatchdogRearm"), static_cast<qint64>(summary.keyboardRearmCount));
+	root.insert(QStringLiteral("winDecisions"), wins);
 	root.insert(QStringLiteral("recentStalls"), stallsArr);
 	return root;
 }

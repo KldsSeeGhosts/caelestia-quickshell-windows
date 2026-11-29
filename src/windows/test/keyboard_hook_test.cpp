@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <array>
 #include <deque>
+#include <map>
 #include <semaphore>
 #include <vector>
 
@@ -17,6 +18,11 @@ UINT_PTR WINAPI fakeSetTimer(HWND, UINT_PTR, UINT, TIMERPROC);
 BOOL WINAPI fakeKillTimer(HWND, UINT_PTR);
 HWND WINAPI fakeGetForegroundWindow();
 DWORD WINAPI fakeGetWindowThreadProcessId(HWND hwnd, LPDWORD processId);
+HDESK WINAPI fakeOpenInputDesktop(DWORD flags, BOOL inherit, ACCESS_MASK access);
+BOOL WINAPI fakeCloseDesktop(HDESK desktopHandle);
+HANDLE WINAPI fakeOpenProcess(DWORD access, BOOL inherit, DWORD pid);
+BOOL WINAPI fakeOpenProcessToken(HANDLE process, DWORD access, PHANDLE token);
+BOOL WINAPI fakeGetTokenInformation(HANDLE token, TOKEN_INFORMATION_CLASS kind, LPVOID buffer, DWORD size, PDWORD needed);
 } // namespace
 
 // Exercise the actual callbacks and replay path, without installing a hook,
@@ -29,6 +35,11 @@ DWORD WINAPI fakeGetWindowThreadProcessId(HWND hwnd, LPDWORD processId);
 #define KillTimer fakeKillTimer
 #define GetForegroundWindow fakeGetForegroundWindow
 #define GetWindowThreadProcessId fakeGetWindowThreadProcessId
+#define OpenInputDesktop fakeOpenInputDesktop
+#define CloseDesktop fakeCloseDesktop
+#define OpenProcess fakeOpenProcess
+#define OpenProcessToken fakeOpenProcessToken
+#define GetTokenInformation fakeGetTokenInformation
 #include "../keyboard_hook.cpp"
 #include "../input_mask.cpp"
 #undef SendInput
@@ -39,6 +50,11 @@ DWORD WINAPI fakeGetWindowThreadProcessId(HWND hwnd, LPDWORD processId);
 #undef KillTimer
 #undef GetForegroundWindow
 #undef GetWindowThreadProcessId
+#undef OpenInputDesktop
+#undef CloseDesktop
+#undef OpenProcess
+#undef OpenProcessToken
+#undef GetTokenInformation
 
 namespace qs::windows {
 void prioritizeInputThread(int) {}
@@ -56,6 +72,11 @@ struct ObserverPost {
 	UINT message = 0;
 	WPARAM wParam = 0;
 	LPARAM lParam = 0;
+};
+
+struct FakeProcess {
+	std::shared_ptr<void> life;
+	DWORD integrity;
 };
 
 struct FakeDesktop {
@@ -85,6 +106,13 @@ struct FakeDesktop {
 	HWND foreground = nullptr;
 	DWORD foregroundPid = 0;
 	std::deque<HWND> foregroundReads;
+	std::map<HWND, DWORD> windowPids;
+	std::map<DWORD, FakeProcess> processes;
+	std::map<HANDLE, DWORD> processLevels;
+	std::map<HANDLE, DWORD> tokenLevels;
+	int processQueries = 0;
+	int tokenQueries = 0;
+	bool foreignDesktop = false;
 };
 
 FakeDesktop desktop;
@@ -107,9 +135,80 @@ HWND WINAPI fakeGetForegroundWindow() {
 	return foreground;
 }
 
-DWORD WINAPI fakeGetWindowThreadProcessId(HWND, LPDWORD processId) {
-	if (processId != nullptr) *processId = desktop.foregroundPid;
+DWORD WINAPI fakeGetWindowThreadProcessId(HWND hwnd, LPDWORD processId) {
+	auto entry = desktop.windowPids.find(hwnd);
+	if (processId != nullptr) *processId = entry == desktop.windowPids.end() ? desktop.foregroundPid
+	                                                                      : entry->second;
 	return 1;
+}
+
+HDESK WINAPI fakeOpenInputDesktop(DWORD, BOOL, ACCESS_MASK) {
+	return desktop.foreignDesktop ? nullptr : GetThreadDesktop(GetCurrentThreadId());
+}
+
+BOOL WINAPI fakeCloseDesktop(HDESK) { return TRUE; }
+
+HANDLE WINAPI fakeOpenProcess(DWORD access, BOOL, DWORD pid) {
+	desktop.processQueries++;
+	const auto it = desktop.processes.find(pid);
+	if (it == desktop.processes.end() || (access & SYNCHRONIZE) == 0) return nullptr;
+	HANDLE handle = nullptr;
+	if (!DuplicateHandle(
+	        GetCurrentProcess(), it->second.life.get(), GetCurrentProcess(), &handle, 0, FALSE,
+	        DUPLICATE_SAME_ACCESS
+	    ))
+		return nullptr;
+	desktop.processLevels[handle] = it->second.integrity;
+	return handle;
+}
+
+BOOL WINAPI fakeOpenProcessToken(HANDLE process, DWORD, PHANDLE token) {
+	desktop.tokenQueries++;
+	const auto it = desktop.processLevels.find(process);
+	const auto level = process == GetCurrentProcess() ? DWORD(SECURITY_MANDATORY_MEDIUM_RID)
+	                   : it != desktop.processLevels.end() ? it->second : 0;
+	if (level == 0) return FALSE;
+	*token = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+	if (*token == nullptr) return FALSE;
+	desktop.tokenLevels[*token] = level;
+	return TRUE;
+}
+
+BOOL WINAPI fakeGetTokenInformation(HANDLE token, TOKEN_INFORMATION_CLASS kind, LPVOID buffer, DWORD size, PDWORD needed) {
+	const auto it = desktop.tokenLevels.find(token);
+	if (kind != TokenIntegrityLevel || it == desktop.tokenLevels.end()) return FALSE;
+	*needed = sizeof(TOKEN_MANDATORY_LABEL) + GetSidLengthRequired(1);
+	if (buffer == nullptr || size < *needed) return FALSE;
+	auto* label = static_cast<TOKEN_MANDATORY_LABEL*>(buffer);
+	auto* sid = static_cast<void*>(label + 1);
+	SID_IDENTIFIER_AUTHORITY authority = SECURITY_MANDATORY_LABEL_AUTHORITY;
+	if (!InitializeSid(sid, &authority, 1)) return FALSE;
+	*GetSidSubAuthority(sid, 0) = it->second;
+	label->Label = {.Sid = sid, .Attributes = SE_GROUP_INTEGRITY};
+	return TRUE;
+}
+
+void addProcess(DWORD pid, DWORD integrity = SECURITY_MANDATORY_MEDIUM_RID) {
+	auto life = std::shared_ptr<void>(CreateEventW(nullptr, TRUE, FALSE, nullptr), [](HANDLE handle) {
+		if (handle != nullptr) CloseHandle(handle);
+	});
+	Q_ASSERT(life != nullptr);
+	desktop.processes[pid] = {.life = std::move(life), .integrity = integrity};
+}
+
+void sampleWindow(HWND hwnd) {
+	foregroundChanged(nullptr, EVENT_SYSTEM_FOREGROUND, hwnd, OBJID_WINDOW, 0, 0, 0);
+}
+
+const auto foregroundA = reinterpret_cast<HWND>(0x1000);
+const auto foregroundB = reinterpret_cast<HWND>(0x2000);
+constexpr DWORD PID_A = 100;
+constexpr DWORD PID_B = 200;
+
+void setBlockedForeground() {
+	desktop.foreground = foregroundB;
+	desktop.windowPids[foregroundB] = PID_B;
+	sampleWindow(foregroundB);
 }
 
 UINT WINAPI fakeSendInput(UINT count, LPINPUT inputs, int size) {
@@ -293,8 +392,9 @@ private slots:
 		    .dwExtraInfo = 0
 		};
 		desktop.maxInjection = limit;
-		// No local Win-down, as when an elevated foreground passed it through.
-		QCOMPARE(onWin(gNoRouting, &up, true, decision.maskedRelease), LRESULT(limit == 3));
+		// Taskbar opted into masking the release of a known native chord.
+		gWin[1].down = true;
+		QCOMPARE(onWin(gNoRouting, &up, true, foregroundIntegrity(), decision.maskedRelease).swallow, limit == 3);
 		QCOMPARE(desktop.injections, 1);
 		QCOMPARE(desktop.injected.size(), size_t(limit));
 		if (limit == 3) {
@@ -1061,30 +1161,6 @@ private slots:
 		QCOMPARE(desktop.observerPosts.front().message, UINT(observerReset));
 	}
 
-	void foregroundReaderRejectsAnInProgressPublication() {
-		ForegroundIntegrityPublication publication;
-		auto* before = reinterpret_cast<HWND>(0x1000);
-		auto* after = reinterpret_cast<HWND>(0x2000);
-		publication.publish(before, false);
-		std::binary_semaphore writing(0);
-		std::binary_semaphore finish(0);
-		auto writer = std::thread([&] {
-			publication.publish(after, true, [&] {
-				writing.release();
-				finish.acquire();
-			});
-		});
-		writing.acquire();
-		auto during = publication.load();
-		finish.release();
-		writer.join();
-		QVERIFY(!during.valid);
-		auto complete = publication.load();
-		QVERIFY(complete.valid);
-		QCOMPARE(complete.hwnd, after);
-		QVERIFY(complete.blocked);
-	}
-
 	void foregroundWorkerStopsBeforeItsMessageQueueExists() {
 		std::binary_semaphore creatingQueue(0);
 		std::binary_semaphore createQueue(0);
@@ -1112,37 +1188,170 @@ private slots:
 		QVERIFY(gForegroundThread == nullptr);
 	}
 
-	void foregroundIntegrityPublicationSuppliesConsistentStateToHook() {
-		auto* published = reinterpret_cast<HWND>(0x1000);
-		auto* foreign = reinterpret_cast<HWND>(0x2000);
-		desktop.foreground = published;
-		gThreadId.store(123);
+	void rapidTapsFollowFocusAcrossValidatedProcesses_data() {
+		QTest::addColumn<bool>("newWindow");
+		QTest::newRow("cached HWND") << false;
+		QTest::newRow("new HWND in known process") << true;
+	}
 
-		publishForegroundIntegrity(published, true);
-		auto state = gForegroundIntegrity.load();
-		QVERIFY(state.valid);
-		QCOMPARE(state.hwnd, published);
-		QVERIFY(state.blocked);
-		QVERIFY(foregroundIsBlocked());
+	void rapidTapsFollowFocusAcrossValidatedProcesses() {
+		QFETCH(bool, newWindow);
+		const auto launcher = reinterpret_cast<HWND>(0x3000);
+		const auto secondB = reinterpret_cast<HWND>(0x4000);
+		desktop.windowPids = {
+		    {foregroundA, PID_A},
+		    {foregroundB, PID_B},
+		    {secondB, PID_B},
+		    {launcher, GetCurrentProcessId()},
+		};
+		addProcess(PID_A);
+		addProcess(PID_B);
+		desktop.foreground = foregroundA;
+		sampleWindow(foregroundB); // A later focus change already overtook this event.
+		sampleWindow(foregroundA);
+		const auto processQueries = desktop.processQueries;
+		const auto tokenQueries = desktop.tokenQueries;
+		DWORD now = 100;
+		for (int pair = 0; pair < 100; ++pair) {
+			const auto gap = DWORD(50 + (pair * 53) % 251);
+			const auto first = pair % 2 == 0 ? VK_LWIN : VK_RWIN;
+			const auto second = pair % 2 == 0 ? VK_RWIN : VK_LWIN;
+			desktop.foreground = pair == 0 ? foregroundA : (newWindow ? secondB : foregroundB);
+			physical(first, false, now);
+			physical(first, false, now + 10); // Typematic must not start a new tap.
+			physical(first, true, now + 20);
+			QCOMPARE(taps(), 2 * pair + 1);
+			desktop.foreground = launcher;
+			now += 20 + gap;
+			physical(second, false, now);
+			// Focus can return to another app before the hook receives key-up.
+			desktop.foreground = newWindow ? secondB : foregroundB;
+			physical(second, true, now + 20);
+			QCOMPARE(taps(), 2 * pair + 2);
+			physical('X', false, now + 25);
+			physical('X', true, now + 26);
+			now += 20 + gap;
+		}
+		QVERIFY(!desktop.startOpened);
+		QVERIFY(!KeyboardHook::superDown());
+		QCOMPARE(desktop.delivered.size(), size_t(200)); // Only the text reached Windows.
+		QCOMPARE(desktop.injections, 0);
+		QCOMPARE(desktop.processQueries, processQueries);
+		QCOMPARE(desktop.tokenQueries, tokenQueries);
+	}
 
-		publishForegroundIntegrity(published, false);
-		state = gForegroundIntegrity.load();
-		QCOMPARE(state.hwnd, published);
-		QVERIFY(!state.blocked);
-		QVERIFY(!foregroundIsBlocked());
+	void unverifiedDownPassesUpEvenAfterValidation() {
+		desktop.windowPids = {{foregroundA, PID_A}, {foregroundB, PID_B}};
+		addProcess(PID_A);
+		addProcess(PID_B);
+		sampleWindow(foregroundA);
+		desktop.foreground = foregroundB;
+		QCOMPARE(foregroundIntegrity(), ForegroundIntegrity::Unknown);
+		physical(VK_RWIN, false, 100);
+		sampleWindow(foregroundB);
+		QCOMPARE(foregroundIntegrity(), ForegroundIntegrity::KnownAllowed);
+		physical(VK_RWIN, false, 2000); // Even a late repeat cannot change ownership.
+		physical(VK_RWIN, true, 2010);
+		QCOMPARE(taps(), 0);
+		QVERIFY(desktop.startOpened); // Native Win is deliberately available before validation.
+		QCOMPARE(desktop.delivered.size(), size_t(3));
+		QCOMPARE(desktop.injections, 0);
+		QVERIFY(!KeyboardHook::superDown());
+		desktop.startOpened = false;
+		physical(VK_RWIN, false, 2060);
+		physical(VK_RWIN, true, 2080);
+		QCOMPARE(taps(), 1);
+		QVERIFY(!desktop.startOpened);
+	}
 
-		publishForegroundIntegrity(published, false);
-		desktop.foreground = foreign;
-		desktop.foregroundPid = 12345;
-		QVERIFY(foregroundIsBlocked());
-		desktop.foregroundPid = GetCurrentProcessId();
-		QVERIFY(!foregroundIsBlocked());
+	void protectedAndElevatedProcessesNeverClaimTap_data() {
+		QTest::addColumn<DWORD>("level");
+		QTest::newRow("cannot open process") << DWORD(0);
+		QTest::newRow("elevated token") << DWORD(SECURITY_MANDATORY_HIGH_RID);
+	}
 
-		desktop.foreground = published;
-		foregroundChanged(nullptr, 0, nullptr, OBJID_WINDOW, 0, 0, 0);
-		state = gForegroundIntegrity.load();
-		QCOMPARE(state.hwnd, published);
-		QVERIFY(!state.blocked);
+	void protectedAndElevatedProcessesNeverClaimTap() {
+		QFETCH(DWORD, level);
+		desktop.windowPids = {{foregroundA, PID_A}, {foregroundB, PID_B}};
+		addProcess(PID_A);
+		if (level != 0) addProcess(PID_B, level);
+		sampleWindow(foregroundA);
+		setBlockedForeground();
+		QCOMPARE(foregroundIntegrity(), ForegroundIntegrity::KnownBlocked);
+		physical(VK_LWIN, false, 100);
+		desktop.foreground = foregroundA;
+		physical(VK_LWIN, true, 150);
+		QCOMPARE(taps(), 0);
+		QCOMPARE(desktop.delivered.size(), size_t(2));
+		QCOMPARE(desktop.injections, 0);
+		QVERIFY(!KeyboardHook::superDown());
+	}
+
+	void reusedWindowAndProcessIdsDoNotInheritValidation() {
+		desktop.windowPids = {{foregroundA, PID_A}};
+		addProcess(PID_A);
+		desktop.foreground = foregroundA;
+		sampleWindow(foregroundA);
+		QCOMPARE(foregroundIntegrity(), ForegroundIntegrity::KnownAllowed);
+		desktop.windowPids[foregroundA] = PID_B;
+		QCOMPARE(foregroundIntegrity(), ForegroundIntegrity::Unknown);
+		physical(VK_LWIN, false, 100);
+		physical(VK_LWIN, true, 130);
+		QCOMPARE(taps(), 0);
+		QCOMPARE(desktop.delivered.size(), size_t(2));
+
+		// A dead process object must never authorize a new process even if
+		// the fixture presents the same HWND and numeric PID again.
+		QVERIFY(SetEvent(desktop.processes.at(PID_A).life.get()));
+		addProcess(PID_A, SECURITY_MANDATORY_HIGH_RID);
+		desktop.windowPids[foregroundA] = PID_A;
+		QCOMPARE(foregroundIntegrity(), ForegroundIntegrity::Unknown);
+		sampleWindow(foregroundA);
+		QCOMPARE(foregroundIntegrity(), ForegroundIntegrity::KnownBlocked);
+	}
+
+	void foregroundValidationCacheIsBounded() {
+		for (DWORD i = 0; i <= ForegroundIntegrityPublication::CAPACITY; ++i) {
+			const auto hwnd = reinterpret_cast<HWND>(uintptr_t(0x1000 + i));
+			desktop.windowPids[hwnd] = PID_A + i;
+			addProcess(PID_A + i);
+			sampleWindow(hwnd);
+			desktop.foreground = hwnd;
+			QCOMPARE(foregroundIntegrity(), ForegroundIntegrity::KnownAllowed);
+		}
+		desktop.foreground = foregroundA;
+		QCOMPARE(foregroundIntegrity(), ForegroundIntegrity::Unknown);
+	}
+
+	void reloadAndDesktopSwitchCancelInterruptedTapWithoutReplay() {
+		desktop.foreground = foregroundA;
+		desktop.windowPids = {{foregroundA, PID_A}};
+		addProcess(PID_A);
+		sampleWindow(foregroundA);
+		physical(VK_LWIN, false, 100);
+		auto fresh = std::make_shared<HookSnapshot>(*gSnapshot.load());
+		fresh->serial++;
+		KeyboardHook::setSnapshot(fresh);
+		physical(VK_LWIN, true, 120);
+		QCOMPARE(taps(), 0);
+		QVERIFY(desktop.delivered.empty());
+
+		physical(VK_RWIN, false, 170);
+		desktop.foreignDesktop = true;
+		inputDesktopChanged(nullptr, EVENT_SYSTEM_DESKTOPSWITCH, nullptr, 0, 0, 0, 0);
+		sampleWindow(foregroundA); // No validation on a secure desktop.
+		QCOMPARE(foregroundIntegrity(), ForegroundIntegrity::Unknown);
+		QVERIFY(!KeyboardHook::superDown());
+		desktop.foreignDesktop = false;
+		inputDesktopChanged(nullptr, EVENT_SYSTEM_DESKTOPSWITCH, nullptr, 0, 0, 0, 0);
+		sampleWindow(foregroundA);
+		physical(VK_RWIN, true, 200); // The previous hook-owned down cannot start a tap.
+		QCOMPARE(taps(), 0);
+		physical(VK_RWIN, false, 250);
+		physical(VK_RWIN, true, 280);
+		QCOMPARE(taps(), 1);
+		QCOMPARE(desktop.injections, 0);
+		QVERIFY(!desktop.startOpened);
 	}
 
 	void elevatedForegroundPassesForwardedWinReleaseThrough() {
@@ -1151,7 +1360,7 @@ private slots:
 		physical('E', true, 150);
 		QVERIFY(desktop.down[VK_LWIN]);
 
-		gForegroundBlocked.store(true);
+		setBlockedForeground();
 		const auto injections = desktop.injections;
 		physical(VK_LWIN, true, 200);
 
@@ -1165,13 +1374,13 @@ private slots:
 	}
 
 	void elevatedForegroundDoesNotMaskAnUntrackedWinRelease() {
-		gForegroundBlocked.store(true);
+		setBlockedForeground();
 		KBDLLHOOKSTRUCT up {
 			.vkCode = VK_LWIN,
 			.flags = LLKHF_UP,
 			.time = 100,
 		};
-		QCOMPARE(onWin(gNoRouting, &up, true, true), LRESULT(0));
+		QVERIFY(!onWin(gNoRouting, &up, true, foregroundIntegrity(), true).swallow);
 		QCOMPARE(desktop.injections, 0);
 	}
 
@@ -1181,7 +1390,7 @@ private slots:
 		KeyboardHook::setSnapshot(snapshot);
 
 		physical(VK_LMENU, false, 100);
-		gForegroundBlocked.store(true);
+		setBlockedForeground();
 		const auto injections = desktop.injections;
 		physical(VK_LMENU, true, 200);
 
@@ -1216,12 +1425,10 @@ private slots:
 			physical('E', true, 150);
 		}
 		QVERIFY(desktop.down[vk]);
-		auto* allowed = reinterpret_cast<HWND>(0x1000);
-		desktop.foreground = nullForeground ? nullptr : reinterpret_cast<HWND>(0x2000);
+		desktop.foreground = nullForeground ? nullptr : foregroundB;
 		desktop.foregroundPid = 12345;
-		desktop.foregroundReads = {allowed, allowed};
-		publishForegroundIntegrity(allowed, false);
-		gThreadId.store(123);
+		desktop.windowPids[foregroundA] = GetCurrentProcessId();
+		desktop.foregroundReads = win ? std::deque {foregroundA} : std::deque {foregroundA, foregroundA};
 		auto injections = desktop.injections;
 		physical(vk, true, 200);
 		QVERIFY(desktop.foregroundReads.empty());
@@ -1234,6 +1441,8 @@ private slots:
 
 	void init() {
 		desktop = {};
+		desktop.foreground = foregroundA;
+		desktop.foregroundPid = GetCurrentProcessId();
 		gTaskbarFilter.reset();
 		gWinLeaseTimer = 0;
 		gHeld.fill({});
@@ -1246,7 +1455,9 @@ private slots:
 		gWin = {};
 		gWinDown.store(false);
 		gSuppressLoneSuperTap.store(false);
-		publishForegroundIntegrity(nullptr, false);
+		const auto epoch = gForegroundEpoch.fetch_add(1) + 1;
+		gForegroundIntegrity.publish(epoch);
+		gForegroundIntegrity.publish(epoch);
 		gThreadId.store(0);
 		gStopRequested.store(false);
 		gHookGeneration.store(1);
@@ -1406,7 +1617,7 @@ private slots:
 	}
 
 	void blockedForegroundKeepsThePrivilegeBoundary() {
-		gForegroundBlocked.store(true);
+		setBlockedForeground();
 		physical(VK_LWIN, false, 100);
 		physical(VK_LWIN, true, 200);
 		QCOMPARE(taps(), 0);
@@ -1643,7 +1854,7 @@ private slots:
 
 	void foregroundBecomingBlockedStillClosesTheOwnedSequence() {
 		physical(VK_LWIN, false, 100);
-		gForegroundBlocked.store(true);
+		setBlockedForeground();
 		physical(VK_LWIN, true, 200);
 		QCOMPARE(taps(), 0);
 		QVERIFY(!desktop.startOpened);
