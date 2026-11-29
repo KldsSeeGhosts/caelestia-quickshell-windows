@@ -71,8 +71,7 @@ bool excludedWindow(HWND hwnd) {
 	wchar_t name[256] {};
 	if (!GetClassNameW(hwnd, name, int(std::size(name)))) return true;
 	for (const auto* denied: {L"#32769", L"Progman", L"WorkerW", L"Shell_TrayWnd",
-	                          L"Shell_SecondaryTrayWnd", L"TaskManagerWindow",
-	                          L"Credential Dialog Xaml Host", L"Windows.UI.Core.CoreWindow"})
+	                          L"Shell_SecondaryTrayWnd", L"Credential Dialog Xaml Host"})
 	{
 		if (CompareStringOrdinal(name, -1, denied, -1, TRUE) == CSTR_EQUAL) return true;
 	}
@@ -147,7 +146,7 @@ std::wstring pipeSddl(std::wstring_view sid) {
 	if (canonical != sid) return {};
 	// Explicit Medium mandatory label permits the intended Medium writer.
 	// The only DACL entries have exactly PipeAccess (0x00100183), not GA/GW.
-	return L"D:P(A;;0x00100183;;;BA)(A;;0x00100183;;;" + canonical + L")S:(ML;;NW;;;ME)";
+	return L"O:BAD:P(A;;0x00100183;;;BA)(A;;0x00100183;;;" + canonical + L")S:(ML;;NW;;;ME)";
 }
 
 Handle servePipe(const Identity& user) {

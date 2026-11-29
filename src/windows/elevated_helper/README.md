@@ -1,7 +1,49 @@
 # Elevated helper for Windows
 
-Implementation progress for #210:
+`caelestia-elevated-helper.exe` builds and installs next to `qs.exe`. It does
+not link Qt, launch processes, or write files or registry keys. It never
+requests elevation and exits immediately if started with a Medium token.
 
-- Built the standalone helper and its Win32 request boundary with clang-cl 20.1.8 and VS 2022 14.44.
-- Wire the Medium-integrity client into hotkeys, tiling and QML status.
-- Run the focused suites and full portable tier.
+## Phase 2 Shell integration
+
+Import `Quickshell.Windows` and read:
+
+- `Hotkeys.elevatedHelperSupported`: constant `true` for a backend with this
+  API. It does not report whether the task is enrolled or the binary staged.
+- `Hotkeys.elevatedHelperConnected`: `true` once the client has verified a
+  same-user, same-session High-integrity process and the helper has installed
+  its hook. It notifies through `elevatedHelperConnectionChanged`.
+
+The backend never creates or starts the Scheduled Task. The opt-in task must
+run the helper under the same interactive user with `RunLevel: Highest`.
+**Only point the task at an administrator-protected installation path.** The
+executable, containing directories and task action must not be writable or
+replaceable by Medium-integrity users. Never enroll a task pointing into a
+development checkout or user-writable staging directory. The helper takes no
+arguments. It waits for the shell for up to 30 seconds and exits when its
+authenticated shell disconnects. A restarted shell needs a fresh task run.
+
+## Runtime behavior
+
+The local pipe uses message boundaries plus a versioned, size-checked binary
+frame. Its DACL grants only the account and Administrators the specific pipe
+access they need. Both ends verify the process token before accepting a
+handshake, and the helper checks the shell's initial message token under
+identification-only impersonation. The pipe name is not a secret.
+
+The helper uses the active binding map, including registered hotkeys and
+`nativeSuperTap`. Only configured hotkey IDs and phases cross the pipe. A
+Medium or unknown foreground goes through the existing Windows hook chain.
+The client never replays placement requests on a replacement connection.
+
+Placement requests carry a window handle, its PID, an on-screen physical
+rectangle, and a bounded geometry/show policy. The helper fixes the Win32
+flags so a request cannot change activation or z-order. It revalidates the
+target and refuses foreign, shell, critical, hidden, child and cloaked
+windows. Only measured frame borders may extend past the virtual screen.
+
+## Implementation progress
+
+- Built the standalone helper with clang-cl 20.1.8 and VS 2022 14.44.
+- Wired authenticated hotkey routing, tiling and QML status into the Windows backend.
+- Added portable fixtures. The focused suites and full portable tier still need to run.

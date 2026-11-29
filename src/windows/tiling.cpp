@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstddef>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <utility>
@@ -42,6 +43,10 @@
 #endif
 #include "fullscreen_geometry.hpp"
 #include "system_surface.hpp"
+
+#ifdef QS_ELEVATED_HELPER_CLIENT
+#include "elevated_helper/client.hpp"
+#endif
 
 namespace qs::windows {
 
@@ -215,13 +220,28 @@ QRect currentFrame(HWND hwnd) {
 	return frame;
 }
 
-std::optional<DWORD> setFrame(HWND hwnd, const QRect& target) {
+std::optional<DWORD> setFrame(
+    HWND hwnd, const QRect& target, [[maybe_unused]] std::function<void(DWORD)> done = {}
+) {
+#ifdef QS_ELEVATED_HELPER_CLIENT
+	auto* helper = elevated_helper::Client::instance();
+	auto relay = [&] {
+		return helper->place(hwnd, {target.x(), target.y(), target.width(), target.height()},
+		    elevated_helper::Geometry::Frame, std::move(done));
+	};
+	if (helper->connected() && isMoreElevated(hwnd) && relay()) return std::nullopt;
+#endif
 	auto physical = PhysicalDpiScope(hwnd);
 
 	QRect raw;
 	QRect frame;
 	DWORD nativeError = 0;
-	if (!readFrame(hwnd, raw, frame, &nativeError)) return nativeError;
+	if (!readFrame(hwnd, raw, frame, &nativeError)) {
+#ifdef QS_ELEVATED_HELPER_CLIENT
+		if (nativeError == ERROR_ACCESS_DENIED && relay()) return std::nullopt;
+#endif
+		return nativeError;
+	}
 
 	auto left = frame.left() - raw.left();
 	auto top = frame.top() - raw.top();
@@ -236,11 +256,27 @@ std::optional<DWORD> setFrame(HWND hwnd, const QRect& target) {
 	    target.width() + left + right,
 	    target.height() + top + bottom,
 	    SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS
-	)) return GetLastError();
+	)) {
+		nativeError = GetLastError();
+#ifdef QS_ELEVATED_HELPER_CLIENT
+		if (nativeError == ERROR_ACCESS_DENIED && relay()) return std::nullopt;
+#endif
+		return nativeError;
+	}
 	return std::nullopt;
 }
 
 void setRawRect(HWND hwnd, const QRect& rect) {
+#ifdef QS_ELEVATED_HELPER_CLIENT
+	auto* helper = elevated_helper::Client::instance();
+	auto relay = [&] {
+		return helper->place(hwnd, {rect.x(), rect.y(), rect.width(), rect.height()},
+		    elevated_helper::Geometry::Raw, [](DWORD error) {
+			if (error) qCWarning(logTiling) << "Elevated geometry restore failed:" << error;
+		});
+	};
+	if (helper->connected() && isMoreElevated(hwnd) && relay()) return;
+#endif
 	auto physical = PhysicalDpiScope(hwnd);
 
 	if (!SetWindowPos(
@@ -252,7 +288,11 @@ void setRawRect(HWND hwnd, const QRect& rect) {
 	    rect.height(),
 	    SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS
 	)) {
-		qCWarning(logTiling) << "Restoring window geometry failed:" << GetLastError();
+		const auto error = GetLastError();
+#ifdef QS_ELEVATED_HELPER_CLIENT
+		if (error == ERROR_ACCESS_DENIED && relay()) return;
+#endif
+		qCWarning(logTiling) << "Restoring window geometry failed:" << error;
 	}
 }
 
@@ -486,6 +526,22 @@ TilingManager::TilingManager(QString mutexName): mutexName(std::move(mutexName))
 
 	this->snapTimer.setInterval(SNAP_STEP_MS);
 	QObject::connect(&this->snapTimer, &QTimer::timeout, this, &TilingManager::stepSnaps);
+
+#ifdef QS_ELEVATED_HELPER_CLIENT
+	auto* helper = elevated_helper::Client::instance();
+	connect(helper, &elevated_helper::Client::connectionChanged, this, [this, helper] {
+		for (auto& [window, m]: this->managed) {
+			if (!m.elevated) continue;
+			const auto eligible = helper->isHighWindow(window->hwnd());
+			if (std::exchange(m.helperEligible, eligible) == eligible) continue;
+			if (eligible) {
+				m.autoFloat = false;
+				m.retryPlacementOnShow = true;
+			}
+			this->markWindow(window);
+		}
+	});
+#endif
 
 #ifndef QS_TILING_FAKE_DESKTOP
 	auto state = qEnvironmentVariable("CAELESTIA_STATE_DIR");
@@ -1236,6 +1292,9 @@ void TilingManager::manage(TrackedWindow* window) {
 	m.placement.window = reinterpret_cast<quintptr>(window->hwnd());
 	m.placement.lifetime = ++this->lifetimeCounter;
 	m.elevated = isMoreElevated(window->hwnd());
+#ifdef QS_ELEVATED_HELPER_CLIENT
+	m.helperEligible = m.elevated && elevated_helper::Client::instance()->isHighWindow(window->hwnd());
+#endif
 	if (!this->starting) {
 		m.placeOn = cursorScreenForFocus();
 		if (m.placeOn == nullptr) m.placeOn = focusedScreen();
@@ -1251,7 +1310,7 @@ void TilingManager::manage(TrackedWindow* window) {
 		    className == QStringLiteral("CASCADIA_HOSTING_WINDOW_CLASS");
 	}
 
-	if (m.elevated) {
+	if (m.elevationBlocked()) {
 		qCDebug(logTiling) << "Window" << window->addressHex() << qs::windows::logId(window->appId())
 		                   << "belongs to a more privileged process; it floats.";
 	}
@@ -1353,7 +1412,7 @@ TilingManager::State TilingManager::stateOf(const Managed& m) const {
 
 	if (window->desktop() < 0 || window->screen() == nullptr) return State::Out;
 	if (!QGuiApplication::screens().contains(window->screen())) return State::Out;
-	if (m.elevated) return State::Out;
+	if (m.elevationBlocked()) return State::Out;
 	if (this->outsideScope(m)) return State::Out;
 	if (m.override == Override::Float) return State::Out;
 	if (m.waitingForConsoleFocus && m.override != Override::Tile) return State::Out;
@@ -1465,7 +1524,7 @@ tiling::WindowFacts TilingManager::factsOf(const Managed& m) const {
 	facts.screenName =
 	    screenName(m.restoreScreen != nullptr ? m.restoreScreen.data() : m.window->screen());
 	facts.ownProcess = isOwnProcessWindow(hwnd);
-	facts.elevated = m.elevated;
+	facts.elevated = m.elevationBlocked();
 	facts.owned = owner != nullptr && IsWindowVisible(owner);
 	facts.toolWindow = (exStyle & WS_EX_TOOLWINDOW) != 0;
 	facts.topmost = (exStyle & WS_EX_TOPMOST) != 0;
@@ -1714,7 +1773,7 @@ void TilingManager::syncWindow(TrackedWindow* window) {
 		} else if (state == State::Out) {
 			if (window->desktop() < 0 || window->screen() == nullptr
 			    || !QGuiApplication::screens().contains(window->screen())) reason = "desktop_or_screen";
-			else if (m.elevated) reason = "elevated";
+			else if (m.elevationBlocked()) reason = "elevated";
 			else if (this->outsideScope(m)) reason = "outside_scope";
 			else if (m.override == Override::Float) reason = "explicit_float";
 			else if (m.waitingForConsoleFocus && m.override != Override::Tile) reason = "waiting_for_console_focus";
@@ -1737,7 +1796,7 @@ void TilingManager::syncWindow(TrackedWindow* window) {
 		if (m.layout == nullptr) return;
 
 		auto floated = (!window->hidden() || this->outsideScope(m))
-		            && window->desktop() >= 0 && !m.elevated;
+		            && window->desktop() >= 0 && !m.elevationBlocked();
 		this->takeOut(m);
 		// Restoring the pre-tiling rectangle would cancel the app's fullscreen.
 		if (window->fullscreen()) {
@@ -2189,7 +2248,18 @@ void TilingManager::send(Managed& m, const QRect& frame) {
 	m.before = frame;
 	QS_TRANSITION_TRACE("placement_request", {{"window", transition_trace::handle(reinterpret_cast<quintptr>(m.window->hwnd()))},
 	    {"before", transition_trace::rect(frame)}, {"target", transition_trace::rect(m.target)}});
-	auto error = setFrame(m.window->hwnd(), m.target);
+	QPointer<TrackedWindow> window(m.window);
+	auto identity = m.placement;
+	auto error = setFrame(m.window->hwnd(), m.target,
+	    [manager = QPointer<TilingManager>(this), window, identity](DWORD result) {
+		if (!result || !manager || !window) return;
+		auto it = manager->managed.find(window.data());
+		if (it == manager->managed.end() || it->second.placement != identity || !it->second.verifying) return;
+		// Connection loss takes High-IL windows out of their slots without
+		// spending a placement attempt or running a stale restore.
+		if (result == ERROR_BROKEN_PIPE && it->second.elevated) return;
+		manager->reportPlacementError(it->second, currentFrame(window->hwnd()), result);
+	});
 	if (error) {
 		this->reportPlacementError(m, frame, *error);
 		return;
@@ -3960,7 +4030,7 @@ TilingManager::setFloatingDetailed(TrackedWindow* window, bool floating, bool to
 	auto& m = iter->second;
 	if (toggle) floating = m.layout != nullptr;
 
-	if (!floating && m.elevated) {
+	if (!floating && m.elevationBlocked()) {
 		qCInfo(logTiling) << "Window" << window->addressHex()
 		                  << "belongs to a more privileged process and can't be tiled.";
 		return FloatingChangeResult::Elevated;

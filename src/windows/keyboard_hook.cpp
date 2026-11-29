@@ -20,6 +20,10 @@
 #include "input_timing.hpp"
 #include "util.hpp"
 
+#ifdef QS_ELEVATED_HELPER_CLIENT
+#include "elevated_helper/client.hpp"
+#endif
+
 namespace qs::windows::hotkeys {
 
 namespace {
@@ -1597,7 +1601,11 @@ LRESULT onModifier(
 			gTapStart = info->time;
 		}
 
-		if (!otherDown) {
+		if (!otherDown
+#ifdef QS_ELEVATED_HELPER_CLIENT
+		    && !(blocked && elevated_helper::relayConnected())
+#endif
+		) {
 			gHoldActive |= bit;
 			postAll(snapshot, HookTrigger::Hold, bit, HookPressed);
 		}
@@ -1748,6 +1756,31 @@ LRESULT CALLBACK hookProc(int code, WPARAM wParam, LPARAM lParam) {
 	}
 	qs::windows::noteHookDelay(true, info->time);
 	if ((info->flags & LLKHF_INJECTED) == 0) hookwatch::noteInput(keyboardHookState);
+
+#ifdef QS_ELEVATED_HELPER_CLIENT
+	if ((info->flags & LLKHF_INJECTED) != 0 && info->dwExtraInfo == elevated_helper::RelayInjectionMarker
+	    && elevated_helper::relayConnected())
+	{
+		// The elevated hook can replace a physical Win/Alt release. Clear
+		// bypassed downs so the next Medium-foreground press starts fresh.
+		if ((info->flags & LLKHF_UP) != 0 && info->vkCode <= 0xff) {
+			const auto vk = static_cast<uint8_t>(info->vkCode);
+			const auto mod = modifierBit(vk);
+			if (mod == ModSuper) {
+				auto& key = gWin[vk == VK_LWIN ? 0 : 1];
+				if (key.bypassed) key = {};
+				gWinDown.store(gWin[0].down || gWin[1].down);
+				updateWinLeaseTimer();
+			}
+			if ((mod == ModAlt || mod == ModSuper) && !gPhysicalSwallowed[vk]) {
+				gPhysicalDown[vk].store(false, std::memory_order_release);
+				if (auto* observer = gInputObserver.load(std::memory_order_acquire))
+					postObserverMessage(observer, gInputObserverMessage.load(), vk, true);
+			}
+		}
+		return CallNextHookEx(nullptr, code, wParam, lParam);
+	}
+#endif
 
 	if ((info->flags & LLKHF_INJECTED) != 0 && info->dwExtraInfo == KeyboardHook::INJECTION_MARKER) {
 		if (taskbarShortcutFilterEnabled()) {

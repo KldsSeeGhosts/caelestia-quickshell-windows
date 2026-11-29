@@ -78,7 +78,10 @@ if (WIN32)
 			${helper_dir}/protocol.cpp
 			${helper_dir}/helper.rc
 		)
-		set_target_properties(caelestia-elevated-helper PROPERTIES AUTOMOC OFF)
+		set_target_properties(caelestia-elevated-helper PROPERTIES
+			AUTOMOC OFF MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+		add_dependencies(quickshell caelestia-elevated-helper)
+		add_dependencies(quickshell-gui caelestia-elevated-helper)
 		set_property(SOURCE ${helper_dir}/helper.rc APPEND PROPERTY OBJECT_DEPENDS
 			"${CMAKE_CURRENT_SOURCE_DIR}/${helper_dir}/helper.manifest")
 		if (MSVC)

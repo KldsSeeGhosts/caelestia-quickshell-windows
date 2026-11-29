@@ -28,6 +28,8 @@ struct Identity {
 
 enum class Peer { Shell, Helper };
 
+constexpr ULONG_PTR RelayInjectionMarker = 0x43454831;
+
 // Do not use GENERIC_WRITE: it includes FILE_CREATE_PIPE_INSTANCE.
 constexpr DWORD PipeAccess = FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES
                            | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE;

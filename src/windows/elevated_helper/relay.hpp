@@ -56,7 +56,7 @@ public:
 				}
 				return false;
 			}
-			const auto tap = tapKey == key.vk && key.time - tapStart <= TapTimeoutMs;
+			const auto tap = tapKey == key.vk;
 			if (tapKey == key.vk) tapKey = 0;
 			if ((key.otherMods & mod) != 0) return false;
 			if ((holds & mod) != 0) {
@@ -66,7 +66,8 @@ public:
 			const auto consumed = mod == Super && std::exchange(superChord, false);
 			auto* binding = tap && !(mod == Super && snapshot.nativeSuperTap) ? find(Kind::Tap, mod) : nullptr;
 			const auto masked = (consumed || (binding && (mod == Alt || mod == Super))) && maskRelease();
-			if (binding && (mod != Alt && mod != Super ? true : masked)) fire(*binding, Phase::Tap);
+			if (binding && key.time - tapStart <= TapTimeoutMs && ((mod != Alt && mod != Super) || masked))
+				fire(*binding, Phase::Tap);
 			return masked;
 		}
 

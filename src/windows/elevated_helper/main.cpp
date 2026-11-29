@@ -8,7 +8,6 @@
 namespace qs::windows::elevated_helper {
 namespace {
 
-constexpr ULONG_PTR InjectionMarker = 0x5153484B; // Same mask marker as the Medium hook.
 constexpr WORD MaskKey = 0xE8;
 constexpr DWORD WaitForShellMs = 30000;
 
@@ -28,7 +27,7 @@ Foreground foreground() {
 INPUT keyInput(WORD key, WORD scan, DWORD flags) {
 	INPUT input {};
 	input.type = INPUT_KEYBOARD;
-	input.ki = {key, scan, flags, 0, InjectionMarker};
+	input.ki = {key, scan, flags, 0, RelayInjectionMarker};
 	return input;
 }
 
@@ -199,7 +198,7 @@ std::optional<int> trySession(HANDLE pipe, const Identity& user, ULONGLONG deadl
 	if (!input.event()) return ERROR_NOT_ENOUGH_MEMORY;
 	input.accept();
 	if (WaitForSingleObject(input.event(), remaining(deadline)) != WAIT_OBJECT_0) return ERROR_TIMEOUT;
-	if (input.finish() != ERROR_SUCCESS) return ERROR_PIPE_NOT_CONNECTED;
+	if (input.finish() != ERROR_SUCCESS) return {};
 
 	input.read();
 	const auto wait = std::min(remaining(deadline), HandshakeMs);

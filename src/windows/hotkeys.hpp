@@ -97,12 +97,14 @@ public:
 	[[nodiscard]] QString configPath() const { return this->mConfigPath; }
 	[[nodiscard]] QVariantList bindsInfo() const;
 	[[nodiscard]] bool hookActive() const;
+	[[nodiscard]] bool elevatedHelperConnected() const;
 
 signals:
 	void bindsChanged();
 	void activeSubmapChanged();
 	void chordReleaseSettled();
 	void chordReleaseCancelled();
+	void elevatedHelperConnectionChanged();
 
 protected:
 	Q_SLOT void refreshPolicyListeners();
@@ -168,6 +170,7 @@ private:
 	void fireBind(const Bind& bind, Phase phase);
 	void emitGlobal(const QString& appid, const QString& name, bool pressed, bool policy = false);
 	void releaseAllGlobals();
+	void resetElevatedRouting();
 
 	void runDispatch(const Bind& bind);
 	void runExec(const Bind& bind) const;
@@ -199,6 +202,8 @@ private:
 	QHash<int, qsizetype> hotkeyTriggers;
 	int nextHotkeyId = 1;
 	quint32 serial = 0;
+	quint32 elevatedSerial = 0;
+	QHash<quint32, QList<Bind>> elevatedPressed;
 	bool hookRequested = false;
 	bool dispatching = false;
 	bool gateActive = false;
@@ -221,6 +226,8 @@ class Hotkeys: public QObject {
 	Q_PROPERTY(QString configPath READ configPath NOTIFY bindsChanged);
 	Q_PROPERTY(QVariantList binds READ binds NOTIFY bindsChanged);
 	Q_PROPERTY(bool hookActive READ hookActive NOTIFY bindsChanged);
+	Q_PROPERTY(bool elevatedHelperSupported READ elevatedHelperSupported CONSTANT);
+	Q_PROPERTY(bool elevatedHelperConnected READ elevatedHelperConnected NOTIFY elevatedHelperConnectionChanged);
 	Q_PROPERTY(QString activeSubmap READ activeSubmap NOTIFY activeSubmapChanged);
 	QML_ELEMENT;
 	QML_SINGLETON;
@@ -233,6 +240,8 @@ public:
 	[[nodiscard]] QString configPath() const;
 	[[nodiscard]] QVariantList binds() const;
 	[[nodiscard]] bool hookActive() const;
+	[[nodiscard]] bool elevatedHelperSupported() const { return true; }
+	[[nodiscard]] bool elevatedHelperConnected() const;
 	[[nodiscard]] QString activeSubmap() const;
 
 	Q_INVOKABLE void registerShortcut(QObject* shortcut);
@@ -255,6 +264,7 @@ signals:
 	void activeSubmapChanged();
 	void chordReleaseSettled();
 	void chordReleaseCancelled();
+	void elevatedHelperConnectionChanged();
 };
 
 } // namespace qs::windows::hotkeys
