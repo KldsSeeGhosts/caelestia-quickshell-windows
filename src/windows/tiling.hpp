@@ -303,6 +303,10 @@ private:
 		bool restoring = false;
 		qint64 restoreUntil = 0;
 		QPointer<QScreen> restoreScreen;
+		// A user-committed cross-monitor assignment whose first placement has
+		// not finished. Tracker updates can still describe the pre-move rectangle;
+		// while this names the layout's screen they cannot move the window back.
+		QPointer<QScreen> committedScreen;
 	};
 
 	// What releasing a dragged tiled window would do. The preview and the
@@ -469,6 +473,7 @@ private:
 	void swapWindows(Managed& a, Managed& b);
 	void moveToLayout(Managed& m, Layout* layout, TrackedWindow* target,
 	                  std::optional<Edge> side = std::nullopt);
+	void updateCommittedScreen(Managed& m, Layout* layout, const Layout* from);
 
 	WindowTracker* tracker = nullptr;
 	VirtualDesktops* desktops = nullptr;

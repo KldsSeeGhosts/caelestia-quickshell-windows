@@ -113,12 +113,12 @@ class TilingDragTest: public QObject {
 	}
 
 	// The window follows the cursor, as in a native move loop or a Super drag,
-	// and is on whichever monitor the cursor is on.
-	void moveTo(TrackedWindow* window, const QPoint& cursor) {
+	// and is usually on whichever monitor the cursor is on.
+	void moveTo(TrackedWindow* window, const QPoint& cursor, bool trackCursorScreen = true) {
 		auto& native = fakeWindow(window->hwnd());
 		native.frame.translate(cursor - fakeDesktop.cursor);
 		fakeDesktop.cursor = cursor;
-		updateMonitor(native, cursor);
+		if (trackCursorScreen) updateMonitor(native, cursor);
 		emit WindowTracker::instance()->movingLocationChanged(window);
 	}
 
@@ -154,6 +154,18 @@ class TilingDragTest: public QObject {
 		this->begin(window, super);
 		this->moveTo(window, cursor);
 		this->finish(window);
+	}
+
+	void startDeferredCrossMonitorInsert(TrackedWindow* window, TrackedWindow* target) {
+		fakeWindow(window->hwnd()).ignoreMoves = true;
+		const auto tile = frame(window);
+		beginOperation(
+		    window,
+		    MoveSizeOperation::Move,
+		    QPoint(tile.right() - 20, tile.center().y())
+		);
+		moveTo(window, inBand(frame(target), 0), false);
+		finish(window);
 	}
 
 	// Past the gaps (doubled at DPR 2), inside the tile's frame.
@@ -215,13 +227,13 @@ private slots:
 		const auto tileB = frame(b);
 		QVERIFY(boxA.right() < boxB.left());
 		QVERIFY(tileB.height() > tileB.width());
-		const auto band = qMin(tileB.height() / 4, 160);
+		const auto band = tileB.height() / 4;
 		auto cursor = tileB.center();
 		// The upper half of a portrait tile, short of its top band.
 		if (spot == 1) cursor.setY(tileB.top() + band + 20);
 		if (spot == 2) cursor.setY(tileB.top() + 12);
-		// Equally deep in the right and bottom bands: the tie goes across.
-		if (spot == 3) cursor = tileB.bottomRight() - QPoint(11, 11);
+		// Much deeper in the right band than the bottom one at this corner.
+		if (spot == 3) cursor = tileB.bottomRight() - QPoint(11, 150);
 		begin(a, false);
 		moveTo(a, cursor);
 		const auto plan = manager->drag.plan;
@@ -327,9 +339,9 @@ private slots:
 		// Tiles are hit by their frames, so measure those.
 		const auto boxB = frame(b);
 		const auto boxC = frame(c);
-		// A | (B over C); the band is 25% of B's width, capped at 160 dp.
+		// A | (B over C); the band is 25% of B's width.
 		QCOMPARE(box(b).bottom() + 1, box(c).top());
-		const auto band = qMin(boxB.width() / 4, 160);
+		const auto band = boxB.width() / 4;
 		const auto y = boxB.center().y();
 
 		// A band is entered 8 dp past its boundary and left 8 dp past it.
@@ -370,8 +382,9 @@ private slots:
 		finish(a);
 	}
 
-	// Master and scrolling `insert` ignore the side, so both gestures swap.
-	void masterAndScrollingAlwaysSwap_data() {
+	// Master and scrolling commit edge drops as ordering insertions. These
+	// layouts reflow, so the preview draws the landing rectangle without a ghost.
+	void masterAndScrollingEdgeInsertion_data() {
 		QTest::addColumn<QString>("layout");
 		QTest::addColumn<bool>("super");
 		for (const auto* layout: {"master", "scrolling"}) {
@@ -382,7 +395,7 @@ private slots:
 		}
 	}
 
-	void masterAndScrollingAlwaysSwap() {
+	void masterAndScrollingEdgeInsertion() {
 		QFETCH(QString, layout);
 		QFETCH(bool, super);
 		manager->setLayout(layout);
@@ -390,18 +403,16 @@ private slots:
 		auto* b = add(2);
 		auto* c = add(3);
 		enable();
-		const auto boxA = box(a);
-		const auto boxB = box(b);
-		const auto boxC = box(c);
-		begin(a, super);
-		moveTo(a, inBand(boxB, 0));
-		QCOMPARE(manager->drag.plan.mode, Mode::Swap);
-		// These layouts reflow, so no ghost is drawn.
+		begin(c, super);
+		moveTo(c, inBand(frame(b), 0));
+		QCOMPARE(manager->drag.plan.mode, Mode::Insert);
+		QVERIFY(manager->drag.plan.side == Edge::Left);
 		QVERIFY(manager->dragDisplaced().isNull());
-		finish(a);
-		QCOMPARE(box(a), boxB);
-		QCOMPARE(box(b), boxA);
-		QCOMPARE(box(c), boxC);
+		const auto landing = manager->drag.plan.landing;
+		finish(c);
+		QCOMPARE(frame(c), landing);
+		const auto ids = manager->managed.at(a).layout->tree->ids();
+		QCOMPARE(ids, (QList<quintptr> {TilingManager::idOf(a), TilingManager::idOf(c), TilingManager::idOf(b)}));
 	}
 
 	// The preview is the result: what the shell is shown during the drag is
@@ -454,7 +465,7 @@ private slots:
 		if (op.startsWith(QStringLiteral("insert-"))) {
 			const QStringList sides {"insert-left", "insert-right", "insert-top", "insert-bottom"};
 			cursor = inBand(boxB, static_cast<int>(sides.indexOf(op)));
-			if (dwindle) expected = Mode::Insert;
+			expected = Mode::Insert;
 		} else if (op == QStringLiteral("home")) {
 			cursor = boxA.center() + QPoint(40, 40);
 			expected = Mode::Home;
@@ -469,7 +480,7 @@ private slots:
 		} else if (op == QStringLiteral("cross-insert")) {
 			cursor = inBand(box(c), 0);
 			target = c;
-			if (dwindle) expected = Mode::Insert;
+			expected = Mode::Insert;
 		}
 
 		begin(a, super);
@@ -514,38 +525,290 @@ private slots:
 		if (!dwindle) QVERIFY(plan.displaced.isNull());
 	}
 
-	// The edge band is 160 dp at the target's DPR: one physical pixel inside it
-	// inserts, its boundary swaps.
-	void bandScalesWithTargetDpi_data() {
+	// A point one fifth into the target is inside its outer quarter at every
+	// scale, and well away from the physical monitor edge.
+	void proportionalBandsReachableAcrossDisplays_data() {
+		QTest::addColumn<QSize>("size");
 		QTest::addColumn<qreal>("dpr");
-		QTest::addColumn<bool>("inside");
-		for (auto dpr: {1.0, 1.5, 1.75, 2.0}) {
-			for (auto inside: {true, false}) {
-				auto name = QByteArray::number(dpr) + (inside ? "-inside" : "-boundary");
-				QTest::newRow(name.constData()) << qreal(dpr) << inside;
+		QTest::addColumn<int>("side");
+		QTest::addColumn<bool>("super");
+		const QList<QSize> sizes {{1920, 1080}, {2560, 1440}, {3840, 2160}, {3440, 1440}};
+		const QList<qreal> dprs {1.0, 1.25, 1.5, 2.0};
+		for (const auto& size: sizes) {
+			for (const auto dpr: dprs) {
+				for (int side = 0; side < 2; side++) {
+					for (auto super: {false, true}) {
+						const auto name = QByteArray::number(size.width()) + 'x' + QByteArray::number(size.height()) + '-'
+						                + QByteArray::number(dpr) + (side == 0 ? "-left" : "-right")
+						                + (super ? "-super" : "-caption");
+						QTest::newRow(name.constData()) << size << dpr << side << super;
+					}
+				}
 			}
 		}
 	}
 
-	void bandScalesWithTargetDpi() {
+	void proportionalBandsReachableAcrossDisplays() {
+		QFETCH(QSize, size);
 		QFETCH(qreal, dpr);
-		QFETCH(bool, inside);
-		addMonitor(QRect(-3840, -403, 3840, 2160), dpr, QStringLiteral("fixture-scaled"));
+		QFETCH(int, side);
+		QFETCH(bool, super);
+		const QPoint origin(-size.width() - 137, -403 - size.height() / 9);
+		auto* destination = addMonitor(QRect(origin, size), dpr, QStringLiteral("fixture-normalized"));
 		auto* a = add(1, 0);
-		add(2, 0);
-		auto* c = add(3, 1);
+		auto* b = add(2, 1);
 		enable();
-		const auto tile = frame(c);
-		const auto cap = static_cast<int>(std::lround(160 * dpr));
-		QVERIFY(tile.width() / 4 > cap && tile.height() / 4 > cap);
-		begin(a, false);
-		moveTo(a, QPoint(tile.left() + cap - (inside ? 1 : 0), tile.center().y()));
-		QCOMPARE(manager->drag.plan.target, c);
-		QCOMPARE(manager->drag.plan.mode, inside ? Mode::Insert : Mode::Swap);
-		if (inside) QVERIFY(manager->drag.plan.side == Edge::Left);
+
+		const auto tile = frame(b);
+		const auto depth = tile.width() / 5;
+		QVERIFY(depth < tile.width() / 4);
+		QVERIFY(depth > qRound(160 * dpr));
+		auto cursor = QPoint(tile.left() + depth, tile.center().y());
+		if (side == 1) cursor.setX(tile.right() - depth);
+		const auto monitor = fakeDesktop.monitors.at(1).monitor;
+		if (side == 0) QVERIFY(cursor.x() - monitor.left() > monitor.width() / 6);
+		else QVERIFY(monitor.right() - cursor.x() > monitor.width() / 6);
+
+		begin(a, super);
+		moveTo(a, cursor);
+		QCOMPARE(manager->drag.plan.target, b);
+		QCOMPARE(manager->drag.plan.mode, Mode::Insert);
+		QVERIFY(manager->drag.plan.side == (side == 0 ? Edge::Left : Edge::Right));
 		const auto landing = manager->drag.plan.landing;
 		finish(a);
+
 		QCOMPARE(frame(a), landing);
+		auto* pair = manager->managed.at(b).layout;
+		QCOMPARE(manager->managed.at(a).layout, pair);
+		QCOMPARE(pair->screen.data(), destination);
+		QVERIFY(pair->tree->contains(TilingManager::idOf(a)));
+		QVERIFY(pair->tree->contains(TilingManager::idOf(b)));
+		if (side == 0) QVERIFY(box(a).right() < box(b).left());
+		else QVERIFY(box(b).right() < box(a).left());
+	}
+
+	void crossMonitorInsertKeepsDestinationPair_data() {
+		QTest::addColumn<QString>("layout");
+		QTest::addColumn<bool>("super");
+		for (const auto* layout: {"dwindle", "master", "scrolling"}) {
+			for (auto super: {false, true}) {
+				const auto name = QByteArray(layout) + (super ? "-super" : "-caption");
+				QTest::newRow(name.constData()) << QString::fromLatin1(layout) << super;
+			}
+		}
+	}
+
+	void crossMonitorInsertKeepsDestinationPair() {
+		QFETCH(QString, layout);
+		QFETCH(bool, super);
+		manager->setLayout(layout);
+		auto* destination = addMonitor(
+		    QRect(-2680, -360, 2560, 1440), 1.25, QStringLiteral("fixture-cross-destination")
+		);
+		auto* a = add(1, 0);
+		auto* b = add(2, 1);
+		enable();
+		begin(a, super);
+		moveTo(a, inBand(frame(b), 0));
+		QCOMPARE(manager->drag.plan.target, b);
+		QCOMPARE(manager->drag.plan.mode, Mode::Insert);
+		QVERIFY(manager->drag.plan.side == Edge::Left);
+		const auto landing = manager->drag.plan.landing;
+		finish(a);
+
+		QCOMPARE(frame(a), landing);
+		auto* pair = manager->managed.at(b).layout;
+		QCOMPARE(manager->managed.at(a).layout, pair);
+		QCOMPARE(pair->screen.data(), destination);
+		QCOMPARE(manager->managed.at(b).layout->screen.data(), destination);
+		QCOMPARE(pair->tree->ids().size(), 2);
+		QVERIFY(pair->tree->contains(TilingManager::idOf(a)));
+		QVERIFY(pair->tree->contains(TilingManager::idOf(b)));
+		QVERIFY(fakeDesktop.monitors.at(1).monitor.contains(frame(b).center()));
+	}
+
+	void crossMonitorInsertSurvivesPendingSourceScreenUpdate_data() {
+		QTest::addColumn<QString>("layout");
+		for (const auto* layout: {"dwindle", "master", "scrolling"}) {
+			QTest::newRow(layout) << QString::fromLatin1(layout);
+		}
+	}
+
+	void crossMonitorInsertSurvivesPendingSourceScreenUpdate() {
+		QFETCH(QString, layout);
+		manager->setLayout(layout);
+		auto* destination = addMonitor(
+		    QRect(1920, 0, 1920, 1080), 1.0, QStringLiteral("fixture-pending-screen-destination")
+		);
+		auto* primary = QGuiApplication::primaryScreen();
+		auto* a = add(1, 0);
+		auto* b = add(2, 1);
+		enable();
+
+		const auto tile = frame(a);
+		beginOperation(
+		    a,
+		    MoveSizeOperation::Move,
+		    QPoint(tile.right() - 20, tile.center().y())
+		);
+		const auto cursor = inBand(frame(b), 0);
+		moveTo(a, cursor, false);
+		QCOMPARE(a->screen(), primary);
+		QVERIFY(fakeDesktop.monitors.at(1).monitor.contains(fakeDesktop.cursor));
+		const auto source = fakeDesktop.monitors.at(0).monitor;
+		const auto there = fakeDesktop.monitors.at(1).monitor;
+		const auto onSource = frame(a).intersected(source);
+		const auto onDestination = frame(a).intersected(there);
+		QVERIFY(qint64(onSource.width()) * onSource.height() > qint64(onDestination.width()) * onDestination.height());
+		QCOMPARE(manager->drag.plan.target, b);
+		QCOMPARE(manager->drag.plan.mode, Mode::Insert);
+		QVERIFY(manager->drag.plan.side == Edge::Left);
+		const auto landing = manager->drag.plan.landing;
+
+		emit a->screenChanged();
+		QVERIFY(manager->dirtyWindows.contains(a));
+		finish(a);
+
+		QCOMPARE(frame(a), landing);
+		auto* pair = manager->managed.at(b).layout;
+		QCOMPARE(manager->managed.at(a).layout, pair);
+		QCOMPARE(pair->screen.data(), destination);
+		QVERIFY(pair->tree->contains(TilingManager::idOf(a)));
+		QVERIFY(pair->tree->contains(TilingManager::idOf(b)));
+	}
+
+	void deferredCrossMonitorCancelledDragClearsScreenGuard() {
+		auto* destination = addMonitor(
+		    QRect(1920, 0, 1920, 1080), 1.0, QStringLiteral("fixture-cancel-deferred-destination")
+		);
+		auto* primary = QGuiApplication::primaryScreen();
+		auto* a = add(1, 0);
+		auto* b = add(2, 1);
+		enable();
+
+		startDeferredCrossMonitorInsert(a, b);
+		QCOMPARE(a->screen(), primary);
+		QCOMPARE(manager->managed.at(a).layout->screen.data(), destination);
+		QCOMPARE(manager->managed.at(a).committedScreen.data(), destination);
+		QVERIFY(manager->managed.at(a).verifying);
+
+		beginOperation(a, MoveSizeOperation::Move, frame(a).center());
+		QVERIFY(!manager->managed.at(a).verifying);
+		QVERIFY(manager->managed.at(a).committedScreen.isNull());
+		manager->cancelDrag(a);
+		emit WindowTracker::instance()->moveSizeEnded(a);
+
+		emit a->screenChanged();
+		fakeWindow(a->hwnd()).ignoreMoves = false;
+		manager->sync();
+		QCOMPARE(manager->managed.at(a).layout->screen.data(), primary);
+	}
+
+	void deferredCrossMonitorHideClearsScreenGuard() {
+		auto* destination = addMonitor(
+		    QRect(1920, 0, 1920, 1080), 1.0, QStringLiteral("fixture-hide-deferred-destination")
+		);
+		auto* primary = QGuiApplication::primaryScreen();
+		auto* a = add(1, 0);
+		auto* b = add(2, 1);
+		enable();
+
+		startDeferredCrossMonitorInsert(a, b);
+		QCOMPARE(manager->managed.at(a).layout->screen.data(), destination);
+		QCOMPARE(manager->managed.at(a).committedScreen.data(), destination);
+		QVERIFY(manager->managed.at(a).verifying);
+
+		auto& native = fakeWindow(a->hwnd());
+		native.minimized = true;
+		emit a->minimizedChanged();
+		manager->sync();
+		QVERIFY(!manager->managed.at(a).verifying);
+		QVERIFY(manager->managed.at(a).committedScreen.isNull());
+
+		native.minimized = false;
+		native.ignoreMoves = false;
+		emit a->minimizedChanged();
+		emit a->screenChanged();
+		manager->sync();
+		QCOMPARE(manager->managed.at(a).layout->screen.data(), primary);
+	}
+
+	void deferredCrossMonitorRetargetKeepsScreenGuard() {
+		auto* destination = addMonitor(
+		    QRect(1920, 0, 1920, 1080), 1.0, QStringLiteral("fixture-retarget-deferred-destination")
+		);
+		auto* a = add(1, 0);
+		auto* b = add(2, 1);
+		enable();
+
+		startDeferredCrossMonitorInsert(a, b);
+		const auto firstTarget = manager->managed.at(a).target;
+		QCOMPARE(manager->managed.at(a).committedScreen.data(), destination);
+		QVERIFY(manager->managed.at(a).verifying);
+
+		manager->setGapsIn(manager->gapsIn() + 4);
+		manager->sync();
+		QVERIFY(manager->managed.at(a).target != firstTarget);
+		QVERIFY(manager->managed.at(a).verifying);
+		QCOMPARE(manager->managed.at(a).committedScreen.data(), destination);
+		QCOMPARE(manager->managed.at(a).layout->screen.data(), destination);
+	}
+
+	void deferredCrossMonitorRelayoutKeepsDestinationAssignment() {
+		auto* destination = addMonitor(
+		    QRect(1920, 0, 1920, 1080), 1.0, QStringLiteral("fixture-relayout-deferred-destination")
+		);
+		auto* primary = QGuiApplication::primaryScreen();
+		auto* a = add(1, 0);
+		auto* b = add(2, 1);
+		enable();
+
+		startDeferredCrossMonitorInsert(a, b);
+		QCOMPARE(a->screen(), primary);
+		QCOMPARE(manager->managed.at(a).layout->screen.data(), destination);
+		QCOMPARE(manager->managed.at(a).committedScreen.data(), destination);
+		QVERIFY(manager->managed.at(a).verifying);
+
+		fakeWindow(a->hwnd()).ignoreMoves = false;
+		const auto movesBefore = fakeWindow(a->hwnd()).moves;
+		manager->relayout();
+		manager->sync();
+
+		const auto& m = manager->managed.at(a);
+		QCOMPARE(m.layout, manager->managed.at(b).layout);
+		QCOMPARE(m.layout->screen.data(), destination);
+		QCOMPARE(m.committedScreen.data(), destination);
+		QVERIFY(m.verifying);
+		QVERIFY(fakeWindow(a->hwnd()).moves > movesBefore);
+		QVERIFY(fakeDesktop.monitors.at(1).monitor.contains(m.target));
+		QCOMPARE(frame(a), m.target);
+	}
+
+	void crossMonitorCentreSwapExchangesMonitors_data() {
+		crossMonitorInsertKeepsDestinationPair_data();
+	}
+
+	void crossMonitorCentreSwapExchangesMonitors() {
+		QFETCH(QString, layout);
+		QFETCH(bool, super);
+		manager->setLayout(layout);
+		auto* destination = addMonitor(
+		    QRect(-2680, -360, 2560, 1440), 1.25, QStringLiteral("fixture-cross-swap")
+		);
+		auto* primary = QGuiApplication::primaryScreen();
+		auto* a = add(1, 0);
+		auto* b = add(2, 1);
+		enable();
+		begin(a, super);
+		moveTo(a, frame(b).center());
+		QCOMPARE(manager->drag.plan.target, b);
+		QCOMPARE(manager->drag.plan.mode, Mode::Swap);
+		const auto landing = manager->drag.plan.landing;
+		finish(a);
+
+		QCOMPARE(frame(a), landing);
+		QCOMPARE(manager->managed.at(a).layout->screen.data(), destination);
+		QCOMPARE(manager->managed.at(b).layout->screen.data(), primary);
 	}
 
 	void swapCatchesWiderSplit_data() {
@@ -556,7 +819,7 @@ private slots:
 			for (const auto super: {false, true}) {
 				for (const auto scaled: {false, true}) {
 					const auto name = QByteArray::number(static_cast<int>(edge))
-					                + (super ? "-super-" : "-caption-") + (scaled ? "dpi-cap" : "quarter");
+					                + (super ? "-super-" : "-caption-") + (scaled ? "dpi" : "quarter");
 					QTest::newRow(name.constData()) << edge << super << scaled;
 				}
 			}
@@ -576,9 +839,9 @@ private slots:
 		const auto tile = frame(b);
 		const bool horizontal = edge == Edge::Left || edge == Edge::Right;
 		const int length = horizontal ? tile.width() : tile.height();
-		const int band = qMin(length / 4, qRound(160 * dpr));
+		const int band = qMax(length / 4, qRound(4 * dpr));
 		const int threshold = band - qRound(8 * dpr);
-		QVERIFY(threshold - 1 >= qMin(length / 5, qRound(120 * dpr))); // Outside even the old fresh-hit band.
+		QVERIFY(threshold > 0);
 		auto atDepth = [&](int depth) {
 			auto point = tile.center();
 			if (horizontal) point.setX(edge == Edge::Left ? tile.left() + depth : tile.right() - depth);
@@ -598,8 +861,8 @@ private slots:
 		QCOMPARE(frame(a), landing);
 	}
 
-	// Equally deep in two bands of a square-capped tile: the horizontal band
-	// wins, the same way every time.
+	// Equally deep in two proportional bands: the horizontal band wins, the
+	// same way every time.
 	void cornerTieIsDeterministic_data() {
 		QTest::addColumn<int>("corner");
 		QTest::newRow("top-left") << 0;
@@ -610,16 +873,17 @@ private slots:
 
 	void cornerTieIsDeterministic() {
 		QFETCH(int, corner);
+		fakeDesktop.monitors[0] = {{0, 0, 1630, 620}, {0, 0, 1630, 620}, true};
 		auto* a = add(1);
 		auto* b = add(2);
 		enable();
 		const auto tile = frame(b);
-		QVERIFY(tile.width() / 4 >= 160 && tile.height() / 4 >= 160);
+		QCOMPARE(tile.size(), QSize(800, 600));
 		const auto right = corner % 2 == 1;
 		const auto bottom = corner >= 2;
 		const QPoint cursor(
-		    right ? tile.right() - 5 : tile.left() + 5,
-		    bottom ? tile.bottom() - 5 : tile.top() + 5
+		    right ? tile.right() - 100 : tile.left() + 100,
+		    bottom ? tile.bottom() - 75 : tile.top() + 75
 		);
 		for (int attempt = 0; attempt < 2; attempt++) {
 			begin(a, attempt == 1);
@@ -691,8 +955,9 @@ private slots:
 		auto* b = add(2);
 		enable();
 		begin(a, super);
-		// Just short of B's top band, past the 8 dp entry margin.
-		moveTo(a, QPoint(frame(b).center().x(), frame(b).top() + qMin(frame(b).height() / 4, 160) + 12));
+		// Just past B's proportional top band: a swap now, inside that band
+		// after the wider outer gap moves the tile towards the cursor.
+		moveTo(a, QPoint(frame(b).center().x(), frame(b).top() + frame(b).height() / 4 + 4));
 		QCOMPARE(manager->drag.plan.mode, Mode::Swap);
 		QCOMPARE(manager->drag.plan.target, b);
 		const auto top = frame(b).top();

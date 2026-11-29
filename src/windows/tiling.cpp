@@ -77,8 +77,8 @@ constexpr qint32 MAX_SNAPS = 2;
 constexpr qint32 MAX_CORRECTIONS = 2;
 constexpr qint64 CORRECTION_RESET_MS = 1500;
 constexpr int EDGE_TOLERANCE = 2;
-// Maximum edge-band depth and jitter allowance, in target-monitor DIPs.
-constexpr int DROP_BAND_DP = 160;
+// Edge-band minimum and hysteresis, in target-monitor DIPs.
+constexpr int DROP_BAND_MIN_DP = 4;
 constexpr int DROP_HYSTERESIS_DP = 8;
 // Frame bits a fullscreen window normally drops. Regaining either one after
 // the suspension began confirms an exit even when the rectangle still covers
@@ -881,7 +881,11 @@ void TilingManager::relayout() {
 	if (!this->mEnabled) return;
 
 	for (auto& [window, m]: this->managed) {
+		const auto committedScreen = m.committedScreen;
+		const auto sameCommittedAssignment = m.layout != nullptr
+		    && committedScreen != nullptr && committedScreen == m.layout->screen;
 		this->supersedePlacement(m);
+		if (sameCommittedAssignment) m.committedScreen = committedScreen;
 		m.target = QRect();
 		m.accepted = QRect();
 		m.corrections = 0;
@@ -1566,6 +1570,7 @@ void TilingManager::sync() {
 				this->unpark(m);
 				m.layout = nullptr;
 				m.target = QRect();
+				m.committedScreen = nullptr;
 				this->dirtyWindows.insert(window);
 			}
 		}
@@ -1771,7 +1776,8 @@ void TilingManager::syncWindow(TrackedWindow* window) {
 	if (current != nullptr && this->layoutAlive(current) && IsEqualGUID(current->desktop, desktop)) {
 		want = current;
 
-		if (state == State::Tiled && !m.restoring && !m.verifying && !m.offscreen
+		const auto committed = m.committedScreen != nullptr && m.committedScreen == current->screen;
+		if (state == State::Tiled && !m.restoring && !m.verifying && !m.offscreen && !committed
 		    && window->screen() != current->screen)
 		{
 			this->moveToLayout(m, this->layoutFor(window, true), nullptr);
@@ -1855,6 +1861,7 @@ void TilingManager::takeOut(Managed& m) {
 	m.restoring = false;
 	m.restoreScreen = nullptr;
 	m.restoreUntil = 0;
+	m.committedScreen = nullptr;
 	m.target = QRect();
 	m.accepted = QRect();
 	m.verifying = false;
@@ -2007,7 +2014,11 @@ void TilingManager::place(Managed& m, const QRect& tile) {
 
 	if (tile != m.target || m.retryPlacementOnShow) {
 		m.retryPlacementOnShow = false;
+		const auto committedScreen = m.committedScreen;
+		const auto sameCommittedAssignment = m.layout != nullptr
+		    && committedScreen != nullptr && committedScreen == m.layout->screen;
 		this->supersedePlacement(m);
+		if (sameCommittedAssignment) m.committedScreen = committedScreen;
 		m.placement.layoutGeneration = ++this->layoutGeneration;
 		m.disposition = PlacementDisposition::Idle;
 		m.target = tile;
@@ -2214,6 +2225,21 @@ void TilingManager::reportPlacement(
 ) {
 	if (m.disposition == disposition && disposition != PlacementDisposition::Accepted) return;
 	m.disposition = disposition;
+	switch (disposition) {
+	case PlacementDisposition::Landed:
+	case PlacementDisposition::Denied:
+	case PlacementDisposition::Failed:
+	case PlacementDisposition::SizeConstraint:
+	case PlacementDisposition::OffTarget:
+	case PlacementDisposition::CorrectionLimit:
+	case PlacementDisposition::Vanished:
+	case PlacementDisposition::Deadline:
+	case PlacementDisposition::Superseded:
+		m.committedScreen = nullptr;
+		break;
+	case PlacementDisposition::Idle:
+	case PlacementDisposition::Accepted: break;
+	}
 	if (disposition != PlacementDisposition::Accepted) {
 		m.verifying = false;
 		m.snapping = false;
@@ -2266,6 +2292,7 @@ void TilingManager::supersedePlacement(Managed& m) {
 	if (m.verifying || m.snapping || m.settleSince != 0) {
 		this->reportPlacement(m, PlacementDisposition::Superseded);
 	}
+	m.committedScreen = nullptr;
 	m.verifying = false;
 	m.snapping = false;
 	m.settleSince = 0;
@@ -3210,10 +3237,9 @@ void TilingManager::onMoveSizeEnded(TrackedWindow* window) {
 }
 
 // The cursor decides, for a title-bar and a Super drag alike. Over another
-// tile, its centre swaps the two and, in dwindle, an edge band inserts on that
-// side. Master and scrolling ignore the side, so they always swap. Another
-// monitor's empty area moves the window there; anywhere else on its own
-// monitor (its own slot, a gap, the bar) is home.
+// tile, its centre swaps the two and an edge band inserts on that side.
+// Another monitor's empty area moves the window there; anywhere else on its
+// own monitor (its own slot, a gap, the bar) is home.
 TilingManager::DropPlan
 TilingManager::planDrop(const Managed& m, const QPoint& cursor, const DropPlan* previous) const {
 	auto plan = this->homePlan(m);
@@ -3284,31 +3310,29 @@ TilingManager::planDrop(const Managed& m, const QPoint& cursor, const DropPlan* 
 		plan.screen = screen;
 		plan.zone = inflate(box, h).intersected(physicalMonitor(screen));
 
-		if (layout->tree->kind() == tiling::Kind::Dwindle) {
-			const auto bands = tiling::insertBands(box, toPhysical(DROP_BAND_DP, dpr));
-			const auto* kept = previous != nullptr && previous->target == target ? &previous->side : nullptr;
-			plan.side = tiling::insertSide(box, cursor, bands, h, kept);
+		const auto bands = tiling::insertBands(box, toPhysical(DROP_BAND_MIN_DP, dpr));
+		const auto* kept = previous != nullptr && previous->target == target ? &previous->side : nullptr;
+		plan.side = tiling::insertSide(box, cursor, bands, h, kept);
 
-			// The cursor can go anywhere in the zone insertSide keeps: the band, or
-			// the centre, widened by the hysteresis, short of the other bands. The
-			// margins shrink on narrow tiles just as they do in the hit test.
-			auto hx = tiling::bandInset(bands.across, h);
-			auto hy = tiling::bandInset(bands.down, h);
-			auto left = box.left();
-			auto top = box.top();
-			auto right = left + box.width() - 1;
-			auto bottom = top + box.height() - 1;
-			auto x0 = left + bands.across - hx;
-			auto x1 = right - bands.across + hx;
-			auto y0 = top + bands.down - hy;
-			auto y1 = bottom - bands.down + hy;
-			QRect zone(QPoint(x0, y0), QPoint(x1, y1));
-			if (plan.side == Edge::Left) zone = QRect(QPoint(left - h, y0), QPoint(left + bands.across + hx - 1, y1));
-			if (plan.side == Edge::Right) zone = QRect(QPoint(right - bands.across - hx + 1, y0), QPoint(right + h, y1));
-			if (plan.side == Edge::Top) zone = QRect(QPoint(x0, top - h), QPoint(x1, top + bands.down + hy - 1));
-			if (plan.side == Edge::Bottom) zone = QRect(QPoint(x0, bottom - bands.down - hy + 1), QPoint(x1, bottom + h));
-			plan.zone &= zone;
-		}
+		// The cursor can go anywhere in the zone insertSide keeps: the band, or
+		// the centre, widened by the hysteresis, short of the other bands. The
+		// margins shrink on narrow tiles just as they do in the hit test.
+		auto hx = tiling::bandInset(bands.across, h);
+		auto hy = tiling::bandInset(bands.down, h);
+		auto left = box.left();
+		auto top = box.top();
+		auto right = left + box.width() - 1;
+		auto bottom = top + box.height() - 1;
+		auto x0 = left + bands.across - hx;
+		auto x1 = right - bands.across + hx;
+		auto y0 = top + bands.down - hy;
+		auto y1 = bottom - bands.down + hy;
+		QRect zone(QPoint(x0, y0), QPoint(x1, y1));
+		if (plan.side == Edge::Left) zone = QRect(QPoint(left - h, y0), QPoint(left + bands.across + hx - 1, y1));
+		if (plan.side == Edge::Right) zone = QRect(QPoint(right - bands.across - hx + 1, y0), QPoint(right + h, y1));
+		if (plan.side == Edge::Top) zone = QRect(QPoint(x0, top - h), QPoint(x1, top + bands.down + hy - 1));
+		if (plan.side == Edge::Bottom) zone = QRect(QPoint(x0, bottom - bands.down - hy + 1), QPoint(x1, bottom + h));
+		plan.zone &= zone;
 
 		plan.mode = plan.side ? DropMode::Insert : DropMode::Swap;
 	} else if (screen != nullptr && screen != from->screen) {
@@ -3586,6 +3610,19 @@ QScreen* TilingManager::screenInDirection(QScreen* from, Edge direction) const {
 	return best;
 }
 
+void TilingManager::updateCommittedScreen(Managed& m, Layout* layout, const Layout* from) {
+	if (layout == nullptr) {
+		m.committedScreen = nullptr;
+		return;
+	}
+
+	if (from != nullptr && from->screen != layout->screen) {
+		m.committedScreen = layout->screen;
+	} else if (m.committedScreen != layout->screen) {
+		m.committedScreen = nullptr;
+	}
+}
+
 void TilingManager::swapWindows(Managed& a, Managed& b) {
 	auto* layoutA = a.layout;
 	auto* layoutB = b.layout;
@@ -3598,6 +3635,8 @@ void TilingManager::swapWindows(Managed& a, Managed& b) {
 		layoutB->tree->replace(idOf(b.window), idOf(a.window));
 		a.layout = layoutB;
 		b.layout = layoutA;
+		this->updateCommittedScreen(a, layoutB, layoutA);
+		this->updateCommittedScreen(b, layoutA, layoutB);
 		if (layoutA->lastFocused == a.window) layoutA->lastFocused = b.window;
 		if (layoutB->lastFocused == b.window) layoutB->lastFocused = a.window;
 	}
@@ -3622,6 +3661,7 @@ void TilingManager::moveToLayout(
 	layout->tree->insert(idOf(m.window), target == nullptr ? 0 : idOf(target), nullptr, side);
 	layout->lastFocused = m.window;
 	m.layout = layout;
+	this->updateCommittedScreen(m, layout, from);
 	m.target = QRect();
 
 	if (auto* scroll = TilingManager::scrollingOf(layout)) {

@@ -4108,7 +4108,7 @@ private slots:
 		const auto from = source->tree->box(manager->idOf(dragged));
 		const auto box = destination->tree->box(manager->idOf(target));
 		QVERIFY(box.width() > box.height());
-		const auto cursor = QPoint(box.left() + box.width() / 4, box.top() + box.height() / 3);
+		const auto cursor = fakeWindow(target->hwnd()).frame.center();
 		manager->onMoveSizeStarted(dragged);
 		fakeDesktop.cursor = cursor;
 		fakeWindow(dragged->hwnd()).frame.moveTopLeft(cursor - QPoint(100, 15));
