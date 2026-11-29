@@ -734,10 +734,10 @@ private slots:
 			attempts++;
 			return 4000;
 		};
-		QVERIFY(!recovery.poll(hook, 2000, true, attempt));
+		QVERIFY(!recovery.poll(hook, 2000, true, ForegroundOwner::External, RecoveryDevice::Keyboard, attempt));
 		QCOMPARE(recovery.unmatchedSince, uint64_t(2000));
-		QVERIFY(!recovery.poll(hook, 3999, true, attempt));
-		QVERIFY(recovery.poll(hook, 4000, true, attempt));
+		QVERIFY(!recovery.poll(hook, 3999, true, ForegroundOwner::External, RecoveryDevice::Keyboard, attempt));
+		QVERIFY(recovery.poll(hook, 4000, true, ForegroundOwner::External, RecoveryDevice::Keyboard, attempt));
 		QCOMPARE(attempts, 1);
 	}
 
@@ -752,16 +752,16 @@ private slots:
 			attempts++;
 			return 4000;
 		};
-		QVERIFY(!recovery.poll(hook, 2000, true, attempt));
+		QVERIFY(!recovery.poll(hook, 2000, true, ForegroundOwner::External, RecoveryDevice::Keyboard, attempt));
 		QCOMPARE(recovery.unmatchedSince, uint64_t(2000));
-		QVERIFY(!recovery.poll(hook, 2100, false, attempt));
+		QVERIFY(!recovery.poll(hook, 2100, false, ForegroundOwner::External, RecoveryDevice::Keyboard, attempt));
 		QCOMPARE(recovery.unmatchedSince, uint64_t(0));
 		QCOMPARE(recovery.unmatchedCallbackTick, uint64_t(0));
 
 		// Later unmatched input starts a new grace window instead of inheriting
 		// the expired one from before the unsafe poll.
 		recovery.rawTick = 2101;
-		QVERIFY(!recovery.poll(hook, 2101, true, attempt));
+		QVERIFY(!recovery.poll(hook, 2101, true, ForegroundOwner::External, RecoveryDevice::Keyboard, attempt));
 		QCOMPARE(recovery.unmatchedSince, uint64_t(2101));
 		QCOMPARE(attempts, 0);
 	}
@@ -777,17 +777,17 @@ private slots:
 			attempts++;
 			return 6100;
 		};
-		QVERIFY(!recovery.poll(hook, 2000, true, attempt));
+		QVERIFY(!recovery.poll(hook, 2000, true, ForegroundOwner::External, RecoveryDevice::Keyboard, attempt));
 		QCOMPARE(recovery.unmatchedSince, uint64_t(2000));
 
 		// The hook later saw input at 2100, superseding the original evidence.
 		// Input at 4100 is the first evidence unmatched after that callback.
 		hook.callbackTick.store(2100);
 		recovery.rawTick = 4100;
-		QVERIFY(!recovery.poll(hook, 4100, true, attempt));
+		QVERIFY(!recovery.poll(hook, 4100, true, ForegroundOwner::External, RecoveryDevice::Keyboard, attempt));
 		QCOMPARE(recovery.unmatchedSince, uint64_t(4100));
-		QVERIFY(!recovery.poll(hook, 6099, true, attempt));
-		QVERIFY(recovery.poll(hook, 6100, true, attempt));
+		QVERIFY(!recovery.poll(hook, 6099, true, ForegroundOwner::External, RecoveryDevice::Keyboard, attempt));
+		QVERIFY(recovery.poll(hook, 6100, true, ForegroundOwner::External, RecoveryDevice::Keyboard, attempt));
 		QCOMPARE(attempts, 1);
 	}
 
@@ -806,7 +806,7 @@ private slots:
 			attempts++;
 			return delivered;
 		};
-		QVERIFY(!recovery.poll(hook, delivered, true, attempt));
+		QVERIFY(!recovery.poll(hook, delivered, true, ForegroundOwner::External, RecoveryDevice::Keyboard, attempt));
 		QCOMPARE(attempts, 0);
 		QCOMPARE(recovery.unmatchedSince, uint64_t(0));
 	}
@@ -839,14 +839,17 @@ private slots:
 		// on the other device. The missing callback alone is not evidence.
 		staleRecovery.rawTick = 100;
 		auto attempt = [] { return 2200; };
-		QVERIFY(!staleRecovery.poll(stale, 2200, true, attempt));
+		const auto owner = ForegroundOwner::External;
+		const auto keyboard = RecoveryDevice::Keyboard;
+		const auto mouse = RecoveryDevice::Mouse;
+		QVERIFY(!staleRecovery.poll(stale, 2200, true, owner, keyboardStale ? keyboard : mouse, attempt));
 		staleRecovery.rawTick = 2201;
 		// First tick only starts the unmatched-input grace window.
-		QVERIFY(!keyboardRecovery.poll(keyboardState, 2201, true, attempt));
-		QVERIFY(!mouseRecovery.poll(mouseState, 2201, true, attempt));
+		QVERIFY(!keyboardRecovery.poll(keyboardState, 2201, true, owner, keyboard, attempt));
+		QVERIFY(!mouseRecovery.poll(mouseState, 2201, true, owner, mouse, attempt));
 		const auto afterGrace = 2201 + HOOK_UNMATCHED_GRACE_MS;
-		QCOMPARE(keyboardRecovery.poll(keyboardState, afterGrace, true, attempt), keyboardStale);
-		QCOMPARE(mouseRecovery.poll(mouseState, afterGrace, true, attempt), !keyboardStale);
+		QCOMPARE(keyboardRecovery.poll(keyboardState, afterGrace, true, owner, keyboard, attempt), keyboardStale);
+		QCOMPARE(mouseRecovery.poll(mouseState, afterGrace, true, owner, mouse, attempt), !keyboardStale);
 	}
 
 	void watchdogBacksOffAfterFailedRearmerUntilOwnerLeaves() {
@@ -860,21 +863,23 @@ private slots:
 			hook.active = false; // Re-arm failed; the owner still needs it.
 			return now;
 		};
-		QVERIFY(recovery.poll(hook, now, true, attempt));
+		const auto owner = ForegroundOwner::External;
+		const auto keyboard = RecoveryDevice::Keyboard;
+		QVERIFY(recovery.poll(hook, now, true, owner, keyboard, attempt));
 		for (uint64_t delay: {2000, 4000, 8000, 16000, 16000}) {
 			now += delay - 1;
-			QVERIFY(!recovery.poll(hook, now, true, attempt));
-			QVERIFY(recovery.poll(hook, ++now, true, attempt));
+			QVERIFY(!recovery.poll(hook, now, true, owner, keyboard, attempt));
+			QVERIFY(recovery.poll(hook, ++now, true, owner, keyboard, attempt));
 		}
 		QCOMPARE(attempts, 6);
 		QVERIFY(hook.needed);
 		hook.active = true; // A successful install restores the base delay.
-		QVERIFY(!recovery.poll(hook, ++now, true, attempt));
+		QVERIFY(!recovery.poll(hook, ++now, true, owner, keyboard, attempt));
 		recovery.sessionPending = true;
-		QVERIFY(recovery.poll(hook, ++now, true, attempt));
+		QVERIFY(recovery.poll(hook, ++now, true, owner, keyboard, attempt));
 		QCOMPARE(recovery.nextAttempt, now + 2000);
 		hook.needed = false;
-		QVERIFY(!recovery.poll(hook, now + 16000, true, attempt));
+		QVERIFY(!recovery.poll(hook, now + 16000, true, owner, keyboard, attempt));
 		QCOMPARE(recovery.nextAttempt, uint64_t(0));
 	}
 
