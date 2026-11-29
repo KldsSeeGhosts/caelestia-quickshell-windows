@@ -821,6 +821,17 @@ target_link_libraries(qs_suite_input_timing PRIVATE
 	fixture_launch_request Qt6::Gui Qt6::GuiPrivate Qt6::Qml Qt6::Test user32 advapi32 dwmapi ole32
 )
 
+qs_add_portable_suite(input_settings
+	input_settings_test.cpp
+	${QS_WINDOWS_SRC}/input_mask.hpp
+	${QS_WINDOWS_SRC}/system/input_settings.hpp
+)
+target_compile_definitions(qs_suite_input_settings PRIVATE QS_TEST NOMINMAX WIN32_LEAN_AND_MEAN)
+target_link_libraries(qs_suite_input_settings PRIVATE
+	fixture_activation_policy fixture_input_timing fixture_launch_request fixture_window_selectors
+	Qt6::Gui Qt6::GuiPrivate Qt6::Qml Qt6::Test user32 advapi32 dwmapi ole32
+)
+
 qs_add_test_executable(native_lifetime_test
 	native_lifetime_test.cpp
 	${QS_WINDOWS_SRC}/services/message_window.cpp
@@ -1443,6 +1454,10 @@ add_test(NAME keyboard_hook_taskbar_filter COMMAND portable_input
 	taskbarBindsWinWithoutClaimingTheirRelease
 )
 qs_add_portable_runner(portable_input_timing SUITES input_timing)
+qs_add_portable_runner(portable_input_settings SUITES input_settings)
+add_test(NAME input_mask COMMAND portable_input_settings --suite input_settings
+	hookTracksSwallowedButtons hookRecoversFromMissingButtonUp
+)
 qs_add_portable_runner(portable_network SUITES
 	network_wifi_identity native_desktop_recovery
 )
@@ -1472,7 +1487,7 @@ set(QS_TESTS_PORTABLE
 	supervisor_protocol
 	crash_relaunch_policy crash_retention
 	tiling_layout dispatcher virtual_desktops hotkeys_routing hotkeys_routing_taskbar_filter
-	keyboard_hook keyboard_hook_taskbar_filter input_timing
+	keyboard_hook keyboard_hook_taskbar_filter input_timing input_settings input_mask
 	bt_pairing_policy mpris_status mpris_art_cache pw_audio_control
 	upower_status tiling_observability tiling_manager tiling_drag tiling_reload
 	transition_trace foreground_observer activation_policy fullscreen_app_state
