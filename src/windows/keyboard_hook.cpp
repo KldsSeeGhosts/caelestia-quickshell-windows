@@ -254,6 +254,48 @@ constexpr auto HOOK_MONITOR_CLASS = L"QuickshellLowLevelHookMonitor";
 	return static_cast<uint64_t>(static_cast<int64_t>(now) + delta);
 }
 
+enum class WinHistoryEvent : uint64_t { LeftDown = 1, LeftUp, RightDown, RightUp, ChordDown };
+
+// KBDLLHOOKSTRUCT::time and GetMessageTime use the same input tick. Keep
+// recent edges rather than just the last one: the GUI may dequeue an older
+// Win message after the hook has processed more input.
+std::array<std::atomic<uint64_t>, 32> gWinHistory {}; // NOLINT
+constexpr int WIN_HISTORY_EVENT_BITS = 3;
+constexpr uint64_t WIN_HISTORY_EVENT_MASK = (1ULL << WIN_HISTORY_EVENT_BITS) - 1;
+
+WinHistoryEvent winEdge(WPARAM vk, bool up) {
+	if (vk == VK_LWIN) return up ? WinHistoryEvent::LeftUp : WinHistoryEvent::LeftDown;
+	return up ? WinHistoryEvent::RightUp : WinHistoryEvent::RightDown;
+}
+
+uint64_t winHistoryStamp(uint64_t tick, WinHistoryEvent event) {
+	return (tick << WIN_HISTORY_EVENT_BITS) | static_cast<uint64_t>(event);
+}
+
+void recordWinHistory(DWORD time, WinHistoryEvent event) {
+	static thread_local size_t next = 0;
+	const auto tick = tick64FromMessageTime(time, GetTickCount64());
+	gWinHistory[next++ % gWinHistory.size()].store(winHistoryStamp(tick, event), std::memory_order_release);
+}
+
+bool hookSawWinEdge(WPARAM vk, bool up, uint64_t tick) {
+	const auto stamp = winHistoryStamp(tick, winEdge(vk, up));
+	return std::ranges::any_of(gWinHistory, [stamp](const auto& entry) {
+		return entry.load(std::memory_order_acquire) == stamp;
+	});
+}
+
+bool hookSawChord(WPARAM tapKey, uint64_t downTick, uint64_t upTick) {
+	const auto otherWinDown = winEdge(tapKey == VK_LWIN ? VK_RWIN : VK_LWIN, false);
+	return std::ranges::any_of(gWinHistory, [=](const auto& entry) {
+		const auto stamp = entry.load(std::memory_order_acquire);
+		const auto event = static_cast<WinHistoryEvent>(stamp & WIN_HISTORY_EVENT_MASK);
+		const auto tick = stamp >> WIN_HISTORY_EVENT_BITS;
+		return (event == WinHistoryEvent::ChordDown || event == otherWinDown)
+		    && downTick <= tick && tick <= upTick;
+	});
+}
+
 [[nodiscard]] constexpr bool sessionConnectedAfterEvent(bool connected, WPARAM event) {
 	if (event == WTS_CONSOLE_DISCONNECT || event == WTS_REMOTE_DISCONNECT) return false;
 	if (event == WTS_CONSOLE_CONNECT || event == WTS_REMOTE_CONNECT) return true;
@@ -981,6 +1023,19 @@ bool hasTrigger(const HookSnapshot& snapshot, HookTrigger::Kind kind, uint8_t lo
 	return false;
 }
 
+bool defersSuper(const HookSnapshot& snapshot) {
+	if (snapshot.nativeSuperTap) return false;
+	return !snapshot.masks.empty() || std::ranges::any_of(snapshot.triggers, [](const HookTrigger& trigger) {
+		return trigger.combo.lone == ModSuper || (trigger.combo.mods & ModSuper) != 0;
+	});
+}
+
+std::shared_ptr<const HookSnapshot> activeSuperTapSnapshot() {
+	if (!KeyboardHook::isRunning()) return {};
+	auto snapshot = gSnapshot.load(std::memory_order_acquire);
+	return snapshot != nullptr && defersSuper(*snapshot) ? snapshot : nullptr;
+}
+
 void cancelWin(const HookSnapshot* snapshot, bool releaseReplayed = true) {
 	for (size_t i = 0; i < gWin.size(); i++) {
 		const auto vk = i == 0 ? VK_LWIN : VK_RWIN;
@@ -1237,14 +1292,10 @@ WinDecision onWin(
 			gWinDown.store(true);
 			return {.reasons = reasons | (systemDown ? input_timing::FlagWinOwnershipLost : 0u)};
 		}
-		auto ownsSuper = !snapshot.masks.empty();
-		for (const auto& trigger: snapshot.triggers) {
-			ownsSuper |= trigger.combo.lone == ModSuper || (trigger.combo.mods & ModSuper) != 0;
-		}
 		// Physical Super state is tracked even when routing owns no Super
 		// chord: the mouse hook asks superDown() and a later routing start
 		// must see the key that is really held. Only binding work is gated.
-		const auto deferDown = ownsSuper && !snapshot.nativeSuperTap;
+		const auto deferDown = defersSuper(snapshot);
 		if (deferDown) {
 			if (!other.down) {
 				gSuppressLoneSuperTap.store(false);
@@ -1587,6 +1638,11 @@ LRESULT onKey(
 
 	auto mods = heldModifiers();
 
+	// The native Win down reached the window but not onWin(). Record the
+	// chord even if a registered or system hotkey keeps it from the panel.
+	if ((mods & ModSuper) != 0 && !gWinDown.load())
+		recordWinHistory(info->time, WinHistoryEvent::ChordDown);
+
 	if (vk == VK_DELETE && (mods & ModCtrl) != 0 && (mods & ModAlt) != 0) return 0;
 
 	// A registered Super chord is consumed by RegisterHotKey, so the hook
@@ -1695,7 +1751,9 @@ LRESULT CALLBACK hookProc(int code, WPARAM wParam, LPARAM lParam) {
 		return result;
 	}
 
-	auto up = (info->flags & LLKHF_UP) != 0;
+	const auto up = (info->flags & LLKHF_UP) != 0;
+	const auto win = info->vkCode == VK_LWIN || info->vkCode == VK_RWIN;
+	if (win) recordWinHistory(info->time, winEdge(info->vkCode, up));
 	auto snapshot = gSnapshot.load(std::memory_order_acquire);
 	auto& routing = snapshot != nullptr ? *snapshot : gNoRouting;
 	auto integrity = foregroundIntegrity();
@@ -1796,6 +1854,8 @@ LRESULT CALLBACK hookProc(int code, WPARAM wParam, LPARAM lParam) {
 	}
 
 	if (swallow != 0) {
+		if (!up && info->vkCode == VK_ESCAPE && gEscapeClaimed)
+			recordWinHistory(info->time, WinHistoryEvent::ChordDown);
 		if (trace) {
 			input_timing::record(
 			    input_timing::TimingKind::HookOwnedProcessing,
@@ -2079,6 +2139,78 @@ bool inputDesktopIsForeign() {
 
 } // namespace
 
+bool ForegroundWinGuard::handleMessage(const MSG& msg) {
+	if (msg.message == WM_KILLFOCUS || msg.message == WM_DESTROY
+	    || (msg.message == WM_ACTIVATE && LOWORD(msg.wParam) == WA_INACTIVE))
+	{
+		this->reset();
+		return false;
+	}
+
+	const auto down = msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN;
+	const auto up = msg.message == WM_KEYUP || msg.message == WM_SYSKEYUP;
+	const auto taskList = msg.message == WM_SYSCOMMAND && (msg.wParam & 0xFFF0) == SC_TASKLIST;
+	if (!down && !up && !taskList) return false;
+	if ((down || up) && msg.wParam != VK_LWIN && msg.wParam != VK_RWIN) {
+		if (down) this->reset();
+		return false;
+	}
+	if (msg.hwnd == nullptr || msg.hwnd != GetForegroundWindow()) {
+		this->reset();
+		return false;
+	}
+	const auto snapshot = activeSuperTapSnapshot();
+	if (snapshot == nullptr) {
+		this->reset();
+		return false;
+	}
+	if (taskList) return true;
+
+	const auto tick = tick64FromMessageTime(static_cast<DWORD>(GetMessageTime()), GetTickCount64());
+	if (static_cast<ULONG_PTR>(GetMessageExtraInfo()) == KeyboardHook::INJECTION_MARKER
+	    || hookSawWinEdge(msg.wParam, up, tick))
+	{
+		// Leave hook-observed edges and replays alone. A partial bypass must
+		// not turn either half of a hook-owned gesture into a second tap.
+		this->reset();
+		return false;
+	}
+
+	const auto repeat = down && (HIWORD(msg.lParam) & KF_REPEAT) != 0;
+	if (!repeat) {
+		qCWarning(logKeyboardHook)
+		    << "Own-foreground panel received Win" << (up ? "up" : "down")
+		    << "without a matching low-level hook arrival";
+	}
+	if (up) {
+		if (this->tapKey == msg.wParam && this->routingSerial == snapshot->serial
+		    && this->hookGeneration == KeyboardHook::activeHookGeneration()
+		    && tick - this->tapStart <= snapshot->tapTimeoutMs
+		    && !hookSawChord(msg.wParam, this->tapStart, tick))
+		{
+			postAll(*snapshot, HookTrigger::Tap, ModSuper, HookTapped);
+		}
+		this->reset();
+	} else if (repeat) {
+		if (this->tapKey != msg.wParam) this->reset();
+	} else {
+		const auto otherWin = msg.wParam == VK_LWIN ? VK_RWIN : VK_LWIN;
+		const auto keyDown = [](int vk) { return (GetKeyState(vk) & 0x8000) != 0; };
+		if ((this->tapKey != 0 && this->tapKey != msg.wParam) || gWinDown.load()
+		    || keyDown(otherWin) || keyDown(VK_CONTROL)
+		    || keyDown(VK_SHIFT) || keyDown(VK_MENU))
+		{
+			this->reset();
+		} else {
+			this->tapKey = msg.wParam;
+			this->tapStart = tick;
+			this->hookGeneration = KeyboardHook::activeHookGeneration();
+			this->routingSerial = snapshot->serial;
+		}
+	}
+	return true;
+}
+
 uint8_t modifierBit(DWORD vk) {
 	switch (vk) {
 	case VK_LWIN:
@@ -2144,6 +2276,7 @@ void KeyboardHook::release() {
 bool KeyboardHook::isRunning() {
 	return keyboardHookState.active && gThreadId.load() != 0 && !gStopRequested.load();
 }
+bool KeyboardHook::ownsLoneSuperTap() { return activeSuperTapSnapshot() != nullptr; }
 bool KeyboardHook::anyTrackedKeyDown() {
 	return std::ranges::any_of(gPhysicalDown, [](const std::atomic<bool>& down) {
 		return down.load(std::memory_order_acquire);

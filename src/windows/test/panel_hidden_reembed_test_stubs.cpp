@@ -71,6 +71,7 @@ void WindowsDesktopEntryBackend::noteWindowExe(const QString&, const QString&) {
 } // namespace qs::windows
 
 namespace qs::windows::hotkeys {
+bool ForegroundWinGuard::handleMessage(const MSG&) { return false; }
 bool KeyboardHook::superDown() { return false; }
 void KeyboardHook::noteSuperChord() {}
 bool KeyboardHook::retain() { return false; }
