@@ -789,6 +789,35 @@ private slots:
 		QCOMPARE(result.error, DWORD(ERROR_TIMEOUT));
 	}
 
+	void runasDeadlineIsRecheckedInsideShellExecuteEx() {
+		using namespace qs::windows::process;
+		QTemporaryDir root;
+		QVERIFY(root.isValid());
+		const auto missingExe = QDir::toNativeSeparators(root.filePath(QStringLiteral("missing-fixture.exe")));
+		const auto deadline = qs::windows::LaunchDeadline::afterMilliseconds(100)
+		    .forExecutionContext(qs::windows::LaunchExecutionContext::ElevationWorker);
+
+		auto setupReached = false;
+		detail::setShellExecuteExSetupHookForTest([deadline, &setupReached] {
+			setupReached = true;
+			while (!deadline.expired()) Sleep(1);
+		});
+		const auto resetHook = qScopeGuard([] { detail::setShellExecuteExSetupHookForTest({}); });
+		const auto result = shellExecuteTargetWithin(
+		    missingExe,
+		    {},
+		    {},
+		    QStringLiteral("runas"),
+		    nullptr,
+		    false,
+		    false,
+		    deadline
+		);
+		QVERIFY(setupReached);
+		QCOMPARE(result.status, LaunchStatus::TimedOut);
+		QCOMPARE(result.error, DWORD(ERROR_TIMEOUT));
+	}
+
 	void fileLocationSelectionHonorsAnExpiredDeadline() {
 		using namespace qs::windows::process;
 		const auto expired = qs::windows::LaunchDeadline::afterMilliseconds(0);

@@ -167,6 +167,7 @@ namespace detail {
 
 #ifdef QS_TEST
 void setValidateElevatedTargetHookForTest(const std::function<void()>& hook);
+void setShellExecuteExSetupHookForTest(const std::function<void()>& hook);
 #endif
 
 enum class IsolatedProcessOutcome : quint8 {

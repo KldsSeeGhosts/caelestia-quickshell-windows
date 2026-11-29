@@ -46,6 +46,10 @@ constexpr auto ACTIVATE_TOKEN_HELPER_ARG = "--internal-windows-activate-token";
 constexpr auto OPEN_LOCATION_HELPER_ARG = "--internal-windows-open-location";
 constexpr DWORD HELPER_REAP_TIMEOUT_MS = 1000;
 
+#ifdef QS_TEST
+std::function<void()> shellExecuteExSetupHookForTest;
+#endif
+
 bool looksLikePath(QStringView program) {
 	return program.contains(u'/') || program.contains(u'\\')
 	    || (program.size() >= 2 && program.at(0).isLetter() && program.at(1) == u':');
@@ -356,7 +360,8 @@ LaunchResult shellExecuteExTarget(
     const QString& workingDirectory,
     const QString& verb,
     HWND owner,
-    bool invokeIdList
+    bool invokeIdList,
+    const LaunchDeadline* deadline
 ) {
 	auto wtarget = target.toStdWString();
 	auto warguments = arguments.toStdWString();
@@ -373,6 +378,13 @@ LaunchResult shellExecuteExTarget(
 	info.lpParameters = warguments.empty() ? nullptr : warguments.c_str();
 	info.lpDirectory = wdirectory.empty() ? nullptr : wdirectory.c_str();
 	info.nShow = SW_SHOWNORMAL;
+
+#ifdef QS_TEST
+	if (shellExecuteExSetupHookForTest) shellExecuteExSetupHookForTest();
+#endif
+	if (deadline != nullptr && deadline->expired()) {
+		return {.status = LaunchStatus::TimedOut, .error = ERROR_TIMEOUT};
+	}
 
 	auto error = DWORD(ERROR_SUCCESS);
 	if (!ShellExecuteExW(&info)) {
@@ -978,7 +990,7 @@ std::optional<DWORD> runShellOpenHelper(int argc, char** argv) {
 	auto result = LaunchResult();
 	if (shellMode) {
 		result = shellExecuteExTarget(
-		    target, parameters, directory, QStringLiteral("open"), nullptr, invokeIdList
+		    target, parameters, directory, QStringLiteral("open"), nullptr, invokeIdList, nullptr
 		);
 	} else if (explorerMode) {
 		auto mayHaveStarted = false;
@@ -1316,7 +1328,7 @@ LaunchResult shellExecuteTargetWithin(
 		// Runas intentionally stays synchronous so consent.exe keeps the caller's
 		// foreground owner. Scheduled work reaches this point only on the dedicated
 		// elevation worker; direct callers keep their existing caller-owned path.
-		return shellExecuteExTarget(target, arguments, directory, verb, owner, invokeIdList);
+		return shellExecuteExTarget(target, arguments, directory, verb, owner, invokeIdList, &deadline);
 	}
 	return detail::launchResultForError(ERROR_NOT_SUPPORTED);
 }
@@ -1387,6 +1399,10 @@ std::function<void()> validateElevatedTargetHookForTest;
 namespace detail {
 void setValidateElevatedTargetHookForTest(const std::function<void()>& hook) {
 	validateElevatedTargetHookForTest = hook;
+}
+
+void setShellExecuteExSetupHookForTest(const std::function<void()>& hook) {
+	shellExecuteExSetupHookForTest = hook;
 }
 } // namespace detail
 #endif
