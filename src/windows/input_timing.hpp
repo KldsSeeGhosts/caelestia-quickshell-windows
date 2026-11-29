@@ -45,6 +45,7 @@ inline constexpr uint32_t FlagWinPassThrough = 1u << 4;
 inline constexpr uint32_t FlagWinOwnershipLost = 1u << 5;
 inline constexpr uint32_t FlagWinUnknownForeground = 1u << 6;
 inline constexpr uint32_t FlagWinIntegrityRefusal = 1u << 7;
+inline constexpr uint32_t FlagWinUnhookedReleaseMasked = 1u << 8;
 
 // Sub-event identifiers stored in `flags` for TimingKind::HookWatchdog records.
 enum class WatchdogEvent : uint32_t {
@@ -203,7 +204,7 @@ struct TimingSummary {
 	uint64_t stallThresholdNs = DEFAULT_STALL_THRESHOLD_NS;
 	size_t maxRecentStalls = DEFAULT_MAX_RECENT_STALLS;
 	std::array<BucketStats, TIMING_KIND_COUNT> buckets {};
-	std::array<uint64_t, 4> winDecisionCounts {};
+	std::array<uint64_t, 5> winDecisionCounts {};
 	uint64_t keyboardRearmCount = 0;
 	std::vector<TimingRecord> recentStalls;
 };

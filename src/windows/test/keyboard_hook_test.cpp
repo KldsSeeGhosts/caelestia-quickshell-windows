@@ -3,6 +3,7 @@
 #include <deque>
 #include <map>
 #include <semaphore>
+#include <span>
 #include <vector>
 
 #include <qcoreapplication.h>
@@ -260,22 +261,8 @@ BOOL WINAPI fakePostMessageW(HWND, UINT message, WPARAM wParam, LPARAM lParam) {
 	return TRUE;
 }
 
-void dispatch(KBDLLHOOKSTRUCT info) {
-	// A newer hook runs BEFORE ours, including for our SendInput events.
-	// Returning zero without CallNextHookEx cannot bypass this filter.
-	if (desktop.filterBeforeUs) {
-		if (desktop.discardInjected && (info.flags & LLKHF_INJECTED)) return;
-		if (desktop.captureWin && (info.vkCode == VK_LWIN || info.vkCode == VK_RWIN)) return;
-		if ((info.flags & LLKHF_INJECTED) && info.vkCode == KeyboardHook::MASK_KEY) {
-			desktop.maskChainCalls++;
-			if (desktop.discardMasks) return;
-			if (desktop.mutateMasks) info.flags |= LLKHF_UP;
-		}
-	}
+void deliverToSystem(const KBDLLHOOKSTRUCT& info) {
 	auto up = (info.flags & LLKHF_UP) != 0;
-	auto message = up ? WM_KEYUP : WM_KEYDOWN;
-	if (hookProc(HC_ACTION, message, reinterpret_cast<LPARAM>(&info)) != 0) return;
-
 	// Model the system after the hook chain: only a delivered key can mask
 	// the Win sequence. SendInput accepting an event is not proof of delivery.
 	auto win = info.vkCode == VK_LWIN || info.vkCode == VK_RWIN;
@@ -291,6 +278,22 @@ void dispatch(KBDLLHOOKSTRUCT info) {
 	desktop.delivered.push_back(info);
 }
 
+void dispatch(KBDLLHOOKSTRUCT info) {
+	// A newer hook runs BEFORE ours, including for our SendInput events.
+	// Returning zero without CallNextHookEx cannot bypass this filter.
+	if (desktop.filterBeforeUs) {
+		if (desktop.discardInjected && (info.flags & LLKHF_INJECTED)) return;
+		if (desktop.captureWin && (info.vkCode == VK_LWIN || info.vkCode == VK_RWIN)) return;
+		if ((info.flags & LLKHF_INJECTED) && info.vkCode == KeyboardHook::MASK_KEY) {
+			desktop.maskChainCalls++;
+			if (desktop.discardMasks) return;
+			if (desktop.mutateMasks) info.flags |= LLKHF_UP;
+		}
+	}
+	auto message = (info.flags & LLKHF_UP) != 0 ? WM_KEYUP : WM_KEYDOWN;
+	if (hookProc(HC_ACTION, message, reinterpret_cast<LPARAM>(&info)) == 0) deliverToSystem(info);
+}
+
 void drainInput() {
 	while (!desktop.injected.empty()) {
 		auto input = desktop.injected.front().ki;
@@ -303,7 +306,7 @@ void drainInput() {
 		            LLKHF_INJECTED | ((input.dwFlags & KEYEVENTF_KEYUP) ? LLKHF_UP : 0)
 		            | ((input.dwFlags & KEYEVENTF_EXTENDEDKEY) ? LLKHF_EXTENDED : 0)
 		        ),
-		        .time = 200,
+		        .time = input.time != 0 ? input.time : 200,
 		        .dwExtraInfo = input.dwExtraInfo,
 		    }
 		);
@@ -347,6 +350,12 @@ bool panelMessage(
 	msg.wParam = key;
 	msg.lParam = lParam;
 	return guard.handleMessage(msg);
+}
+
+bool panelEvent(ForegroundWinGuard& guard, const KBDLLHOOKSTRUCT& info) {
+	desktop.messageExtraInfo = static_cast<LPARAM>(info.dwExtraInfo);
+	const auto message = (info.flags & LLKHF_UP) != 0 ? WM_KEYUP : WM_KEYDOWN;
+	return panelMessage(guard, message, info.vkCode, info.time);
 }
 } // namespace
 
@@ -1648,18 +1657,77 @@ private slots:
 		QVERIFY(std::ranges::none_of(desktop.delivered, [](const auto& event) { return event.vkCode == 'W'; }));
 	}
 
-	void foregroundPanelTaskListFollowsSuperPolicy() {
+	void unhookedWinReleaseFollowsForegroundAndSuperPolicy_data() {
+		QTest::addColumn<int>("vk");
+		QTest::addColumn<bool>("nativeStart");
+		QTest::addColumn<bool>("external");
+		QTest::addColumn<bool>("systemDown");
+		QTest::addColumn<uint>("inputLimit");
+		QTest::newRow("own-left") << VK_LWIN << false << false << true << 3u;
+		QTest::newRow("own-right") << VK_RWIN << false << false << true << 3u;
+		QTest::newRow("native-start") << VK_LWIN << true << false << true << 3u;
+		QTest::newRow("external-allowed") << VK_LWIN << false << true << true << 3u;
+		QTest::newRow("send-input-failed") << VK_LWIN << false << false << true << 0u;
+		QTest::newRow("only-mask-sent") << VK_LWIN << false << false << true << 2u;
+		QTest::newRow("already-up") << VK_LWIN << false << false << false << 3u;
+	}
+
+	void unhookedWinReleaseFollowsForegroundAndSuperPolicy() {
+		QFETCH(int, vk);
+		QFETCH(bool, nativeStart);
+		QFETCH(bool, external);
+		QFETCH(bool, systemDown);
+		QFETCH(uint, inputLimit);
+		auto snapshot = std::make_shared<HookSnapshot>();
+		snapshot->nativeSuperTap = nativeStart;
+		snapshot->triggers.push_back({.kind = HookTrigger::Tap, .combo = {.lone = ModSuper}});
+		KeyboardHook::setSnapshot(snapshot);
+		if (external) {
+			desktop.foreground = foregroundB;
+			desktop.windowPids[foregroundB] = PID_B;
+			addProcess(PID_B);
+			sampleWindow(foregroundB);
+		}
+		QCOMPARE(foregroundIntegrity(), ForegroundIntegrity::KnownAllowed);
+		desktop.maxInjection = inputLimit;
+		if (systemDown) deliverToSystem({.vkCode = DWORD(vk), .time = 100});
+
+		dispatch({.vkCode = DWORD(vk), .scanCode = 0x5b, .flags = LLKHF_EXTENDED | LLKHF_UP, .time = 150});
+		const auto attempt = systemDown && !nativeStart && !external;
+		const auto masked = attempt && inputLimit == 3;
+		QCOMPARE(desktop.injections, int(attempt));
+		QCOMPARE(desktop.injected.size(), size_t(attempt ? inputLimit : 0));
+		QCOMPARE(desktop.down[vk], masked); // The raw release passes unless replay succeeded.
+		if (masked) {
+			const auto& replay = desktop.injected.back().ki;
+			QCOMPARE(replay.wVk, WORD(vk));
+			QCOMPARE(replay.wScan, WORD(0x5b));
+			QCOMPARE(replay.dwFlags, DWORD(KEYEVENTF_KEYUP | KEYEVENTF_EXTENDEDKEY));
+			QCOMPARE(replay.time, DWORD(150));
+			QCOMPARE(desktop.injected[0].ki.wVk, WORD(KeyboardHook::MASK_KEY));
+			QCOMPARE(desktop.injected[0].ki.dwFlags, DWORD(0));
+			QCOMPARE(desktop.injected[1].ki.wVk, WORD(KeyboardHook::MASK_KEY));
+			QCOMPARE(desktop.injected[1].ki.dwFlags, DWORD(KEYEVENTF_KEYUP));
+			for (const auto& input: desktop.injected)
+				QCOMPARE(input.ki.dwExtraInfo, KeyboardHook::INJECTION_MARKER);
+		}
+		drainInput();
+		QVERIFY(!desktop.down[vk]);
+		QCOMPARE(desktop.startOpened, systemDown && !masked);
+		QCOMPARE(taps(), 0); // Only a panel that saw the down may route the tap.
+	}
+
+	void foregroundPanelGuardFollowsSuperPolicy() {
 		ForegroundWinGuard guard;
+		desktop.down[VK_LWIN] = true;
 		QVERIFY(!KeyboardHook::ownsLoneSuperTap());
-		QVERIFY(!panelMessage(guard, WM_SYSCOMMAND, SC_TASKLIST));
+		QVERIFY(!panelMessage(guard, WM_KEYDOWN, VK_LWIN, 90));
 
 		enablePanelGuard();
 		QVERIFY(KeyboardHook::ownsLoneSuperTap());
-		QVERIFY(panelMessage(guard, WM_SYSCOMMAND, SC_TASKLIST | 2));
-		QVERIFY(!panelMessage(guard, WM_SYSCOMMAND, SC_CLOSE));
+		QVERIFY(!panelMessage(guard, WM_SYSCOMMAND, SC_TASKLIST));
 
 		desktop.foreground = foregroundB;
-		QVERIFY(!panelMessage(guard, WM_SYSCOMMAND, SC_TASKLIST));
 		QVERIFY(!panelMessage(guard, WM_KEYDOWN, VK_LWIN, 100));
 		desktop.foreground = foregroundA;
 
@@ -1668,10 +1736,10 @@ private slots:
 		native->triggers.push_back({.kind = HookTrigger::Combo, .combo = {.mods = ModSuper, .vk = 'W'}});
 		KeyboardHook::setSnapshot(native);
 		QVERIFY(!KeyboardHook::ownsLoneSuperTap());
-		QVERIFY(!panelMessage(guard, WM_SYSCOMMAND, SC_TASKLIST));
 		QVERIFY(!panelMessage(guard, WM_KEYDOWN, VK_LWIN, 200));
 		QVERIFY(!panelMessage(guard, WM_KEYUP, VK_LWIN, 220));
 		QCOMPARE(taps(), 0);
+		QCOMPARE(desktop.injections, 0);
 	}
 
 	void foregroundPanelTapsWhenHookMissesBothEdges_data() {
@@ -1689,18 +1757,54 @@ private slots:
 		KeyboardHook::setSnapshot(snapshot);
 
 		ForegroundWinGuard guard;
-		QVERIFY(panelMessage(guard, WM_KEYDOWN, vk, 100));
+		deliverToSystem({.vkCode = DWORD(vk), .time = 100});
+		QVERIFY(panelEvent(guard, desktop.delivered.front()));
 		QVERIFY(panelMessage(guard, WM_KEYDOWN, vk, 120, LPARAM(KF_REPEAT) << 16));
+		QCOMPARE(desktop.injections, 1);
+		QCOMPARE(desktop.injected.size(), size_t(2));
+		drainInput();
+		for (const auto& event: std::span(desktop.delivered).subspan(1)) {
+			QCOMPARE(event.vkCode, DWORD(KeyboardHook::MASK_KEY));
+			QCOMPARE(event.dwExtraInfo, KeyboardHook::INJECTION_MARKER);
+			QVERIFY(!panelEvent(guard, event));
+		}
 		QCOMPARE(taps(), 0);
-		QVERIFY(panelMessage(guard, WM_KEYUP, vk, 150));
-		QVERIFY(panelMessage(guard, WM_KEYUP, vk, 151));
+		deliverToSystem({.vkCode = DWORD(vk), .flags = LLKHF_UP, .time = 250});
+		QVERIFY(!desktop.startOpened);
+		QVERIFY(panelEvent(guard, desktop.delivered.back()));
+		QVERIFY(panelMessage(guard, WM_KEYUP, vk, 251));
 		QCOMPARE(taps(), 1);
 		QCOMPARE(desktop.hookPosts.size(), size_t(1));
 		const auto& post = desktop.hookPosts.front();
 		QCOMPARE(hookEventTriggerId(post.wParam), 42u);
 		QCOMPARE(hookEventSerial(post.lParam), snapshot->serial);
 		QCOMPARE(hookEventGeneration(post.wParam, post.lParam), KeyboardHook::activeHookGeneration());
-		QCOMPARE(desktop.injections, 0);
+	}
+
+	void foregroundPanelCompletesSecondTapWithMaskedRelease() {
+		enablePanelGuard();
+		ForegroundWinGuard guard;
+		physical(VK_LWIN, false, 100);
+		physical(VK_LWIN, true, 150);
+		QCOMPARE(taps(), 1);
+
+		deliverToSystem({.vkCode = VK_LWIN, .time = 300});
+		QVERIFY(panelEvent(guard, desktop.delivered.front()));
+		// Leave the backup mask queued, so the hook must handle the release.
+		physical(VK_LWIN, true, 350);
+		QVERIFY(!desktop.startOpened);
+		QCOMPARE(desktop.injections, 2);
+		QCOMPARE(taps(), 1);
+		QCOMPARE(desktop.delivered.size(), size_t(6));
+		for (const auto& event: std::span(desktop.delivered).subspan(1, 4))
+			QVERIFY(!panelEvent(guard, event));
+		const auto& replay = desktop.delivered.back();
+		QVERIFY(panelEvent(guard, replay));
+		QCOMPARE(taps(), 2);
+		QVERIFY(panelEvent(guard, replay)); // No candidate remains after the replay.
+		desktop.messageExtraInfo = 0;
+		QVERIFY(panelMessage(guard, WM_KEYUP, VK_LWIN, 360));
+		QCOMPARE(taps(), 2);
 	}
 
 	void foregroundPanelDeduplicatesHookEdges_data() {
@@ -1723,9 +1827,11 @@ private slots:
 		// A newer callback must not overwrite the match for a queued edge.
 		if (hookDown && hookUp) physical(VK_LWIN, false, 200);
 		ForegroundWinGuard guard;
+		if (hookDown) desktop.down[VK_LWIN] = true; // A backed-up down would inject if not deduplicated.
 		QCOMPARE(panelMessage(guard, WM_KEYDOWN, VK_LWIN, 100), !hookDown);
 		QCOMPARE(panelMessage(guard, WM_KEYUP, VK_LWIN, 150), !hookUp);
 		QCOMPARE(taps(), hookTaps);
+		QCOMPARE(desktop.injections, 0);
 	}
 
 	void foregroundPanelCancelsTap_data() {
@@ -1773,7 +1879,7 @@ private slots:
 		physical('E', false, 120);
 		QCOMPARE(desktop.hotkeys, registered ? 1 : 0);
 		QCOMPARE(desktop.posted, registered ? std::vector<HookEvent>{} : std::vector{HookPressed});
-		QVERIFY(desktop.delivered.empty());
+		QVERIFY(std::ranges::none_of(desktop.delivered, [](const auto& event) { return event.vkCode == 'E'; }));
 		desktop.down[VK_LWIN] = false;
 		QVERIFY(panelMessage(guard, WM_KEYUP, VK_LWIN, 150));
 		QCOMPARE(taps(), 0);
