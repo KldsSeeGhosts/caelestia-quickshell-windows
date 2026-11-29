@@ -1,5 +1,7 @@
 #pragma once
 
+#include <memory>
+
 #include <qhash.h>
 #include <qobject.h>
 #include <qqmlintegration.h>
@@ -30,6 +32,7 @@ class AppActions: public QObject {
 	QML_ELEMENT;
 	QML_SINGLETON;
 	Q_PROPERTY(QString lastError READ lastError NOTIFY lastErrorChanged)
+	Q_PROPERTY(quint64 catalogGeneration READ catalogGeneration NOTIFY catalogGenerationChanged)
 
 public:
 	enum class ActionResult : quint8 {
@@ -42,8 +45,10 @@ public:
 	Q_ENUM(ActionResult)
 
 	explicit AppActions(QObject* parent = nullptr);
+	~AppActions() override;
 
 	[[nodiscard]] QString lastError() const { return this->mLastError; }
+	[[nodiscard]] quint64 catalogGeneration() const { return this->mCatalogGeneration; }
 
 	Q_INVOKABLE QVariantMap info(const QString& entryId);
 	Q_INVOKABLE bool runAsAdmin(const QString& entryId, QObject* parentWindow = nullptr);
@@ -59,13 +64,44 @@ public:
 
 signals:
 	void lastErrorChanged();
+	void catalogGenerationChanged();
+	void appInfoUpdated(
+	    const QString& entryId,
+	    quint64 requestId,
+	    quint64 catalogGeneration,
+	    const QVariantMap& info
+	);
 	void shellActionFinished(quint64 requestId, const QString& status, const QString& error);
 
 private:
+	struct DiscoveryBridge;
+
+	struct DiscoveryResult {
+		QString entryId;
+		QString token;
+		quint64 requestId = 0;
+		quint64 catalogGeneration = 0;
+		bool canOpenProperties = false;
+		bool evicted = false;
+	};
+
+	struct InFlightDiscovery {
+		quint64 requestId = 0;
+		quint64 catalogGeneration = 0;
+		QString token;
+	};
+
 	AppActionInfo details(const QString& entryId);
 	void setLastError(const QString& error);
+	void syncCatalogGeneration();
+	void invalidateCatalog();
+	quint64 schedulePropertiesDiscovery(const QString& entryId, const AppActionInfo& app);
+	void handleDiscoveryFinished(const DiscoveryResult& result);
 
 	QHash<QString, AppActionInfo> mCache;
+	QHash<QString, InFlightDiscovery> mInFlightDiscoveries;
+	std::shared_ptr<DiscoveryBridge> mDiscoveryBridge;
+	quint64 mCatalogGeneration = 0;
 	QString mLastError;
 };
 

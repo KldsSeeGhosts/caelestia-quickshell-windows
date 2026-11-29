@@ -62,6 +62,10 @@ void setOpenFileLocationInvokerForTest(const OpenFileLocationInvoker& invoker) {
 	gOpenFileLocationInvoker = invoker;
 }
 
+void notifyApplicationsChangedForTest() {
+	emit DesktopEntryManager::instance()->applicationsChanged();
+}
+
 } // namespace qs::windows::sys::test
 
 DesktopEntryManager::DesktopEntryManager() {}

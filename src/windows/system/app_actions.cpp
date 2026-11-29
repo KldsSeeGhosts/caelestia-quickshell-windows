@@ -1,11 +1,20 @@
 #include "app_actions.hpp"
 
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstring>
+#include <deque>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <system_error>
+#include <thread>
+#include <utility>
 #include <vector>
 
+#include <qcoreapplication.h>
 #include <qdir.h>
 #include <qdiriterator.h>
 #include <qfile.h>
@@ -14,6 +23,7 @@
 #include <qhash.h>
 #include <qlogging.h>
 #include <qloggingcategory.h>
+#include <qmetaobject.h>
 #include <qmutex.h>
 #include <qobject.h>
 #include <qpromise.h>
@@ -139,18 +149,36 @@ using FileAttributesInvoker = std::function<DWORD(const QString&)>;
 using KnownFolderPathInvoker = std::function<HRESULT(const GUID&, DWORD, QString*)>;
 using ReparsePointInvoker = std::function<bool(const QString&, DWORD*, QString*, bool*)>;
 using DirectoryScanObserver = std::function<void(const QString&)>;
-PropertiesInvoker propertiesInvokerForTest;
-DriveTypeInvoker driveTypeInvokerForTest;
-FileAttributesInvoker fileAttributesInvokerForTest;
-KnownFolderPathInvoker knownFolderPathInvokerForTest;
-ReparsePointInvoker reparsePointInvokerForTest;
-DirectoryScanObserver directoryScanObserverForTest;
-std::optional<QStringList> shortcutRootsForTest;
+using LinkReaderObserver = std::function<void(const QString&)>;
+
+struct TestHooks {
+	QMutex mutex;
+	PropertiesInvoker propertiesInvoker;
+	DriveTypeInvoker driveTypeInvoker;
+	FileAttributesInvoker fileAttributesInvoker;
+	KnownFolderPathInvoker knownFolderPathInvoker;
+	ReparsePointInvoker reparsePointInvoker;
+	DirectoryScanObserver directoryScanObserver;
+	LinkReaderObserver linkReaderObserver;
+	std::optional<QStringList> shortcutRoots;
+	std::optional<std::chrono::milliseconds> negativeCacheTtl;
+};
+
+TestHooks& testHooks() {
+	static auto* hooks = new TestHooks(); // NOLINT
+	return *hooks;
+}
 #endif
 
 UINT driveTypeForRoot(const QString& root) {
 #ifdef QS_TEST
-	if (driveTypeInvokerForTest) return driveTypeInvokerForTest(root);
+	DriveTypeInvoker invoker;
+	{
+		auto& hooks = testHooks();
+		QMutexLocker locker(&hooks.mutex);
+		invoker = hooks.driveTypeInvoker;
+	}
+	if (invoker) return invoker(root);
 #endif
 	const auto wide = root.toStdWString();
 	return GetDriveTypeW(wide.c_str());
@@ -168,7 +196,13 @@ bool isLocalDriveType(UINT driveType) {
 
 DWORD fileAttributes(const QString& path) {
 #ifdef QS_TEST
-	if (fileAttributesInvokerForTest) return fileAttributesInvokerForTest(path);
+	FileAttributesInvoker invoker;
+	{
+		auto& hooks = testHooks();
+		QMutexLocker locker(&hooks.mutex);
+		invoker = hooks.fileAttributesInvoker;
+	}
+	if (invoker) return invoker(path);
 #endif
 	const auto wide = path.toStdWString();
 	return GetFileAttributesW(wide.c_str());
@@ -176,9 +210,15 @@ DWORD fileAttributes(const QString& path) {
 
 std::optional<ReparsePointInfo> readReparsePoint(const QString& path) {
 #ifdef QS_TEST
-	if (reparsePointInvokerForTest) {
+	ReparsePointInvoker invoker;
+	{
+		auto& hooks = testHooks();
+		QMutexLocker locker(&hooks.mutex);
+		invoker = hooks.reparsePointInvoker;
+	}
+	if (invoker) {
 		auto info = ReparsePointInfo();
-		if (!reparsePointInvokerForTest(path, &info.tag, &info.substituteTarget, &info.relative)) {
+		if (!invoker(path, &info.tag, &info.substituteTarget, &info.relative)) {
 			return std::nullopt;
 		}
 		return info;
@@ -366,7 +406,13 @@ QString existingCandidatePath(const QString& path, ShortcutLookupMode mode) {
 
 HRESULT knownFolderPath(const KNOWNFOLDERID& folderId, DWORD flags, QString* path) {
 #ifdef QS_TEST
-	if (knownFolderPathInvokerForTest) return knownFolderPathInvokerForTest(folderId, flags, path);
+	KnownFolderPathInvoker invoker;
+	{
+		auto& hooks = testHooks();
+		QMutexLocker locker(&hooks.mutex);
+		invoker = hooks.knownFolderPathInvoker;
+	}
+	if (invoker) return invoker(folderId, flags, path);
 #endif
 	PWSTR raw = nullptr;
 	const auto hr = SHGetKnownFolderPath(folderId, flags, nullptr, &raw);
@@ -524,6 +570,15 @@ bool sameLinkTarget(const QString& left, const QString& right) {
 }
 
 LinkIdentity readLink(const QString& path) {
+#ifdef QS_TEST
+	LinkReaderObserver observer;
+	{
+		auto& hooks = testHooks();
+		QMutexLocker locker(&hooks.mutex);
+		observer = hooks.linkReaderObserver;
+	}
+	if (observer) observer(path);
+#endif
 	const auto com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
 	if (FAILED(com) && com != RPC_E_CHANGED_MODE) return {};
 
@@ -573,15 +628,33 @@ LinkIdentity readLink(const QString& path) {
 	return link;
 }
 
-QStringList startMenuRoots(ShortcutLookupMode mode) {
+struct ShortcutDiscoveryOutcome {
+	QString path;
+	bool skippedNonLocal = false;
+};
+
+QStringList startMenuRoots(
+    ShortcutLookupMode mode,
+    bool* skippedNonLocal = nullptr,
+    const std::optional<QStringList>& overrideRoots = std::nullopt
+) {
 	auto candidates = QStringList();
-	auto useTestRoots = false;
+	auto useOverrideRoots = overrideRoots.has_value();
+	if (useOverrideRoots) {
+		candidates = *overrideRoots;
+	}
 #ifdef QS_TEST
-	useTestRoots = shortcutRootsForTest.has_value();
-	if (useTestRoots) candidates = *shortcutRootsForTest;
+	if (!useOverrideRoots) {
+		auto& hooks = testHooks();
+		QMutexLocker locker(&hooks.mutex);
+		if (hooks.shortcutRoots.has_value()) {
+			useOverrideRoots = true;
+			candidates = *hooks.shortcutRoots;
+		}
+	}
 #endif
 
-	if (!useTestRoots) {
+	if (!useOverrideRoots) {
 		const auto localOnly = mode == ShortcutLookupMode::LocalOnly;
 		const auto flags = localOnly ? DWORD(KF_FLAG_DONT_VERIFY) : DWORD(KF_FLAG_DEFAULT);
 		for (const auto& folderId: {FOLDERID_StartMenu, FOLDERID_CommonStartMenu}) {
@@ -595,16 +668,25 @@ QStringList startMenuRoots(ShortcutLookupMode mode) {
 
 	auto roots = QStringList();
 	for (const auto& root: candidates) {
-		if (const auto local = resolveLocalFilesystemPath(root, 0)) roots.append(*local);
+		if (const auto local = resolveLocalFilesystemPath(root, 0)) {
+			roots.append(*local);
+		} else if (skippedNonLocal != nullptr) {
+			*skippedNonLocal = true;
+		}
 	}
 	return roots;
 }
 
-QString findShortcut(const AppActionInfo& app, ShortcutLookupMode mode) {
+ShortcutDiscoveryOutcome findShortcut(
+    const AppActionInfo& app,
+    ShortcutLookupMode mode,
+    const std::optional<QStringList>& overrideRoots = std::nullopt
+) {
+	auto outcome = ShortcutDiscoveryOutcome();
 	auto named = QStringList();
 	auto others = QStringList();
 
-	for (const auto& root: startMenuRoots(mode)) {
+	for (const auto& root: startMenuRoots(mode, &outcome.skippedNonLocal, overrideRoots)) {
 		if (mode == ShortcutLookupMode::LocalOnly) {
 			auto pending = QStringList {root};
 			while (!pending.isEmpty()) {
@@ -612,7 +694,13 @@ QString findShortcut(const AppActionInfo& app, ShortcutLookupMode mode) {
 				const auto prefix = dir.endsWith(u'\\') ? dir : (dir + QStringLiteral("\\"));
 				const auto patternString = prefix + QStringLiteral("*");
 #ifdef QS_TEST
-				if (directoryScanObserverForTest) directoryScanObserverForTest(patternString);
+				DirectoryScanObserver scanObserver;
+				{
+					auto& hooks = testHooks();
+					QMutexLocker locker(&hooks.mutex);
+					scanObserver = hooks.directoryScanObserver;
+				}
+				if (scanObserver) scanObserver(patternString);
 #endif
 				const auto pattern = patternString.toStdWString();
 				WIN32_FIND_DATAW entry {};
@@ -629,11 +717,17 @@ QString findShortcut(const AppActionInfo& app, ShortcutLookupMode mode) {
 				do {
 					const auto name = QString::fromWCharArray(entry.cFileName);
 					if (name == QStringLiteral(".") || name == QStringLiteral("..")) continue;
-					if (isAmbiguousPathSegment(name)) continue;
+					if (isAmbiguousPathSegment(name)) {
+						outcome.skippedNonLocal = true;
+						continue;
+					}
 					const auto entryPath = prefix + name;
 					const auto attrs = entry.dwFileAttributes;
 					if ((attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
-						if ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) continue;
+						if ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+							outcome.skippedNonLocal = true;
+							continue;
+						}
 						pending.append(entryPath);
 						continue;
 					}
@@ -641,6 +735,7 @@ QString findShortcut(const AppActionInfo& app, ShortcutLookupMode mode) {
 					if ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0
 					    && !validLocalFilesystemPath(entryPath).has_value())
 					{
+						outcome.skippedNonLocal = true;
 						continue;
 					}
 					const auto baseName = QFileInfo(name).completeBaseName();
@@ -674,7 +769,10 @@ QString findShortcut(const AppActionInfo& app, ShortcutLookupMode mode) {
 			auto link = readLink(path);
 
 			if (!link.aumid.isEmpty()) {
-				if (link.aumid.compare(app.token, Qt::CaseInsensitive) == 0) return path;
+				if (link.aumid.compare(app.token, Qt::CaseInsensitive) == 0) {
+					outcome.path = path;
+					return outcome;
+				}
 				continue;
 			}
 
@@ -683,18 +781,45 @@ QString findShortcut(const AppActionInfo& app, ShortcutLookupMode mode) {
 			        || (!app.linkTarget.isEmpty() && sameLinkTarget(link.target, app.linkTarget)));
 			if (!matchesTarget) continue;
 
-			if (list == &named) return path;
+			if (list == &named) {
+				outcome.path = path;
+				return outcome;
+			}
 			if (fallback.isEmpty()) fallback = path;
 		}
 	}
 
-	return fallback;
+	outcome.path = fallback;
+	return outcome;
 }
+
+constexpr auto DEFAULT_NEGATIVE_SHORTCUT_CACHE_TTL = std::chrono::seconds(60);
+constexpr qsizetype MAX_SHORTCUT_CACHE_ENTRIES = 512;
+constexpr int SHORTCUT_DISCOVERY_WORKERS = 2;
+constexpr std::size_t SHORTCUT_DISCOVERY_QUEUE_CAPACITY = 64;
+
+std::chrono::milliseconds negativeShortcutCacheTtl() {
+#ifdef QS_TEST
+	auto& hooks = testHooks();
+	QMutexLocker locker(&hooks.mutex);
+	if (hooks.negativeCacheTtl.has_value()) return *hooks.negativeCacheTtl;
+#endif
+	return std::chrono::duration_cast<std::chrono::milliseconds>(
+	    DEFAULT_NEGATIVE_SHORTCUT_CACHE_TTL
+	);
+}
+
+struct ShortcutCacheEntry {
+	QString path;
+	quint64 generation = 0;
+	std::chrono::steady_clock::time_point cachedAt {};
+};
 
 struct ShortcutCache {
 	QMutex mutex;
-	QHash<QString, QString> paths;
-	QHash<QString, QString> localPaths;
+	quint64 generation = 1;
+	QHash<QString, ShortcutCacheEntry> paths;
+	QHash<QString, ShortcutCacheEntry> localPaths;
 };
 
 ShortcutCache& shortcutCache() {
@@ -702,43 +827,278 @@ ShortcutCache& shortcutCache() {
 	return *cache;
 }
 
-void clearShortcutCache() {
+quint64 currentCatalogGeneration() {
 	auto& cache = shortcutCache();
 	QMutexLocker locker(&cache.mutex);
-	cache.paths.clear();
-	cache.localPaths.clear();
+	return cache.generation;
+}
+
+void insertBoundedCacheEntry(
+    QHash<QString, ShortcutCacheEntry>& map,
+    const QString& key,
+    ShortcutCacheEntry entry
+) {
+	if (!map.contains(key) && map.size() >= MAX_SHORTCUT_CACHE_ENTRIES) {
+		map.clear();
+	}
+	map.insert(key, std::move(entry));
+}
+
+struct ShortcutDiscoveryTask {
+	quint64 catalogGeneration = 0;
+	std::function<void()> run;
+	std::function<void()> onDropped;
+};
+
+class ShortcutDiscoveryPool {
+public:
+	ShortcutDiscoveryPool() {
+		for (int i = 0; i < SHORTCUT_DISCOVERY_WORKERS; ++i) {
+			try {
+				std::thread([state = this->state] { workerLoop(state); }).detach();
+			} catch (const std::system_error&) {
+				if (i == 0) throw;
+				break;
+			}
+		}
+	}
+
+	void submit(ShortcutDiscoveryTask task) {
+		std::vector<ShortcutDiscoveryTask> dropped;
+		{
+			std::lock_guard lock(this->state->mutex);
+			dropStaleLocked(currentCatalogGeneration(), dropped);
+			while (this->state->queue.size() >= SHORTCUT_DISCOVERY_QUEUE_CAPACITY) {
+				dropped.push_back(std::move(this->state->queue.front()));
+				this->state->queue.pop_front();
+			}
+			this->state->queue.push_back(std::move(task));
+		}
+		this->state->ready.notify_one();
+		for (auto& stale: dropped) {
+			if (stale.onDropped) stale.onDropped();
+		}
+	}
+
+	void dropOlderThan(quint64 minGeneration) {
+		std::vector<ShortcutDiscoveryTask> dropped;
+		{
+			std::lock_guard lock(this->state->mutex);
+			dropStaleLocked(minGeneration, dropped);
+		}
+		for (auto& stale: dropped) {
+			if (stale.onDropped) stale.onDropped();
+		}
+	}
+
+#ifdef QS_TEST
+	bool waitForIdle(int timeoutMs) {
+		std::unique_lock lock(this->state->mutex);
+		return this->state->idle.wait_for(
+		    lock,
+		    std::chrono::milliseconds(timeoutMs),
+		    [this] { return this->state->queue.empty() && this->state->active == 0; }
+		);
+	}
+#endif
+
+private:
+	struct State {
+		std::mutex mutex;
+		std::condition_variable ready;
+		std::condition_variable idle;
+		std::deque<ShortcutDiscoveryTask> queue;
+		std::size_t active = 0;
+	};
+
+	void dropStaleLocked(quint64 minGeneration, std::vector<ShortcutDiscoveryTask>& dropped) {
+		for (auto it = this->state->queue.begin(); it != this->state->queue.end();) {
+			if (it->catalogGeneration < minGeneration) {
+				dropped.push_back(std::move(*it));
+				it = this->state->queue.erase(it);
+			} else {
+				++it;
+			}
+		}
+	}
+
+	static void workerLoop(const std::shared_ptr<State>& state) {
+		const auto com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+		for (;;) {
+			ShortcutDiscoveryTask task;
+			{
+				std::unique_lock lock(state->mutex);
+				state->ready.wait(lock, [&] { return !state->queue.empty(); });
+				task = std::move(state->queue.front());
+				state->queue.pop_front();
+				++state->active;
+			}
+
+			if (task.catalogGeneration < currentCatalogGeneration()) {
+				if (task.onDropped) task.onDropped();
+			} else if (task.run) {
+				try {
+					task.run();
+				} catch (...) {
+					// Keep process-lifetime shortcut discovery workers alive.
+				}
+			}
+
+			{
+				std::lock_guard lock(state->mutex);
+				--state->active;
+				if (state->queue.empty() && state->active == 0) state->idle.notify_all();
+			}
+		}
+		if (SUCCEEDED(com)) CoUninitialize();
+	}
+
+	std::shared_ptr<State> state = std::make_shared<State>();
+};
+
+ShortcutDiscoveryPool& shortcutDiscoveryPool() {
+	static auto* pool = new ShortcutDiscoveryPool(); // NOLINT
+	return *pool;
+}
+
+quint64 clearShortcutCache() {
+	quint64 generation = 0;
+	{
+		auto& cache = shortcutCache();
+		QMutexLocker locker(&cache.mutex);
+		++cache.generation;
+		generation = cache.generation;
+		cache.paths.clear();
+		cache.localPaths.clear();
+	}
+	shortcutDiscoveryPool().dropOlderThan(generation);
+	return generation;
 }
 
 QString cachedStartMenuShortcut(const AppActionInfo& app) {
 	auto& cache = shortcutCache();
 	QMutexLocker locker(&cache.mutex);
-	return cache.paths.value(app.token);
+	const auto it = cache.paths.constFind(app.token);
+	if (it != cache.paths.constEnd() && it->generation == cache.generation && !it->path.isEmpty()) {
+		return it->path;
+	}
+	const auto localIt = cache.localPaths.constFind(app.token);
+	if (localIt != cache.localPaths.constEnd() && localIt->generation == cache.generation
+	    && !localIt->path.isEmpty())
+	{
+		return localIt->path;
+	}
+	return {};
+}
+
+enum class CacheLookupStatus : quint8 {
+	Miss,
+	HitPositive,
+	HitNegative,
+};
+
+struct ShortcutCacheLookup {
+	CacheLookupStatus status = CacheLookupStatus::Miss;
+	QString path;
+	quint64 generation = 0;
+};
+
+ShortcutCacheLookup lookupCachedShortcut(const AppActionInfo& app, ShortcutLookupMode mode) {
+	auto& cache = shortcutCache();
+	auto* map = mode == ShortcutLookupMode::LocalOnly ? &cache.localPaths : &cache.paths;
+	auto generation = quint64(0);
+	auto candidate = QString();
+	auto found = false;
+
+	{
+		QMutexLocker locker(&cache.mutex);
+		generation = cache.generation;
+		const auto it = map->find(app.token);
+		if (it != map->end()) {
+			if (it->generation != generation) {
+				map->erase(it);
+			} else if (it->path.isEmpty()) {
+				const auto age = std::chrono::steady_clock::now() - it->cachedAt;
+				if (age >= negativeShortcutCacheTtl()) {
+					map->erase(it);
+				} else {
+					return {CacheLookupStatus::HitNegative, {}, generation};
+				}
+			} else {
+				found = true;
+				candidate = it->path;
+			}
+		}
+	}
+
+	if (!found) return {CacheLookupStatus::Miss, {}, generation};
+
+	const auto existing = existingCandidatePath(candidate, mode);
+	if (!existing.isEmpty()) {
+		return {CacheLookupStatus::HitPositive, existing, generation};
+	}
+
+	// The cached shortcut disappeared from disk or no longer satisfies mode;
+	// invalidate it so the next lookup rediscovers cleanly.
+	QMutexLocker locker(&cache.mutex);
+	if (cache.generation == generation) {
+		const auto it = map->find(app.token);
+		if (it != map->end() && it->generation == generation && it->path == candidate) {
+			map->erase(it);
+		}
+		if (mode == ShortcutLookupMode::LocalOnly) {
+			const auto pathIt = cache.paths.find(app.token);
+			if (pathIt != cache.paths.end() && pathIt->generation == generation
+			    && pathIt->path == candidate)
+			{
+				cache.paths.erase(pathIt);
+			}
+		}
+	}
+	return {CacheLookupStatus::Miss, {}, generation};
+}
+
+void storeShortcutCacheResult(
+    const QString& token,
+    ShortcutLookupMode mode,
+    quint64 expectedGeneration,
+    const ShortcutDiscoveryOutcome& outcome
+) {
+	auto& cache = shortcutCache();
+	QMutexLocker locker(&cache.mutex);
+	if (cache.generation != expectedGeneration) return;
+
+	const auto now = std::chrono::steady_clock::now();
+	const auto entry = ShortcutCacheEntry {outcome.path, expectedGeneration, now};
+	if (mode == ShortcutLookupMode::LocalOnly) {
+		insertBoundedCacheEntry(cache.localPaths, token, entry);
+		if (!outcome.path.isEmpty()) {
+			insertBoundedCacheEntry(cache.paths, token, entry);
+		} else if (!outcome.skippedNonLocal) {
+			const auto existing = cache.paths.constFind(token);
+			if (existing == cache.paths.constEnd() || existing->generation != expectedGeneration
+			    || existing->path.isEmpty())
+			{
+				insertBoundedCacheEntry(cache.paths, token, entry);
+			}
+		}
+		return;
+	}
+
+	insertBoundedCacheEntry(cache.paths, token, entry);
 }
 
 QString startMenuShortcut(const AppActionInfo& app, ShortcutLookupMode mode) {
 	const auto registered = existingCandidatePath(app.shortcutPath, mode);
 	if (!registered.isEmpty()) return registered;
 
-	auto& cache = shortcutCache();
-	auto* paths = mode == ShortcutLookupMode::LocalOnly ? &cache.localPaths : &cache.paths;
-	auto cached = QString();
+	const auto cached = lookupCachedShortcut(app, mode);
+	if (cached.status == CacheLookupStatus::HitPositive) return cached.path;
+	if (cached.status == CacheLookupStatus::HitNegative) return {};
 
-	{
-		QMutexLocker locker(&cache.mutex);
-		cached = paths->value(app.token);
-	}
-
-	if (!cached.isEmpty()) {
-		const auto existing = existingCandidatePath(cached, mode);
-		if (!existing.isEmpty()) return existing;
-	}
-
-	auto path = findShortcut(app, mode);
-
-	QMutexLocker locker(&cache.mutex);
-	if (path.isEmpty()) paths->remove(app.token);
-	else paths->insert(app.token, path);
-	return path;
+	const auto outcome = findShortcut(app, mode);
+	storeShortcutCacheResult(app.token, mode, cached.generation, outcome);
+	return outcome.path;
 }
 
 QString resolvePropertiesTarget(const AppActionInfo& app) {
@@ -751,6 +1111,32 @@ QString resolvePropertiesTarget(const AppActionInfo& app) {
 		if (!existing.isEmpty()) return existing;
 	}
 	return {};
+}
+
+std::atomic<quint64> gNextDiscoveryRequestId {1}; // NOLINT
+
+quint64 nextDiscoveryRequestId() {
+	return gNextDiscoveryRequestId.fetch_add(1, std::memory_order_relaxed);
+}
+
+QVariantMap makeInfoMap(
+    const AppActionInfo& app,
+    bool canOpenProperties,
+    bool propertiesPending,
+    quint64 requestId,
+    quint64 catalogGeneration
+) {
+	return {
+	    {QStringLiteral("packaged"), app.packaged},
+	    {QStringLiteral("canRunAsAdmin"), app.canRunAsAdmin},
+	    {QStringLiteral("canOpenLocation"), app.canOpenLocation},
+	    {QStringLiteral("canOpenProperties"), canOpenProperties},
+	    {QStringLiteral("propertiesPending"), propertiesPending},
+	    {QStringLiteral("requestId"), QVariant::fromValue(requestId)},
+	    {QStringLiteral("catalogGeneration"), QVariant::fromValue(catalogGeneration)},
+	    {QStringLiteral("canUninstall"), app.canUninstall},
+	    {QStringLiteral("packageFamilyName"), app.packageFamilyName},
+	};
 }
 
 DWORD runElevated(const QString& id, const AppActionInfo& app, HWND owner) {
@@ -881,7 +1267,13 @@ HWND hwndForObject(QObject* object) {
 DWORD showProperties(const QString& path, HWND owner) {
 	constexpr DWORD flags = SEE_MASK_INVOKEIDLIST | SEE_MASK_FLAG_NO_UI;
 #ifdef QS_TEST
-	if (propertiesInvokerForTest) return propertiesInvokerForTest(path, owner, flags);
+	PropertiesInvoker invoker;
+	{
+		auto& hooks = testHooks();
+		QMutexLocker locker(&hooks.mutex);
+		invoker = hooks.propertiesInvoker;
+	}
+	if (invoker) return invoker(path, owner, flags);
 #endif
 
 	const auto com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
@@ -915,9 +1307,13 @@ process::LaunchResult openLocation(const QString& id, const AppActionInfo& app, 
 	request.linkTarget = app.linkTarget;
 	request.discoverShortcut = true;
 #ifdef QS_TEST
-	if (shortcutRootsForTest.has_value()) {
-		request.useDefaultShortcutRoots = false;
-		request.shortcutRoots = *shortcutRootsForTest;
+	{
+		auto& hooks = testHooks();
+		QMutexLocker locker(&hooks.mutex);
+		if (hooks.shortcutRoots.has_value()) {
+			request.useDefaultShortcutRoots = false;
+			request.shortcutRoots = *hooks.shortcutRoots;
+		}
 	}
 #endif
 
@@ -947,61 +1343,283 @@ void openSettings(const QString& id, const QString& uri) {
 namespace test {
 
 void setPropertiesInvokerForTest(const std::function<DWORD(const QString&, HWND, DWORD)>& invoker) {
-	propertiesInvokerForTest = invoker;
+	auto& hooks = testHooks();
+	QMutexLocker locker(&hooks.mutex);
+	hooks.propertiesInvoker = invoker;
 }
 
 void setShortcutRootsForTest(const QStringList& roots) {
-	shortcutRootsForTest = roots;
+	{
+		auto& hooks = testHooks();
+		QMutexLocker locker(&hooks.mutex);
+		hooks.shortcutRoots = roots;
+	}
 	clearShortcutCache();
 }
 
 void setDriveTypeInvokerForTest(const DriveTypeInvoker& invoker) {
-	driveTypeInvokerForTest = invoker;
+	auto& hooks = testHooks();
+	QMutexLocker locker(&hooks.mutex);
+	hooks.driveTypeInvoker = invoker;
 }
 
 void setFileAttributesInvokerForTest(const FileAttributesInvoker& invoker) {
-	fileAttributesInvokerForTest = invoker;
+	auto& hooks = testHooks();
+	QMutexLocker locker(&hooks.mutex);
+	hooks.fileAttributesInvoker = invoker;
 }
 
 void setKnownFolderPathInvokerForTest(const KnownFolderPathInvoker& invoker) {
-	knownFolderPathInvokerForTest = invoker;
+	auto& hooks = testHooks();
+	QMutexLocker locker(&hooks.mutex);
+	hooks.knownFolderPathInvoker = invoker;
 }
 
 void setReparsePointInvokerForTest(const ReparsePointInvoker& invoker) {
-	reparsePointInvokerForTest = invoker;
+	auto& hooks = testHooks();
+	QMutexLocker locker(&hooks.mutex);
+	hooks.reparsePointInvoker = invoker;
 }
 
 void setDirectoryScanObserverForTest(const DirectoryScanObserver& observer) {
-	directoryScanObserverForTest = observer;
+	auto& hooks = testHooks();
+	QMutexLocker locker(&hooks.mutex);
+	hooks.directoryScanObserver = observer;
+}
+
+void setLinkReaderObserverForTest(const LinkReaderObserver& observer) {
+	auto& hooks = testHooks();
+	QMutexLocker locker(&hooks.mutex);
+	hooks.linkReaderObserver = observer;
+}
+
+void setNegativeShortcutCacheTtlMsForTest(int ttlMs) {
+	auto& hooks = testHooks();
+	QMutexLocker locker(&hooks.mutex);
+	if (ttlMs < 0) hooks.negativeCacheTtl.reset();
+	else hooks.negativeCacheTtl = std::chrono::milliseconds(ttlMs);
+}
+
+bool waitForShortcutDiscoveryIdleForTest(int timeoutMs) {
+	return shortcutDiscoveryPool().waitForIdle(timeoutMs);
 }
 
 void resetPropertiesTestHooks() {
-	propertiesInvokerForTest = {};
-	driveTypeInvokerForTest = {};
-	fileAttributesInvokerForTest = {};
-	knownFolderPathInvokerForTest = {};
-	reparsePointInvokerForTest = {};
-	directoryScanObserverForTest = {};
-	shortcutRootsForTest.reset();
+	clearShortcutCache();
+	(void)shortcutDiscoveryPool().waitForIdle(5000);
+	{
+		auto& hooks = testHooks();
+		QMutexLocker locker(&hooks.mutex);
+		hooks.propertiesInvoker = {};
+		hooks.driveTypeInvoker = {};
+		hooks.fileAttributesInvoker = {};
+		hooks.knownFolderPathInvoker = {};
+		hooks.reparsePointInvoker = {};
+		hooks.directoryScanObserver = {};
+		hooks.linkReaderObserver = {};
+		hooks.shortcutRoots.reset();
+		hooks.negativeCacheTtl.reset();
+	}
 	clearShortcutCache();
 }
 
 } // namespace test
 #endif
 
-AppActions::AppActions(QObject* parent): QObject(parent) {
+struct AppActions::DiscoveryBridge {
+	std::mutex mutex;
+	QObject* receiver = nullptr;
+	AppActions* owner = nullptr;
+
+	void close() {
+		std::lock_guard lock(this->mutex);
+		this->receiver = nullptr;
+		this->owner = nullptr;
+	}
+};
+
+namespace {
+
+struct DiscoverySnapshot {
+	QString entryId;
+	quint64 requestId = 0;
+	quint64 catalogGeneration = 0;
+	AppActionInfo app;
+	std::optional<QStringList> testShortcutRoots;
+};
+
+} // namespace
+
+AppActions::AppActions(QObject* parent)
+    : QObject(parent)
+    , mDiscoveryBridge(std::make_shared<DiscoveryBridge>())
+    , mCatalogGeneration(currentCatalogGeneration()) {
+	this->mDiscoveryBridge->receiver = new QObject(this);
+	this->mDiscoveryBridge->owner = this;
+	if (auto* app = QCoreApplication::instance()) {
+		QObject::connect(app, &QCoreApplication::aboutToQuit, this, [bridge = this->mDiscoveryBridge]() {
+			bridge->close();
+		});
+	}
+
 	QObject::connect(
 	    DesktopEntryManager::instance(),
 	    &DesktopEntryManager::applicationsChanged,
 	    this,
-	    [this]() {
-		    this->mCache.clear();
-		    clearShortcutCache();
-	    }
+	    [this]() { this->invalidateCatalog(); }
 	);
 }
 
+AppActions::~AppActions() { this->mDiscoveryBridge->close(); }
+
+void AppActions::syncCatalogGeneration() {
+	const auto generation = currentCatalogGeneration();
+	if (generation == this->mCatalogGeneration) return;
+	this->mCatalogGeneration = generation;
+	this->mCache.clear();
+	this->mInFlightDiscoveries.clear();
+	emit this->catalogGenerationChanged();
+}
+
+void AppActions::invalidateCatalog() {
+	this->mCache.clear();
+	this->mInFlightDiscoveries.clear();
+	const auto generation = clearShortcutCache();
+	if (this->mCatalogGeneration != generation) {
+		this->mCatalogGeneration = generation;
+		emit this->catalogGenerationChanged();
+	}
+}
+
+quint64 AppActions::schedulePropertiesDiscovery(const QString& entryId, const AppActionInfo& app) {
+	const auto existing = this->mInFlightDiscoveries.constFind(entryId);
+	if (existing != this->mInFlightDiscoveries.constEnd()
+	    && existing->catalogGeneration == this->mCatalogGeneration
+	    && existing->token == app.token)
+	{
+		return existing->requestId;
+	}
+
+	const auto requestId = nextDiscoveryRequestId();
+	const auto generation = this->mCatalogGeneration;
+	this->mInFlightDiscoveries.insert(entryId, {requestId, generation, app.token});
+
+	auto snapshot = DiscoverySnapshot {
+	    .entryId = entryId,
+	    .requestId = requestId,
+	    .catalogGeneration = generation,
+	    .app = app,
+	    .testShortcutRoots = std::nullopt,
+	};
+#ifdef QS_TEST
+	{
+		auto& hooks = testHooks();
+		QMutexLocker locker(&hooks.mutex);
+		snapshot.testShortcutRoots = hooks.shortcutRoots;
+	}
+#endif
+
+	const auto deliver = [weakBridge = std::weak_ptr(this->mDiscoveryBridge)](DiscoveryResult result) {
+		const auto bridge = weakBridge.lock();
+		if (!bridge) return;
+		std::lock_guard lock(bridge->mutex);
+		if (bridge->receiver == nullptr || bridge->owner == nullptr) return;
+		auto* owner = bridge->owner;
+		QMetaObject::invokeMethod(
+		    bridge->receiver,
+		    [owner, result = std::move(result)]() { owner->handleDiscoveryFinished(result); },
+		    Qt::QueuedConnection
+		);
+	};
+
+	auto run = [snapshot, deliver]() {
+		if (currentCatalogGeneration() != snapshot.catalogGeneration) return;
+		const auto outcome = findShortcut(
+		    snapshot.app, ShortcutLookupMode::LocalOnly, snapshot.testShortcutRoots
+		);
+		if (currentCatalogGeneration() != snapshot.catalogGeneration) return;
+		storeShortcutCacheResult(
+		    snapshot.app.token, ShortcutLookupMode::LocalOnly, snapshot.catalogGeneration, outcome
+		);
+
+		auto resolvedTarget = QString();
+		if (!outcome.path.isEmpty()) {
+			resolvedTarget = existingLocalFilesystemPath(outcome.path);
+		}
+		if (resolvedTarget.isEmpty()) {
+			resolvedTarget = existingLocalFilesystemPath(snapshot.app.target);
+		}
+		if (currentCatalogGeneration() != snapshot.catalogGeneration) return;
+
+		deliver(
+		    DiscoveryResult {
+		        .entryId = snapshot.entryId,
+		        .token = snapshot.app.token,
+		        .requestId = snapshot.requestId,
+		        .catalogGeneration = snapshot.catalogGeneration,
+		        .canOpenProperties = !resolvedTarget.isEmpty(),
+		        .evicted = false,
+		    }
+		);
+	};
+
+	auto onDropped = [snapshot, deliver]() {
+		if (currentCatalogGeneration() != snapshot.catalogGeneration) return;
+		deliver(
+		    DiscoveryResult {
+		        .entryId = snapshot.entryId,
+		        .token = snapshot.app.token,
+		        .requestId = snapshot.requestId,
+		        .catalogGeneration = snapshot.catalogGeneration,
+		        .canOpenProperties = false,
+		        .evicted = true,
+		    }
+		);
+	};
+
+	try {
+		shortcutDiscoveryPool().submit(
+		    ShortcutDiscoveryTask {
+		        .catalogGeneration = generation,
+		        .run = std::move(run),
+		        .onDropped = std::move(onDropped),
+		    }
+		);
+	} catch (const std::system_error&) {
+		this->mInFlightDiscoveries.remove(entryId);
+		return 0;
+	}
+
+	return requestId;
+}
+
+void AppActions::handleDiscoveryFinished(const DiscoveryResult& result) {
+	this->syncCatalogGeneration();
+	if (result.catalogGeneration != this->mCatalogGeneration) return;
+
+	const auto it = this->mInFlightDiscoveries.find(result.entryId);
+	if (it == this->mInFlightDiscoveries.end() || it->requestId != result.requestId
+	    || it->catalogGeneration != result.catalogGeneration || it->token != result.token)
+	{
+		return;
+	}
+	this->mInFlightDiscoveries.erase(it);
+
+	const auto app = this->details(result.entryId);
+	if (app.token != result.token || app.packaged) return;
+
+	const auto infoMap = makeInfoMap(
+	    app,
+	    result.evicted ? false : result.canOpenProperties,
+	    false,
+	    result.requestId,
+	    result.catalogGeneration
+	);
+	emit this->appInfoUpdated(result.entryId, result.requestId, result.catalogGeneration, infoMap);
+}
+
 AppActionInfo AppActions::details(const QString& entryId) {
+	this->syncCatalogGeneration();
 	auto id = entryId.toLower();
 	auto token = WindowsDesktopEntryBackend::parsingNameForId(id);
 	if (token.isEmpty()) return AppActionInfo();
@@ -1046,17 +1664,38 @@ AppActionInfo AppActions::details(const QString& entryId) {
 }
 
 QVariantMap AppActions::info(const QString& entryId) {
-	auto app = this->details(entryId);
-	const auto canOpenProperties = !app.packaged && !resolvePropertiesTarget(app).isEmpty();
+	this->syncCatalogGeneration();
+	const auto id = entryId.toLower();
+	const auto app = this->details(id);
+	const auto generation = this->mCatalogGeneration;
 
-	return {
-	    {QStringLiteral("packaged"), app.packaged},
-	    {QStringLiteral("canRunAsAdmin"), app.canRunAsAdmin},
-	    {QStringLiteral("canOpenLocation"), app.canOpenLocation},
-	    {QStringLiteral("canOpenProperties"), canOpenProperties},
-	    {QStringLiteral("canUninstall"), app.canUninstall},
-	    {QStringLiteral("packageFamilyName"), app.packageFamilyName},
-	};
+	if (app.token.isEmpty() || app.packaged) {
+		return makeInfoMap(app, false, false, 0, generation);
+	}
+
+	// Fast path: catalog already supplied a validated local shortcut identity.
+	if (!existingLocalFilesystemPath(app.shortcutPath).isEmpty()) {
+		return makeInfoMap(app, true, false, 0, generation);
+	}
+
+	// Fast path: generation-scoped shortcut cache hit (positive or negative).
+	const auto cached = lookupCachedShortcut(app, ShortcutLookupMode::LocalOnly);
+	this->syncCatalogGeneration();
+	if (cached.generation == this->mCatalogGeneration) {
+		if (cached.status == CacheLookupStatus::HitPositive) {
+			return makeInfoMap(app, true, false, 0, this->mCatalogGeneration);
+		}
+		if (cached.status == CacheLookupStatus::HitNegative) {
+			const auto canOpenProperties = !existingLocalFilesystemPath(app.target).isEmpty();
+			return makeInfoMap(app, canOpenProperties, false, 0, this->mCatalogGeneration);
+		}
+	}
+
+	// Cache miss: never block the GUI thread scanning Start Menu roots or parsing
+	// COM shortcuts. Return immediately in a loading/disabled Properties state and
+	// publish the resolved result via appInfoUpdated when the worker completes.
+	const auto requestId = this->schedulePropertiesDiscovery(id, app);
+	return makeInfoMap(app, false, requestId != 0, requestId, this->mCatalogGeneration);
 }
 
 void AppActions::setLastError(const QString& error) {
