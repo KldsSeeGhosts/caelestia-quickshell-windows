@@ -20,14 +20,16 @@ enum class Edge : quint8 { Left, Right, Top, Bottom };
 // only picks the side. `precise` (smart_split) picks the nearest of four edges.
 [[nodiscard]] Edge dropSide(const QRect& target, const QPoint& cursor, bool precise);
 
-// The depth of each edge band of `box`: 25% of the box on its axis, at most
-// `cap` pixels. insertSide() and the cached plan zone both use these, so a
-// hit test and the zone a plan claims always agree.
+// The depth of each edge band of `box`: 25% of the box on its axis, at least
+// `minimum` pixels where that still leaves the centre. Tiny tiles cap the
+// minimum at one third of the axis; an axis too short for opposing bands and a
+// centre has no insert bands at all. insertSide() and the cached plan zone both
+// use these, so a hit test and the zone a plan claims always agree.
 struct InsertBands {
 	int across;
 	int down;
 };
-[[nodiscard]] InsertBands insertBands(const QRect& box, int cap);
+[[nodiscard]] InsertBands insertBands(const QRect& box, int minimum);
 
 // How far hysteresis reaches into a band `size` deep. Capped at half the band
 // so it neither swallows a small band whole nor holds an insert past the

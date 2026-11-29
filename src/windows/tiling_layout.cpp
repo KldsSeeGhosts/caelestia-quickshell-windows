@@ -62,11 +62,13 @@ Edge dropSide(const QRect& target, const QPoint& cursor, bool precise) {
 	return dx < 0 ? Edge::Left : Edge::Right;
 }
 
-InsertBands insertBands(const QRect& box, int cap) {
-	return {
-	    qMax(1, qMin(box.width() / 4, cap)),
-	    qMax(1, qMin(box.height() / 4, cap)),
+InsertBands insertBands(const QRect& box, int minimum) {
+	auto depth = [minimum](int axis) {
+		const auto cap = axis / 3;
+		if (cap <= 0) return 0;
+		return qMax(1, qMin(qMax(axis / 4, minimum), cap));
 	};
+	return {depth(box.width()), depth(box.height())};
 }
 
 std::optional<Edge> insertSide(
@@ -95,6 +97,7 @@ std::optional<Edge> insertSide(
 		std::optional<Edge> best;
 		auto bestScore = 2.0;
 		for (const auto& band: bands) {
+			if (band.size <= 0) continue;
 			auto inset = margined ? bandInset(band.size, hysteresis) : 0;
 			if (band.depth >= band.size - inset) continue;
 			auto score = static_cast<double>(band.depth) / band.size;
@@ -111,16 +114,18 @@ std::optional<Edge> insertSide(
 			return deepest(true);
 		} else {
 			const auto& kept = bands.at(static_cast<std::size_t>(**previous));
-			auto inset = bandInset(kept.size, hysteresis);
-			auto keep = kept.depth < kept.size + inset;
-			for (const auto& band: bands) {
-				if (band.edge == kept.edge) continue;
-				auto margin = bandInset(band.size, hysteresis);
-				if (band.depth + margin >= band.size) continue;
-				auto score = static_cast<double>(band.depth + margin) / band.size;
-				if (score < static_cast<double>(kept.depth) / kept.size) keep = false;
+			if (kept.size > 0) {
+				auto inset = bandInset(kept.size, hysteresis);
+				auto keep = kept.depth < kept.size + inset;
+				for (const auto& band: bands) {
+					if (band.edge == kept.edge || band.size <= 0) continue;
+					auto margin = bandInset(band.size, hysteresis);
+					if (band.depth + margin >= band.size) continue;
+					auto score = static_cast<double>(band.depth + margin) / band.size;
+					if (score < static_cast<double>(kept.depth) / kept.size) keep = false;
+				}
+				if (keep) return kept.edge;
 			}
-			if (keep) return kept.edge;
 		}
 	}
 
@@ -503,13 +508,20 @@ LayoutEngine::Id MasterLayout::firstInStack() const {
 	return index == -1 ? 0 : this->entries[index].id;
 }
 
-void MasterLayout::insert(Id id, Id target, const QPoint* /*cursor*/, std::optional<Edge> /*side*/) {
+void MasterLayout::insert(Id id, Id target, const QPoint* /*cursor*/, std::optional<Edge> side) {
 	if (this->contains(id)) return;
 
 	auto entry = Entry {.id = id, .weight = 1.0, .box = QRect()};
 
 	if (this->entries.isEmpty()) {
 		this->entries.append(entry);
+		return;
+	}
+
+	const auto targetIndex = this->indexOf(target);
+	if (side && targetIndex != -1) {
+		const auto before = *side == Edge::Left || *side == Edge::Top;
+		this->entries.insert(targetIndex + (before ? 0 : 1), entry);
 		return;
 	}
 
@@ -1143,14 +1155,31 @@ void ScrollingLayout::insertColumn(qsizetype index, const Window& window, double
 	this->columns.insert(qBound(qsizetype(0), index, this->columns.length()), column);
 }
 
-void ScrollingLayout::insert(Id id, Id target, const QPoint* /*cursor*/, std::optional<Edge> /*side*/) {
+void ScrollingLayout::insert(Id id, Id target, const QPoint* /*cursor*/, std::optional<Edge> side) {
 	if (this->contains(id)) return;
 
-	auto anchor = this->find(target).column;
-	if (anchor == -1) anchor = this->activeColumn();
-	auto index = anchor == -1 ? this->columns.length() : anchor + 1;
+	auto inserted = false;
+	if (side) {
+		const auto at = this->find(target);
+		if (at.column != -1) {
+			auto window = Window {.id = id, .weight = 1.0};
+			if (isVerticalEdge(*side)) {
+				const auto index = at.column + (*side == Edge::Right ? 1 : 0);
+				this->insertColumn(index, window, this->defaultWidth);
+			} else {
+				auto& column = this->columns[at.column];
+				column.windows.insert(at.row + (*side == Edge::Bottom ? 1 : 0), window);
+			}
+			inserted = true;
+		}
+	}
 
-	this->insertColumn(index, Window {.id = id, .weight = 1.0}, this->defaultWidth);
+	if (!inserted) {
+		auto anchor = this->find(target).column;
+		if (anchor == -1) anchor = this->activeColumn();
+		auto index = anchor == -1 ? this->columns.length() : anchor + 1;
+		this->insertColumn(index, Window {.id = id, .weight = 1.0}, this->defaultWidth);
+	}
 
 	if (this->activeColumn() == -1) {
 		this->activeId = id;
