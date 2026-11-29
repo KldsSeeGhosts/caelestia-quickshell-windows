@@ -33,9 +33,6 @@ std::atomic<UINT> gMessageBase = 0;                          // NOLINT
 std::atomic<DWORD> gThreadId = 0;                            // NOLINT
 std::atomic<bool> gStopRequested = false;                    // NOLINT
 std::atomic<bool> gFailed = false;                           // NOLINT
-// Compatibility mirror for tests and for the brief period before the keyboard
-// hook thread starts. The running hook reads the sequenced publication below.
-std::atomic<bool> gForegroundBlocked = false; // NOLINT
 std::atomic<bool> gSuppressLoneSuperTap = false; // NOLINT
 std::atomic<bool (*)()> gEscapeFilter = nullptr; // NOLINT
 std::atomic<void (*)()> gSuperPressed = nullptr; // NOLINT
@@ -74,6 +71,9 @@ struct WinKey {
 	// The hook swallowed this down, so its repeat and release belong to the
 	// hook as well. A down that passed through must pass its release too.
 	bool consumed = false;
+	// This down bypassed routing. A change of foreground cannot turn its
+	// repeat, chord or release into a hook-owned gesture.
+	bool bypassed = false;
 	DWORD lastTime = 0;
 };
 std::array<WinKey, 2> gWin {}; // NOLINT
@@ -97,6 +97,7 @@ bool gPhysicalSwallowed[256] = {};       // NOLINT
 // snapshot and its observer subscription are both taken there, so a release
 // cannot slip between them.
 constexpr UINT WM_QS_ARM_OBSERVER = WM_APP + 0x40;
+constexpr UINT WM_QS_REFRESH_FOREGROUND = WM_APP + 0x41;
 constexpr DWORD HOOK_START_TIMEOUT_MS = 5000;
 constexpr DWORD HOOK_STOP_TIMEOUT_MS = 250;
 constexpr DWORD OBSERVER_TIMEOUT_MS = 250;
@@ -113,59 +114,107 @@ struct InputObserverRequest {
 };
 std::atomic<std::shared_ptr<InputObserverRequest>> gObserverRequest; // NOLINT
 
-struct ForegroundIntegritySnapshot {
+enum class ForegroundIntegrity { Unknown, KnownAllowed, KnownBlocked };
+
+struct ForegroundIdentity {
 	HWND hwnd = nullptr;
-	bool blocked = false;
-	bool valid = false;
+	DWORD pid = 0;
+	DWORD tid = 0;
+
+	bool operator==(const ForegroundIdentity&) const = default;
 };
 
-// A sequence lock around the two foreground fields. The worker publishes both
-// as one consistent state with three always-lock-free atomics, while the
-// low-level hook never takes a mutex or waits on the worker's message loop.
+ForegroundIdentity identifyForeground(HWND hwnd) {
+	if (hwnd == nullptr) return {};
+	DWORD pid = 0;
+	const auto tid = GetWindowThreadProcessId(hwnd, &pid);
+	return {.hwnd = hwnd, .pid = pid, .tid = tid};
+}
+
+struct ForegroundValidation {
+	ForegroundIdentity window;
+	ForegroundIntegrity integrity = ForegroundIntegrity::Unknown;
+	// Keep the process object alive while a reader uses the entry. Windows
+	// cannot recycle its PID as long as there is an open handle to the object.
+	std::shared_ptr<void> process;
+};
+
+// The integrity worker is the sole writer. It prepares the back slot and
+// publishes it only when complete. Readers pin the active slot without
+// waiting; process handles are acquired and released on the worker, not here.
 class ForegroundIntegrityPublication {
 public:
-	void publish(HWND hwnd, bool blocked) { this->publish(hwnd, blocked, [] {}); }
+	static constexpr size_t CAPACITY = 8;
 
-	void publish(HWND hwnd, bool blocked, auto midway) {
-		this->sequence.fetch_add(1); // odd: a write is in progress
-		this->blockedValue.store(blocked);
-		midway();
-		this->hwndValue.store(hwnd);
-		this->sequence.fetch_add(1); // even: the pair is consistent again
+	void publish(uint64_t epoch, ForegroundValidation validation = {}) {
+		auto active = this->active.load();
+		auto& previous = this->buffers[active];
+		auto& back = this->buffers[1 - active];
+		AcquireSRWLockExclusive(&back.lock);
+		back.epoch = epoch;
+		back.entries = {};
+		if (validation.window.pid != 0) {
+			back.entries[0] = std::move(validation);
+			if (previous.epoch == epoch) {
+				size_t next = 1;
+				const auto& current = back.entries[0].window;
+				for (const auto& entry: previous.entries) {
+					if (next == CAPACITY || entry.window.pid == 0) break;
+					if (entry.window.pid == current.pid || entry.window.hwnd == current.hwnd)
+						continue;
+					back.entries[next++] = entry;
+				}
+			}
+		}
+		ReleaseSRWLockExclusive(&back.lock);
+		this->active.store(1 - active);
 	}
 
-	[[nodiscard]] ForegroundIntegritySnapshot load() const {
-		for (auto attempt = 0; attempt < 3; ++attempt) {
-			auto before = this->sequence.load();
-			if ((before & 1) != 0) continue;
-			auto snapshot = ForegroundIntegritySnapshot {
-				.hwnd = this->hwndValue.load(),
-				.blocked = this->blockedValue.load(),
-				.valid = true,
-			};
-			if (before == this->sequence.load()) return snapshot;
+	[[nodiscard]] ForegroundIntegrity lookup(ForegroundIdentity window, uint64_t epoch) {
+		for (int attempt = 0; attempt < 2; ++attempt) {
+			auto active = this->active.load();
+			auto& slot = this->buffers[active];
+			if (!TryAcquireSRWLockShared(&slot.lock)) continue;
+			if (this->active.load() != active) {
+				ReleaseSRWLockShared(&slot.lock);
+				continue;
+			}
+			auto integrity = ForegroundIntegrity::Unknown;
+			if (slot.epoch == epoch) {
+				for (const auto& entry: slot.entries) {
+					if (entry.window.pid == 0) break;
+					if (entry.window.pid != window.pid) continue;
+					if (entry.process != nullptr) {
+						// No OpenProcess or token query here. A zero timeout
+						// observes exit without waiting for the process.
+						if (WaitForSingleObject(entry.process.get(), 0) == WAIT_TIMEOUT)
+							integrity = entry.integrity;
+					} else if (entry.window == window) {
+						// An inaccessible process can only publish a denial,
+						// and only for the window the worker actually sampled.
+						integrity = ForegroundIntegrity::KnownBlocked;
+					}
+					break;
+				}
+			}
+			ReleaseSRWLockShared(&slot.lock);
+			return integrity;
 		}
-		return {};
+		return ForegroundIntegrity::Unknown;
 	}
 
 private:
-	std::atomic<uint32_t> sequence = 0;
-	std::atomic<HWND> hwndValue = nullptr;
-	std::atomic<bool> blockedValue = false;
+	struct Slot {
+		SRWLOCK lock = SRWLOCK_INIT;
+		uint64_t epoch = 0;
+		std::array<ForegroundValidation, CAPACITY> entries;
+	};
+	std::array<Slot, 2> buffers {};
+	std::atomic<unsigned int> active = 0;
 };
 
-static_assert(std::atomic<uint32_t>::is_always_lock_free);
-static_assert(std::atomic<HWND>::is_always_lock_free);
-static_assert(std::atomic<bool>::is_always_lock_free);
-
 ForegroundIntegrityPublication gForegroundIntegrity; // NOLINT
-
-void publishForegroundIntegrity(HWND hwnd, bool blocked) {
-	gForegroundIntegrity.publish(hwnd, blocked);
-	// Keep the fallback state coherent for callers before the hook thread is
-	// up. These mirrors are never used together by the hook callback.
-	gForegroundBlocked.store(blocked);
-}
+std::atomic<uint64_t> gForegroundEpoch = 1; // NOLINT
 
 std::thread* gForegroundThread = nullptr;                // NOLINT
 std::atomic<DWORD> gForegroundThreadId = 0;              // NOLINT
@@ -676,33 +725,19 @@ struct HookwatchCallbackRegistration {
 
 const HookwatchCallbackRegistration gHookwatchCallbackRegistration; // NOLINT
 
-bool foregroundIntegrityBlocked(HWND foreground) {
-	if (foreground == nullptr) return false;
-	auto state = gForegroundIntegrity.load();
-	if (state.valid && state.hwnd == foreground) return state.blocked;
-
-	// A foreground change can reach input before the worker's WinEvent callback.
-	// Unknown foreign windows fail closed; our own windows cannot be elevated
-	// relative to this process and fail open.
-	DWORD pid = 0;
-	GetWindowThreadProcessId(foreground, &pid);
-	return pid != GetCurrentProcessId();
-}
-
-bool foregroundIsBlocked() {
-	// Tests and callers before the hook thread starts historically use the
-	// mirror. Once the hook runs, read one consistent worker publication.
-	if (gThreadId.load() == 0) return gForegroundBlocked.load();
-	return foregroundIntegrityBlocked(GetForegroundWindow());
+ForegroundIntegrity foregroundIntegrity() {
+	const auto epoch = gForegroundEpoch.load();
+	const auto window = identifyForeground(GetForegroundWindow());
+	if (window.pid == 0 || window.tid == 0) return ForegroundIntegrity::Unknown;
+	// The hook only receives input on its own desktop. On that desktop an
+	// in-process window does not need a separate integrity check.
+	const auto integrity = window.pid == GetCurrentProcessId() ? ForegroundIntegrity::KnownAllowed
+	                                                          : gForegroundIntegrity.lookup(window, epoch);
+	return epoch == gForegroundEpoch.load() ? integrity : ForegroundIntegrity::Unknown;
 }
 
 bool foregroundAllowsReplay() {
-	// A null foreground is unknown, including during desktop transitions.
-#ifdef QS_TEST
-	if (gThreadId.load() == 0) return !gForegroundBlocked.load();
-#endif
-	auto* foreground = GetForegroundWindow();
-	return foreground != nullptr && !foregroundIntegrityBlocked(foreground);
+	return foregroundIntegrity() == ForegroundIntegrity::KnownAllowed;
 }
 
 // Signalled once the hook is installed (or failed), and once the thread has
@@ -811,6 +846,7 @@ INPUT replayInput(const KBDLLHOOKSTRUCT* info) {
 }
 
 void injectMask() {
+	if (!foregroundAllowsReplay()) return;
 	std::array<INPUT, 2> inputs {
 	    keyInput(KeyboardHook::MASK_KEY, false),
 	    keyInput(KeyboardHook::MASK_KEY, true),
@@ -880,13 +916,19 @@ bool hasTrigger(const HookSnapshot& snapshot, HookTrigger::Kind kind, uint8_t lo
 	return false;
 }
 
-void cancelWin(const HookSnapshot* snapshot) {
+void cancelWin(const HookSnapshot* snapshot, bool releaseReplayed = true) {
 	for (size_t i = 0; i < gWin.size(); i++) {
-		if (gWin[i].forwarded) {
-			auto input = chordInput(i == 0 ? VK_LWIN : VK_RWIN, true);
+		const auto vk = i == 0 ? VK_LWIN : VK_RWIN;
+		auto& key = gWin[i];
+		if (releaseReplayed && key.forwarded) {
+			auto input = chordInput(vk, true);
 			if (foregroundAllowsReplay()) SendInput(1, &input, sizeof(INPUT));
 		}
-		gWin[i] = {};
+		if (key.consumed) {
+			gPhysicalSwallowed[vk] = false;
+			gPhysicalDown[vk].store(false, std::memory_order_release);
+		}
+		key = {};
 	}
 	gWinDown.store(false);
 	updateWinLeaseTimer();
@@ -899,15 +941,18 @@ void cancelWin(const HookSnapshot* snapshot) {
 	gSuperChordConsumed = false;
 }
 
-void expireWin(DWORD now) {
-	auto snapshot = gSnapshot.load(std::memory_order_acquire);
-	if (snapshot == nullptr) return;
-	for (const auto& key: gWin) {
-		if (key.down && now - key.lastTime >= WIN_LEASE_MS) {
-			cancelWin(snapshot.get());
-			break;
-		}
+bool expireWin(DWORD now) {
+	for (size_t i = 0; i < gWin.size(); ++i) {
+		const auto& key = gWin[i];
+		if (!key.down || now - key.lastTime < WIN_LEASE_MS) continue;
+		// The lease recovers missing releases. A native down Windows still
+		// reports is not missing and must remain outside routing.
+		if (!key.consumed && isDown(i == 0 ? VK_LWIN : VK_RWIN)) continue;
+		auto snapshot = gSnapshot.load(std::memory_order_acquire);
+		cancelWin(snapshot.get());
+		return true;
 	}
+	return false;
 }
 
 std::vector<uint8_t> physicalKeys() {
@@ -926,12 +971,22 @@ std::vector<uint8_t> physicalKeys() {
 
 // The hook starts after a registered chord's keys may already be down, so seed
 // its physical view from Windows once. A later rearm reconciles instead.
-void seedPhysicalState() {
+void seedPhysicalState(DWORD now) {
 	for (int vk = 0x08; vk <= 0xFE; ++vk) {
 		if (vk == KeyboardHook::MASK_KEY) continue;
 		gPhysicalDown[vk].store((GetAsyncKeyState(vk) & 0x8000) != 0, std::memory_order_release);
 		gPhysicalSwallowed[vk] = false;
 	}
+	// If Windows already has a Win-down at install/rearm, we did not own
+	// it. Don't take its chords or its release under the new hook.
+	for (size_t i = 0; i < gWin.size(); ++i) {
+		const auto vk = i == 0 ? VK_LWIN : VK_RWIN;
+		if (gPhysicalDown[vk].load(std::memory_order_acquire)) {
+			gWin[i] = {.down = true, .bypassed = true, .lastTime = now};
+		}
+	}
+	gWinDown.store(gWin[0].down || gWin[1].down);
+	updateWinLeaseTimer();
 }
 
 // A release can be lost to another hook or an input-desktop change. A key the
@@ -947,14 +1002,13 @@ void reconcilePhysicalState() {
 	}
 }
 
-// Lock screen, UAC and switch user move the input to another desktop and take
-// every hold with them without a release. Drop all local state, releasing any
-// injected key still logically down, then let the observer cancel its wait.
-void resetPhysicalState() {
+// Cancel local ownership. On the same desktop, close any native chord the
+// hook had already replayed; on a desktop switch, never inject into the new one.
+void resetPhysicalState(bool releaseReplayed = true) {
 	auto snapshot = gSnapshot.load(std::memory_order_acquire);
 	// Routing may already have been removed by unregisterAll. Physical input
 	// ownership still has to be closed, including forwarded Win-downs.
-	cancelWin(snapshot.get());
+	cancelWin(snapshot.get(), releaseReplayed);
 
 	gWin = {};
 	gWinDown.store(false);
@@ -970,7 +1024,7 @@ void resetPhysicalState() {
 	for (size_t vk = 0; vk < std::size(gReplayed); vk++) {
 		if (!gReplayed[vk]) continue;
 		auto input = chordInput(static_cast<uint8_t>(vk), true);
-		if (foregroundAllowsReplay()) SendInput(1, &input, sizeof(INPUT));
+		if (releaseReplayed && foregroundAllowsReplay()) SendInput(1, &input, sizeof(INPUT));
 		gReplayed[vk] = false;
 	}
 
@@ -1017,7 +1071,10 @@ void CALLBACK inputDesktopChanged(
 
 	const bool trace = input_timing::enabled();
 	const uint64_t startNs = trace ? input_timing::nowNs() : 0ULL;
-	resetPhysicalState();
+	gForegroundEpoch.fetch_add(1);
+	resetPhysicalState(false);
+	if (const auto worker = gForegroundThreadId.load(); worker != 0)
+		PostThreadMessageW(worker, WM_QS_REFRESH_FOREGROUND, 0, 0);
 	notifyInputReset();
 	if (trace) {
 		input_timing::record(
@@ -1064,29 +1121,57 @@ LRESULT forwardWin(const KBDLLHOOKSTRUCT* info, bool mask) {
 	return 1;
 }
 
-LRESULT onWin(
+uint32_t winIntegrityReason(ForegroundIntegrity integrity) {
+	switch (integrity) {
+	case ForegroundIntegrity::Unknown: return input_timing::FlagWinUnknownForeground;
+	case ForegroundIntegrity::KnownBlocked: return input_timing::FlagWinIntegrityRefusal;
+	case ForegroundIntegrity::KnownAllowed: return 0;
+	}
+	return 0;
+}
+
+struct WinDecision {
+	bool swallow = false;
+	uint32_t reasons = 0;
+};
+
+WinDecision onWin(
     const HookSnapshot& snapshot,
     const KBDLLHOOKSTRUCT* info,
     bool up,
-    bool taskbarMaskedRelease = false
+    ForegroundIntegrity integrity,
+    bool taskbarMaskedRelease
 ) {
-	auto blocked = foregroundIsBlocked();
 	auto index = info->vkCode == VK_LWIN ? 0 : 1;
 	auto& key = gWin[index];
 	auto& other = gWin[1 - index];
+	auto reasons = winIntegrityReason(integrity);
+	const auto allowed = integrity == ForegroundIntegrity::KnownAllowed;
 	if (!up) {
 		// As with ordinary held binds, a new press after a typematic-sized
-		// gap recovers from a release hidden by another hook/input desktop.
-		if (key.down && info->time - key.lastTime > STALE_REPEAT_MS) cancelWin(&snapshot);
-		if (key.down) {
-			key.lastTime = info->time;
-			// A repeat of a down this hook owns stays owned; one Windows saw
-			// passes through like the down did.
-			return key.consumed ? 1 : 0;
+		// gap can recover an unseen release, unless Windows still sees the
+		// forwarded down. Never switch ownership of its typematic repeats.
+		const auto systemDown = isDown(static_cast<int>(info->vkCode));
+		if (key.down && !systemDown && info->time - key.lastTime > STALE_REPEAT_MS) {
+			cancelWin(&snapshot);
+			reasons |= input_timing::FlagWinOwnershipLost;
 		}
-		// Preserve the existing UIPI boundary. A sequence whose down passed
-		// through is never claimed retrospectively on its release.
-		if (blocked || isDown(static_cast<int>(info->vkCode))) return 0;
+		if (key.down) {
+			if (!allowed && gTapCandidate == ModSuper) {
+				gTapCandidate = 0;
+				reasons |= input_timing::FlagWinOwnershipLost;
+			}
+			key.lastTime = info->time;
+			return {.swallow = key.consumed, .reasons = reasons};
+		}
+		// A new gesture without a validated foreground passes through. Even
+		// if validation arrives before key-up, don't claim this sequence.
+		if (!allowed || systemDown || other.bypassed) {
+			gTapCandidate = 0;
+			key = {.down = true, .bypassed = true, .lastTime = info->time};
+			gWinDown.store(true);
+			return {.reasons = reasons | (systemDown ? input_timing::FlagWinOwnershipLost : 0u)};
+		}
 		auto ownsSuper = !snapshot.masks.empty();
 		for (const auto& trigger: snapshot.triggers) {
 			ownsSuper |= trigger.combo.lone == ModSuper || (trigger.combo.mods & ModSuper) != 0;
@@ -1115,45 +1200,49 @@ LRESULT onWin(
 				gHoldActive |= ModSuper;
 				postAll(snapshot, HookTrigger::Hold, ModSuper, HookPressed);
 			}
-			return 1;
+			return {.swallow = true, .reasons = reasons};
 		}
-		return 0;
+		return {.reasons = reasons};
 	}
-	if (!key.down) return taskbarMaskedRelease && injectMaskedRelease(info) ? 1 : 0;
+	if (!key.down) return {.reasons = reasons | input_timing::FlagWinOwnershipLost};
 	auto forwarded = key.forwarded;
 	auto consumed = key.consumed;
+	auto bypassed = key.bypassed;
 	auto chordConsumed = gSuperChordConsumed;
 	key = {};
 	gWinDown.store(other.down);
-	// Decide how Windows gets the release before posting our own notifications.
-	// If the foreground changed, pass the original release through instead.
-	auto swallow = false;
-	if (taskbarMaskedRelease && (forwarded || !consumed)) {
+	// If the down never reached Windows, its up belongs to the hook even if
+	// focus changed. Otherwise Windows must receive the up. Only native
+	// chords explicitly replayed or masked by this hook can replace it.
+	auto swallow = consumed && !forwarded;
+	if (allowed && !bypassed && taskbarMaskedRelease && (forwarded || !consumed)) {
 		swallow = injectMaskedRelease(info);
-	} else if (forwarded && chordConsumed && !other.down) {
+	} else if (allowed && forwarded && chordConsumed && !other.down) {
 		swallow = injectMaskedRelease(info);
-	} else if (forwarded) {
+	} else if (allowed && forwarded) {
 		// Queue after any pending replay of the Win-down.
 		auto input = replayInput(info);
 		swallow = foregroundAllowsReplay() && SendInput(1, &input, sizeof(INPUT)) == 1;
-	} else {
-		swallow = consumed && foregroundAllowsReplay();
 	}
 	if (!other.down) {
 		if ((gHoldActive & ModSuper) != 0) {
 			gHoldActive &= ~ModSuper;
 			postAll(snapshot, HookTrigger::Hold, ModSuper, HookReleased);
 		}
-		if (gTapCandidate == ModSuper && !gSuppressLoneSuperTap.load() && foregroundAllowsReplay()
+		if (consumed && !forwarded && gTapCandidate == ModSuper && !gSuppressLoneSuperTap.load()
 		    && info->time - gTapStart <= snapshot.tapTimeoutMs)
 		{
-			postAll(snapshot, HookTrigger::Tap, ModSuper, HookTapped);
+			// Check again at dispatch. A cache miss is not permission to
+			// deliver a shell action, and never causes a bare tap replay.
+			if (allowed) reasons |= winIntegrityReason(foregroundIntegrity());
+			if (reasons == 0) postAll(snapshot, HookTrigger::Tap, ModSuper, HookTapped);
+			else reasons |= input_timing::FlagWinOwnershipLost;
 		}
 		gTapCandidate = 0;
 		gSuppressLoneSuperTap.store(false);
 		gSuperChordConsumed = false;
 	}
-	return swallow ? 1 : 0;
+	return {.swallow = swallow, .reasons = reasons};
 }
 
 DWORD integrityLevel(HANDLE token) {
@@ -1181,44 +1270,60 @@ DWORD ownIntegrityLevel() {
 	return level;
 }
 
-bool isHiddenFromUs(HWND hwnd) {
-	if (hwnd == nullptr) return false;
-
-	DWORD pid = 0;
-	GetWindowThreadProcessId(hwnd, &pid);
-	if (pid == 0) return true;
-	if (pid == GetCurrentProcessId()) return false;
-
-	auto* process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-	if (process == nullptr) return true;
-
-	auto hidden = true;
+ForegroundValidation validateForeground(ForegroundIdentity window) {
+	auto validation = ForegroundValidation {
+	    .window = window,
+	    .integrity = ForegroundIntegrity::KnownBlocked,
+	};
+	auto* process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, window.pid);
+	if (process == nullptr) return validation;
+	validation.process = std::shared_ptr<void>(process, [](HANDLE handle) { CloseHandle(handle); });
 	HANDLE token = nullptr;
 	if (OpenProcessToken(process, TOKEN_QUERY, &token)) {
 		auto level = integrityLevel(token);
-		hidden = level == 0 || level > ownIntegrityLevel();
+		if (level != 0 && level <= ownIntegrityLevel()) {
+			validation.integrity = ForegroundIntegrity::KnownAllowed;
+		}
 		CloseHandle(token);
 	}
+	return validation;
+}
 
-	CloseHandle(process);
-	return hidden;
+bool isHiddenFromUs(HWND hwnd) {
+	const auto window = identifyForeground(hwnd);
+	if (window.pid == 0 || window.tid == 0) return true;
+	if (window.pid == GetCurrentProcessId()) return false;
+	const auto validation = validateForeground(window);
+	return validation.integrity != ForegroundIntegrity::KnownAllowed
+	    || WaitForSingleObject(validation.process.get(), 0) != WAIT_TIMEOUT
+	    || identifyForeground(hwnd) != window;
 }
 
 void checkForeground(HWND hwnd) {
-	publishForegroundIntegrity(hwnd, isHiddenFromUs(hwnd));
+	const auto epoch = gForegroundEpoch.load();
+	const auto window = identifyForeground(hwnd);
+	if (window.pid == 0 || window.tid == 0 || window.pid == GetCurrentProcessId()
+	    || inputDesktopIsForeign())
+		return;
+	auto validation = validateForeground(window);
+	if (identifyForeground(hwnd) == window && epoch == gForegroundEpoch.load()) {
+		gForegroundIntegrity.publish(epoch, std::move(validation));
+	}
 }
 
 void CALLBACK foregroundChanged(
     HWINEVENTHOOK /*hook*/,
     DWORD /*event*/,
-	HWND /*hwnd*/,
+    HWND hwnd,
     LONG idObject,
     LONG /*idChild*/,
     DWORD /*thread*/,
     DWORD /*time*/
 ) {
 	if (idObject != OBJID_WINDOW) return;
-	checkForeground(GetForegroundWindow());
+	// Validate the window from the event, even if another window has already
+	// taken focus. The hook looks up the current window independently.
+	checkForeground(hwnd);
 }
 
 void runForegroundIntegrityWorker(auto createQueue) {
@@ -1252,13 +1357,19 @@ void runForegroundIntegrityWorker(auto createQueue) {
 	while (foregroundHook != nullptr && !gForegroundStopRequested.load()
 	       && GetMessageW(&msg, nullptr, 0, 0) > 0)
 	{
+		if (msg.message == WM_QS_REFRESH_FOREGROUND) {
+			checkForeground(GetForegroundWindow());
+			continue;
+		}
 		TranslateMessage(&msg);
 		DispatchMessageW(&msg);
 	}
 
 	gForegroundRunning.store(false);
 	if (foregroundHook != nullptr) UnhookWinEvent(foregroundHook);
-	publishForegroundIntegrity(nullptr, false);
+	const auto epoch = gForegroundEpoch.fetch_add(1) + 1;
+	gForegroundIntegrity.publish(epoch);
+	gForegroundIntegrity.publish(epoch); // Drop process handles from both slots.
 	gForegroundThreadId.store(0);
 	if (auto exited = gForegroundExitEvent.load(); exited != nullptr) SetEvent(exited);
 }
@@ -1315,10 +1426,7 @@ bool startForegroundIntegrityWorker() {
 }
 
 void stopForegroundIntegrityWorker(DWORD timeout) {
-	if (gForegroundThread == nullptr) {
-		publishForegroundIntegrity(nullptr, false);
-		return;
-	}
+	if (gForegroundThread == nullptr) return;
 	gForegroundStopRequested.store(true);
 	if (auto threadId = gForegroundThreadId.load(); threadId != 0) {
 		PostThreadMessageW(threadId, WM_QUIT, 0, 0);
@@ -1522,10 +1630,12 @@ LRESULT CALLBACK hookProc(int code, WPARAM wParam, LPARAM lParam) {
 	auto up = (info->flags & LLKHF_UP) != 0;
 	auto snapshot = gSnapshot.load(std::memory_order_acquire);
 	auto& routing = snapshot != nullptr ? *snapshot : gNoRouting;
-	auto blocked = foregroundIsBlocked();
+	auto integrity = foregroundIntegrity();
+	auto blocked = integrity != ForegroundIntegrity::KnownAllowed || gWin[0].bypassed || gWin[1].bypassed;
 	auto swallow = 0;
+	uint32_t winReasons = 0;
 	TaskbarShortcutDecision taskbar;
-	if (taskbarShortcutFilterEnabled()) {
+	if (taskbarShortcutFilterEnabled() && (!blocked || up)) {
 		auto mods = heldModifiers();
 		bool bound = false;
 		if (!blocked) {
@@ -1554,6 +1664,7 @@ LRESULT CALLBACK hookProc(int code, WPARAM wParam, LPARAM lParam) {
 	if (gRoutingStopped.exchange(false, std::memory_order_acq_rel)) {
 		gHeld.fill({});
 		for (auto& masked: gMaskHeld) masked = false;
+		if (gTapCandidate == ModSuper) winReasons |= input_timing::FlagWinOwnershipLost;
 		gTapCandidate = 0;
 		gHoldActive = 0;
 	}
@@ -1575,19 +1686,24 @@ LRESULT CALLBACK hookProc(int code, WPARAM wParam, LPARAM lParam) {
 		// installed, routing or not: Super down/up feeds superDown(), and the
 		// releases of keys the hook swallowed must still be handled. Only bind
 		// matching and swallowing use the routing snapshot.
-		static uint32_t routingSerial = 0;
-		if (snapshot == nullptr) {
-			routingSerial = 0;
-		} else if (routingSerial != snapshot->serial) {
-			routingSerial = snapshot->serial;
+		thread_local uint32_t routingSerial = 0;
+		if (routingSerial != routing.serial) {
+			routingSerial = routing.serial;
+			if (gTapCandidate == ModSuper) winReasons |= input_timing::FlagWinOwnershipLost;
 			gTapCandidate = gHoldActive = 0;
 		}
 		auto bit = modifierBit(info->vkCode);
 
-		expireWin(info->time);
-		swallow = bit == ModSuper ? onWin(routing, info, up, taskbar.maskedRelease)
-		        : bit != 0        ? onModifier(routing, info, bit, up, blocked)
-		                          : onKey(routing, info, up, taskbar, blocked);
+		if (expireWin(info->time)) winReasons |= input_timing::FlagWinOwnershipLost;
+		if (bit == ModSuper) {
+			auto decision = onWin(routing, info, up, integrity, taskbar.maskedRelease);
+			swallow = decision.swallow ? 1 : 0;
+			winReasons |= decision.reasons;
+			if (!decision.swallow) winReasons |= input_timing::FlagWinPassThrough;
+		} else {
+			swallow = bit != 0 ? onModifier(routing, info, bit, up, blocked)
+			                   : onKey(routing, info, up, taskbar, blocked);
+		}
 	}
 	updateWinLeaseTimer();
 
@@ -1620,7 +1736,7 @@ LRESULT CALLBACK hookProc(int code, WPARAM wParam, LPARAM lParam) {
 			    opId,
 			    1,
 			    0,
-			    traceFlags | input_timing::FlagHookSwallowed
+			    traceFlags | winReasons | input_timing::FlagHookSwallowed
 			);
 		}
 		return 1;
@@ -1636,7 +1752,7 @@ LRESULT CALLBACK hookProc(int code, WPARAM wParam, LPARAM lParam) {
 	    opId,
 	    0,
 	    0,
-	    traceFlags
+	    traceFlags | winReasons
 	);
 	const LRESULT result = CallNextHookEx(nullptr, code, wParam, lParam);
 	input_timing::record(
@@ -1714,7 +1830,7 @@ void hookThreadMain(uint64_t generation) {
 	    WINEVENT_OUTOFCONTEXT
 	);
 
-	seedPhysicalState();
+	seedPhysicalState(GetTickCount());
 	signalReady();
 
 	while (!gStopRequested.load() && GetMessageW(&msg, nullptr, 0, 0) > 0) {
@@ -1724,14 +1840,25 @@ void hookThreadMain(uint64_t generation) {
 			continue;
 		}
 		if (msg.message == WM_TIMER && gWinLeaseTimer != 0 && msg.wParam == gWinLeaseTimer) {
-			expireWin(GetTickCount());
+			const auto startNs = input_timing::enabled() ? input_timing::nowNs() : 0;
+			if (expireWin(GetTickCount()) && startNs != 0) {
+				input_timing::record(
+				    input_timing::TimingKind::HookWatchdog,
+				    startNs,
+				    input_timing::nowNs(),
+				    input_timing::nextOperationId(),
+				    0,
+				    generation,
+				    static_cast<uint32_t>(input_timing::WatchdogEvent::WinLeaseExpired)
+				);
+			}
 		}
 		TranslateMessage(&msg);
 		DispatchMessageW(&msg);
 	}
 
 	if (desktopHook != nullptr) UnhookWinEvent(desktopHook);
-	resetPhysicalState();
+	resetPhysicalState(!inputDesktopIsForeign());
 	const bool traceUninstall = input_timing::enabled();
 	const uint64_t uninstallStartNs = traceUninstall ? input_timing::nowNs() : 0ULL;
 	const BOOL unhooked = UnhookWindowsHookEx(hook);
@@ -1952,7 +2079,7 @@ void KeyboardHook::release() {
 bool KeyboardHook::isRunning() {
 	return keyboardHookState.active && gThreadId.load() != 0 && !gStopRequested.load();
 }
-bool KeyboardHook::foregroundBlocked() { return foregroundIsBlocked(); }
+bool KeyboardHook::foregroundBlocked() { return !foregroundAllowsReplay(); }
 uint64_t KeyboardHook::activeHookGeneration() { return gHookGeneration.load(); }
 bool KeyboardHook::superDown() {
 	return gWinDown.load() || isDown(VK_LWIN) || isDown(VK_RWIN);
