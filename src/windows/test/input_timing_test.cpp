@@ -330,7 +330,7 @@ private slots:
 		hookState.callbackTick.store(1'000);
 		HookRecovery recovery;
 		recovery.sessionPending = true;
-		QVERIFY(recovery.poll(hookState, 5'000, true, [] {
+		QVERIFY(recovery.poll(hookState, 5'000, true, ForegroundOwner::External, RecoveryDevice::Keyboard, [] {
 			advanceNs(200 * MS);
 			return uint64_t(5'200);
 		}));
@@ -504,16 +504,18 @@ private slots:
 
 		HookRecovery recovery;
 		// 1. Unmatched eviction: needs grace window before firing.
-		recovery.rawTick = 3'000;
-		QVERIFY(!recovery.poll(hookState, 3'500, true, [] { return uint64_t(3'500); }));
-		QVERIFY(recovery.poll(hookState, 6'000, true, [] {
+		const auto external = ForegroundOwner::External;
+		const auto keyboard = RecoveryDevice::Keyboard;
+		recovery.noteRawInput(3'000, external);
+		QVERIFY(!recovery.poll(hookState, 3'500, true, external, keyboard, [] { return uint64_t(3'500); }));
+		QVERIFY(recovery.poll(hookState, 6'000, true, external, keyboard, [] {
 			advanceNs(180 * MS);
 			return uint64_t(6'180);
 		}));
 
 		// 2. Session recovery.
 		recovery.sessionPending = true;
-		QVERIFY(recovery.poll(hookState, 10'000, true, [] {
+		QVERIFY(recovery.poll(hookState, 10'000, true, external, keyboard, [] {
 			advanceNs(310 * MS);
 			return uint64_t(10'310);
 		}));
@@ -527,6 +529,52 @@ private slots:
 		QCOMPARE(watchdogs[1].durationNs, 310 * MS);
 		QCOMPARE(watchdogs[1].flags, static_cast<uint32_t>(timing::WatchdogEvent::SessionRecovery));
 		QCOMPARE(watchdogs[1].resultCode, int64_t(1));
+	}
+
+	void keyboardWatchdogDoesNotCycleWhileOwnWindowHasFocus() {
+		resetAll(false);
+		hookwatch::detail::HookState hook {};
+		hook.needed = hook.active = true;
+		hook.installTick.store(1'000);
+		hook.callbackTick.store(1'000);
+
+		HookRecovery recovery;
+		int attempts = 0;
+		const auto poll = [&](uint64_t now, ForegroundOwner owner) {
+			return recovery.poll(hook, now, true, owner, RecoveryDevice::Keyboard, [&] {
+				attempts++;
+				return now;
+			});
+		};
+
+		gFake.foreground = reinterpret_cast<HWND>(0x1000);
+		gFake.foregroundPid = gFake.ownPid;
+		const auto own = foregroundOwner(identifyForeground(gFake.foreground));
+		QCOMPARE(own, ForegroundOwner::OwnWindow);
+		for (uint64_t now = 4'000; now <= 20'000; now += HOOK_WATCHDOG_INTERVAL_MS) {
+			recovery.noteRawInput(now - 1, own);
+			QVERIFY(!poll(now, own));
+		}
+		QVERIFY(recovery.ownBypassReported);
+		QCOMPARE(attempts, 0);
+
+		gFake.foregroundPid++;
+		const auto external = foregroundOwner(identifyForeground(gFake.foreground));
+		QCOMPARE(external, ForegroundOwner::External);
+		// Own-window input is not evidence of an external bypass.
+		QVERIFY(!poll(22'000, external));
+		recovery.noteRawInput(23'000, external);
+		QVERIFY(!poll(24'000, external));
+		QVERIFY(poll(26'000, external));
+		QCOMPARE(attempts, 1);
+
+		// Own-window suppression is limited to suspected eviction. Explicit
+		// session recovery and failed-install retries still work here.
+		recovery.sessionPending = true;
+		QVERIFY(poll(28'000, own));
+		hook.active = false;
+		QVERIFY(poll(32'000, own));
+		QCOMPARE(attempts, 3);
 	}
 
 	void winDecisionsAreExportedEvenWithoutStalls() {

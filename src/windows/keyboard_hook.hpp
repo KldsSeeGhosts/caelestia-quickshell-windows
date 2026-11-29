@@ -358,12 +358,28 @@ inline void setNeeded(detail::HookState& hook, bool needed) {
 
 } // namespace hookwatch
 
+// One per panel. Uses native key messages only when the foreground panel's
+// Win transition did not reach the low-level hook.
+class ForegroundWinGuard {
+public:
+	bool handleMessage(const MSG& msg);
+	void reset() { *this = {}; }
+
+private:
+	WPARAM tapKey = 0;
+	uint64_t tapStart = 0;
+	uint64_t hookGeneration = 0;
+	uint32_t routingSerial = 0;
+};
+
 class KeyboardHook {
 public:
 	// Keeps routing requested until stop(), even if installation must retry.
 	static bool start(HWND target, UINT messageBase);
 	static void stop();
 	[[nodiscard]] static bool isRunning();
+	// True while the active routing defers Win rather than lending it to Start.
+	[[nodiscard]] static bool ownsLoneSuperTap();
 	[[nodiscard]] static bool anyTrackedKeyDown();
 	[[nodiscard]] static bool foregroundBlocked();
 	[[nodiscard]] static uint64_t activeHookGeneration();

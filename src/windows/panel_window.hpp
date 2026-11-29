@@ -35,6 +35,7 @@
 #include "../window/proxywindow.hpp"
 #include "appbar.hpp"
 #include "capture_affinity.hpp"
+#include "keyboard_hook.hpp"
 #include "panel_animation.hpp"
 #include "panel_effects.hpp"
 #include "panel_focus_style.hpp"
@@ -374,6 +375,7 @@ private:
 	bool scaleRecreatePending = false;
 	bool focusFlagPending = false;
 	bool focusOnExpose = false;
+	hotkeys::ForegroundWinGuard foregroundWinGuard;
 	ActivationSource focusSource = ActivationSource::Ipc;
 	// The dispatch that created the panel, for a first show Reloadable defers.
 	PendingActivation pendingOpen;

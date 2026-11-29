@@ -233,6 +233,7 @@ void stopHookThread(bool notifyReset = false);
 void restartKeyboardHookThread();
 bool inputDesktopIsForeign();
 bool isHiddenFromUs(HWND hwnd);
+ForegroundIntegrity foregroundIntegrity(ForegroundIdentity window, uint64_t epoch);
 bool foregroundAllowsReplay();
 
 constexpr int HOOK_WATCHDOG_INTERVAL_MS = 2000;
@@ -251,6 +252,48 @@ constexpr auto HOOK_MONITOR_CLASS = L"QuickshellLowLevelHookMonitor";
 [[nodiscard]] constexpr uint64_t tick64FromMessageTime(DWORD messageTime, uint64_t now) {
 	const auto delta = static_cast<int32_t>(messageTime - static_cast<DWORD>(now));
 	return static_cast<uint64_t>(static_cast<int64_t>(now) + delta);
+}
+
+enum class WinHistoryEvent : uint64_t { LeftDown = 1, LeftUp, RightDown, RightUp, ChordDown };
+
+// KBDLLHOOKSTRUCT::time and GetMessageTime use the same input tick. Keep
+// recent edges rather than just the last one: the GUI may dequeue an older
+// Win message after the hook has processed more input.
+std::array<std::atomic<uint64_t>, 32> gWinHistory {}; // NOLINT
+constexpr int WIN_HISTORY_EVENT_BITS = 3;
+constexpr uint64_t WIN_HISTORY_EVENT_MASK = (1ULL << WIN_HISTORY_EVENT_BITS) - 1;
+
+WinHistoryEvent winEdge(WPARAM vk, bool up) {
+	if (vk == VK_LWIN) return up ? WinHistoryEvent::LeftUp : WinHistoryEvent::LeftDown;
+	return up ? WinHistoryEvent::RightUp : WinHistoryEvent::RightDown;
+}
+
+uint64_t winHistoryStamp(uint64_t tick, WinHistoryEvent event) {
+	return (tick << WIN_HISTORY_EVENT_BITS) | static_cast<uint64_t>(event);
+}
+
+void recordWinHistory(DWORD time, WinHistoryEvent event) {
+	static thread_local size_t next = 0;
+	const auto tick = tick64FromMessageTime(time, GetTickCount64());
+	gWinHistory[next++ % gWinHistory.size()].store(winHistoryStamp(tick, event), std::memory_order_release);
+}
+
+bool hookSawWinEdge(WPARAM vk, bool up, uint64_t tick) {
+	const auto stamp = winHistoryStamp(tick, winEdge(vk, up));
+	return std::ranges::any_of(gWinHistory, [stamp](const auto& entry) {
+		return entry.load(std::memory_order_acquire) == stamp;
+	});
+}
+
+bool hookSawChord(WPARAM tapKey, uint64_t downTick, uint64_t upTick) {
+	const auto otherWinDown = winEdge(tapKey == VK_LWIN ? VK_RWIN : VK_LWIN, false);
+	return std::ranges::any_of(gWinHistory, [=](const auto& entry) {
+		const auto stamp = entry.load(std::memory_order_acquire);
+		const auto event = static_cast<WinHistoryEvent>(stamp & WIN_HISTORY_EVENT_MASK);
+		const auto tick = stamp >> WIN_HISTORY_EVENT_BITS;
+		return (event == WinHistoryEvent::ChordDown || event == otherWinDown)
+		    && downTick <= tick && tick <= upTick;
+	});
 }
 
 [[nodiscard]] constexpr bool sessionConnectedAfterEvent(bool connected, WPARAM event) {
@@ -356,26 +399,57 @@ struct SessionNotificationState {
 	}
 };
 
+enum class ForegroundOwner { External, OwnWindow };
+enum class RecoveryDevice { Keyboard, Mouse };
+
+ForegroundOwner foregroundOwner(ForegroundIdentity window) {
+	return window.pid == GetCurrentProcessId() ? ForegroundOwner::OwnWindow
+	                                           : ForegroundOwner::External;
+}
+
 struct HookRecovery {
 	uint64_t rawTick = 0;
 	uint64_t unmatchedSince = 0;
 	uint64_t unmatchedCallbackTick = 0;
 	uint64_t nextAttempt = 0;
 	uint64_t retryDelay = HOOK_WATCHDOG_INTERVAL_MS;
+	ForegroundOwner rawOwner = ForegroundOwner::External;
 	bool sessionPending = false;
+	bool ownBypassReported = false;
 
-	bool poll(const hookwatch::detail::HookState& hook, uint64_t now, bool safe, auto attempt) {
+	void clearUnmatched() {
+		this->unmatchedSince = 0;
+		this->unmatchedCallbackTick = 0;
+	}
+
+	void noteRawInput(uint64_t tick, ForegroundOwner owner) {
+		if (this->rawOwner != owner) this->clearUnmatched();
+		this->rawTick = tick;
+		this->rawOwner = owner;
+	}
+
+	bool poll(
+	    const hookwatch::detail::HookState& hook,
+	    uint64_t now,
+	    bool safe,
+	    ForegroundOwner owner,
+	    RecoveryDevice device,
+	    auto attempt
+	) {
 		if (!hook.needed) {
 			*this = {};
 			return false;
 		}
-		if (!safe) {
-			// Input while a protected window has focus is not evidence of eviction.
+		const bool keyboard = device == RecoveryDevice::Keyboard;
+		const bool ownWindow = owner == ForegroundOwner::OwnWindow;
+		if (!ownWindow) this->ownBypassReported = false;
+		if (!safe || (keyboard && this->rawOwner != owner)) {
+			// Input in a protected window or the previous foreground category
+			// cannot establish that the keyboard hook is missing here.
 			this->rawTick = 0;
-			this->unmatchedSince = 0;
-			this->unmatchedCallbackTick = 0;
-			return false;
+			this->clearUnmatched();
 		}
+		if (!safe) return false;
 		if (hook.active) {
 			this->nextAttempt = 0;
 			this->retryDelay = HOOK_WATCHDOG_INTERVAL_MS;
@@ -383,8 +457,8 @@ struct HookRecovery {
 				const auto callbackTick = hook.callbackTick.load();
 				const auto missed = hookMissedInput(this->rawTick, callbackTick, hook.installTick.load());
 				if (!missed) {
-					this->unmatchedSince = 0;
-					this->unmatchedCallbackTick = 0;
+					this->clearUnmatched();
+					this->ownBypassReported = false;
 					return false;
 				}
 				// A stalled GUI can deliver old raw input long after the hook saw
@@ -398,9 +472,23 @@ struct HookRecovery {
 					return false;
 				}
 				if (now - this->unmatchedSince < HOOK_UNMATCHED_GRACE_MS) return false;
+				if (keyboard && ownWindow) {
+					// Another hook may bypass us only while our windows have focus.
+					// Keep the installed hook and let the panel handle its own Win
+					// messages. Fresh external evidence can still trigger recovery.
+					if (!std::exchange(this->ownBypassReported, true)) {
+						qCWarning(logKeyboardHook)
+						    << "Keyboard input bypassed the low-level hook with own-window foreground;"
+						       " deferring re-arm until external input";
+					}
+					return false;
+				}
 			}
 		}
 		if (now < this->nextAttempt) return false;
+		qCWarning(logKeyboardHook)
+		    << "Re-arming the" << (keyboard ? "keyboard" : "mouse")
+		    << "low-level hook with" << (ownWindow ? "own-window" : "external") << "foreground";
 		const bool trace = input_timing::enabled();
 		const auto eventKind = this->sessionPending
 		                         ? input_timing::WatchdogEvent::SessionRecovery
@@ -409,8 +497,7 @@ struct HookRecovery {
 		const uint64_t startNs = trace ? input_timing::nowNs() : 0ULL;
 		this->sessionPending = false;
 		this->rawTick = 0;
-		this->unmatchedSince = 0;
-		this->unmatchedCallbackTick = 0;
+		this->clearUnmatched();
 		this->nextAttempt = attempt() + this->retryDelay;
 		if (trace) {
 			input_timing::record(
@@ -483,9 +570,8 @@ public:
 	}
 
 private:
-	bool safeToRearm() const {
+	bool safeToRearm(HWND foreground) const {
 		if (!this->sessionState.safe() || inputDesktopIsForeign()) return false;
-		auto* foreground = GetForegroundWindow();
 		return foreground != nullptr && !isHiddenFromUs(foreground);
 	}
 
@@ -493,35 +579,48 @@ private:
 		startForegroundIntegrityWorker();
 		const auto now = GetTickCount64();
 		if (this->pollSessionState() && this->sessionRecovery.request(now)) this->sessionTimer.start();
-		auto safe = safeToRearm();
+		auto foreground = identifyForeground(GetForegroundWindow());
+		auto safe = this->safeToRearm(foreground.hwnd);
 		if (this->sessionRecovery.take(now, safe)) {
 			this->keyboardRecovery.sessionPending = keyboardHookState.needed;
 			this->mouseRecovery.sessionPending = mouseHookState.needed;
 		}
-		auto triedKeyboard = this->keyboardRecovery.poll(keyboardHookState, now, safe, [] {
-			restartKeyboardHookThread();
-			return GetTickCount64();
-		});
+		auto triedKeyboard = this->keyboardRecovery.poll(
+		    keyboardHookState, now, safe, foregroundOwner(foreground), RecoveryDevice::Keyboard, [] {
+			    restartKeyboardHookThread();
+			    return GetTickCount64();
+		    }
+		);
 		// A keyboard install can wait on a thread. Recheck before touching
 		// the mouse hook and preserve its session request if focus changed.
-		if (triedKeyboard && mouseHookState.needed) safe = safeToRearm();
-		this->mouseRecovery.poll(mouseHookState, GetTickCount64(), safe, [] {
-			const bool trace = input_timing::enabled();
-			const uint64_t startNs = trace ? input_timing::nowNs() : 0ULL;
-			InputMaskTracker::recoverMouseHook();
-			if (trace) {
-				input_timing::record(
-				    input_timing::TimingKind::HookWatchdog,
-				    startNs,
-				    input_timing::nowNs(),
-				    input_timing::nextOperationId(),
-				    1,
-				    0,
-				    static_cast<uint32_t>(input_timing::WatchdogEvent::MouseRearm)
-				);
-			}
-			return GetTickCount64();
-		});
+		if (triedKeyboard && mouseHookState.needed) {
+			foreground = identifyForeground(GetForegroundWindow());
+			safe = this->safeToRearm(foreground.hwnd);
+		}
+		this->mouseRecovery.poll(
+		    mouseHookState,
+		    GetTickCount64(),
+		    safe,
+		    foregroundOwner(foreground),
+		    RecoveryDevice::Mouse,
+		    [] {
+			    const bool trace = input_timing::enabled();
+			    const uint64_t startNs = trace ? input_timing::nowNs() : 0ULL;
+			    InputMaskTracker::recoverMouseHook();
+			    if (trace) {
+				    input_timing::record(
+				        input_timing::TimingKind::HookWatchdog,
+				        startNs,
+				        input_timing::nowNs(),
+				        input_timing::nextOperationId(),
+				        1,
+				        0,
+				        static_cast<uint32_t>(input_timing::WatchdogEvent::MouseRearm)
+				    );
+			    }
+			    return GetTickCount64();
+		    }
+		);
 	}
 
 	static bool registerRawInput(DWORD flags, HWND target) {
@@ -537,10 +636,14 @@ private:
 			return;
 		// Never read the payload. Without raw input, use session recovery and
 		// failed-install retries alone. LASTINPUTINFO cannot identify a device.
-		if (header.dwType == RIM_TYPEKEYBOARD && keyboardHookState.needed && foregroundAllowsReplay())
-			this->keyboardRecovery.rawTick = messageTick;
-		else if (header.dwType == RIM_TYPEMOUSE && mouseHookState.needed && foregroundAllowsReplay())
+		if (header.dwType == RIM_TYPEKEYBOARD && keyboardHookState.needed) {
+			const auto epoch = gForegroundEpoch.load();
+			const auto foreground = identifyForeground(GetForegroundWindow());
+			if (foregroundIntegrity(foreground, epoch) == ForegroundIntegrity::KnownAllowed)
+				this->keyboardRecovery.noteRawInput(messageTick, foregroundOwner(foreground));
+		} else if (header.dwType == RIM_TYPEMOUSE && mouseHookState.needed && foregroundAllowsReplay()) {
 			this->mouseRecovery.rawTick = messageTick;
+		}
 	}
 
 	bool tryRegisterSessionNotifications() {
@@ -726,15 +829,18 @@ struct HookwatchCallbackRegistration {
 
 const HookwatchCallbackRegistration gHookwatchCallbackRegistration; // NOLINT
 
-ForegroundIntegrity foregroundIntegrity() {
-	const auto epoch = gForegroundEpoch.load();
-	const auto window = identifyForeground(GetForegroundWindow());
+ForegroundIntegrity foregroundIntegrity(ForegroundIdentity window, uint64_t epoch) {
 	if (window.pid == 0 || window.tid == 0) return ForegroundIntegrity::Unknown;
 	// The hook only receives input on its own desktop. On that desktop an
 	// in-process window does not need a separate integrity check.
 	const auto integrity = window.pid == GetCurrentProcessId() ? ForegroundIntegrity::KnownAllowed
 	                                                          : gForegroundIntegrity.lookup(window, epoch);
 	return epoch == gForegroundEpoch.load() ? integrity : ForegroundIntegrity::Unknown;
+}
+
+ForegroundIntegrity foregroundIntegrity() {
+	const auto epoch = gForegroundEpoch.load();
+	return foregroundIntegrity(identifyForeground(GetForegroundWindow()), epoch);
 }
 
 bool foregroundAllowsReplay() {
@@ -915,6 +1021,19 @@ bool hasTrigger(const HookSnapshot& snapshot, HookTrigger::Kind kind, uint8_t lo
 		if (trigger.kind == kind && trigger.combo.lone == lone) return true;
 	}
 	return false;
+}
+
+bool defersSuper(const HookSnapshot& snapshot) {
+	if (snapshot.nativeSuperTap) return false;
+	return !snapshot.masks.empty() || std::ranges::any_of(snapshot.triggers, [](const HookTrigger& trigger) {
+		return trigger.combo.lone == ModSuper || (trigger.combo.mods & ModSuper) != 0;
+	});
+}
+
+std::shared_ptr<const HookSnapshot> activeSuperTapSnapshot() {
+	if (!KeyboardHook::isRunning()) return {};
+	auto snapshot = gSnapshot.load(std::memory_order_acquire);
+	return snapshot != nullptr && defersSuper(*snapshot) ? snapshot : nullptr;
 }
 
 void cancelWin(const HookSnapshot* snapshot, bool releaseReplayed = true) {
@@ -1173,14 +1292,10 @@ WinDecision onWin(
 			gWinDown.store(true);
 			return {.reasons = reasons | (systemDown ? input_timing::FlagWinOwnershipLost : 0u)};
 		}
-		auto ownsSuper = !snapshot.masks.empty();
-		for (const auto& trigger: snapshot.triggers) {
-			ownsSuper |= trigger.combo.lone == ModSuper || (trigger.combo.mods & ModSuper) != 0;
-		}
 		// Physical Super state is tracked even when routing owns no Super
 		// chord: the mouse hook asks superDown() and a later routing start
 		// must see the key that is really held. Only binding work is gated.
-		const auto deferDown = ownsSuper && !snapshot.nativeSuperTap;
+		const auto deferDown = defersSuper(snapshot);
 		if (deferDown) {
 			if (!other.down) {
 				gSuppressLoneSuperTap.store(false);
@@ -1523,6 +1638,11 @@ LRESULT onKey(
 
 	auto mods = heldModifiers();
 
+	// The native Win down reached the window but not onWin(). Record the
+	// chord even if a registered or system hotkey keeps it from the panel.
+	if ((mods & ModSuper) != 0 && !gWinDown.load())
+		recordWinHistory(info->time, WinHistoryEvent::ChordDown);
+
 	if (vk == VK_DELETE && (mods & ModCtrl) != 0 && (mods & ModAlt) != 0) return 0;
 
 	// A registered Super chord is consumed by RegisterHotKey, so the hook
@@ -1631,7 +1751,9 @@ LRESULT CALLBACK hookProc(int code, WPARAM wParam, LPARAM lParam) {
 		return result;
 	}
 
-	auto up = (info->flags & LLKHF_UP) != 0;
+	const auto up = (info->flags & LLKHF_UP) != 0;
+	const auto win = info->vkCode == VK_LWIN || info->vkCode == VK_RWIN;
+	if (win) recordWinHistory(info->time, winEdge(info->vkCode, up));
 	auto snapshot = gSnapshot.load(std::memory_order_acquire);
 	auto& routing = snapshot != nullptr ? *snapshot : gNoRouting;
 	auto integrity = foregroundIntegrity();
@@ -1732,6 +1854,8 @@ LRESULT CALLBACK hookProc(int code, WPARAM wParam, LPARAM lParam) {
 	}
 
 	if (swallow != 0) {
+		if (!up && info->vkCode == VK_ESCAPE && gEscapeClaimed)
+			recordWinHistory(info->time, WinHistoryEvent::ChordDown);
 		if (trace) {
 			input_timing::record(
 			    input_timing::TimingKind::HookOwnedProcessing,
@@ -1976,10 +2100,7 @@ bool startHookThread() {
 void restartKeyboardHookThread() {
 	const bool trace = input_timing::enabled();
 	const uint64_t startNs = trace ? input_timing::nowNs() : 0ULL;
-	if (keyboardHookState.active) {
-		qCWarning(logKeyboardHook) << "Re-arming the keyboard low-level hook";
-		stopHookThread(true);
-	}
+	if (keyboardHookState.active) stopHookThread(true);
 	// Keep the routing target and owner demand even when the old thread has
 	// not exited or installation of the replacement fails.
 	const bool restarted = startHookThread();
@@ -2017,6 +2138,78 @@ bool inputDesktopIsForeign() {
 }
 
 } // namespace
+
+bool ForegroundWinGuard::handleMessage(const MSG& msg) {
+	if (msg.message == WM_KILLFOCUS || msg.message == WM_DESTROY
+	    || (msg.message == WM_ACTIVATE && LOWORD(msg.wParam) == WA_INACTIVE))
+	{
+		this->reset();
+		return false;
+	}
+
+	const auto down = msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN;
+	const auto up = msg.message == WM_KEYUP || msg.message == WM_SYSKEYUP;
+	const auto taskList = msg.message == WM_SYSCOMMAND && (msg.wParam & 0xFFF0) == SC_TASKLIST;
+	if (!down && !up && !taskList) return false;
+	if ((down || up) && msg.wParam != VK_LWIN && msg.wParam != VK_RWIN) {
+		if (down) this->reset();
+		return false;
+	}
+	if (msg.hwnd == nullptr || msg.hwnd != GetForegroundWindow()) {
+		this->reset();
+		return false;
+	}
+	const auto snapshot = activeSuperTapSnapshot();
+	if (snapshot == nullptr) {
+		this->reset();
+		return false;
+	}
+	if (taskList) return true;
+
+	const auto tick = tick64FromMessageTime(static_cast<DWORD>(GetMessageTime()), GetTickCount64());
+	if (static_cast<ULONG_PTR>(GetMessageExtraInfo()) == KeyboardHook::INJECTION_MARKER
+	    || hookSawWinEdge(msg.wParam, up, tick))
+	{
+		// Leave hook-observed edges and replays alone. A partial bypass must
+		// not turn either half of a hook-owned gesture into a second tap.
+		this->reset();
+		return false;
+	}
+
+	const auto repeat = down && (HIWORD(msg.lParam) & KF_REPEAT) != 0;
+	if (!repeat) {
+		qCWarning(logKeyboardHook)
+		    << "Own-foreground panel received Win" << (up ? "up" : "down")
+		    << "without a matching low-level hook arrival";
+	}
+	if (up) {
+		if (this->tapKey == msg.wParam && this->routingSerial == snapshot->serial
+		    && this->hookGeneration == KeyboardHook::activeHookGeneration()
+		    && tick - this->tapStart <= snapshot->tapTimeoutMs
+		    && !hookSawChord(msg.wParam, this->tapStart, tick))
+		{
+			postAll(*snapshot, HookTrigger::Tap, ModSuper, HookTapped);
+		}
+		this->reset();
+	} else if (repeat) {
+		if (this->tapKey != msg.wParam) this->reset();
+	} else {
+		const auto otherWin = msg.wParam == VK_LWIN ? VK_RWIN : VK_LWIN;
+		const auto keyDown = [](int vk) { return (GetKeyState(vk) & 0x8000) != 0; };
+		if ((this->tapKey != 0 && this->tapKey != msg.wParam) || gWinDown.load()
+		    || keyDown(otherWin) || keyDown(VK_CONTROL)
+		    || keyDown(VK_SHIFT) || keyDown(VK_MENU))
+		{
+			this->reset();
+		} else {
+			this->tapKey = msg.wParam;
+			this->tapStart = tick;
+			this->hookGeneration = KeyboardHook::activeHookGeneration();
+			this->routingSerial = snapshot->serial;
+		}
+	}
+	return true;
+}
 
 uint8_t modifierBit(DWORD vk) {
 	switch (vk) {
@@ -2083,6 +2276,7 @@ void KeyboardHook::release() {
 bool KeyboardHook::isRunning() {
 	return keyboardHookState.active && gThreadId.load() != 0 && !gStopRequested.load();
 }
+bool KeyboardHook::ownsLoneSuperTap() { return activeSuperTapSnapshot() != nullptr; }
 bool KeyboardHook::anyTrackedKeyDown() {
 	return std::ranges::any_of(gPhysicalDown, [](const std::atomic<bool>& down) {
 		return down.load(std::memory_order_acquire);

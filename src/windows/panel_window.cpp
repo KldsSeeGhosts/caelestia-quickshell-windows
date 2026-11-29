@@ -1330,6 +1330,7 @@ ProxiedWindow* WinPanelWindow::disownWindow(bool keepItemOwnership) {
 }
 
 void WinPanelWindow::releaseNativeState() {
+	this->foregroundWinGuard.reset();
 	this->cancelDeferredClose();
 
 	if (this->mClosing && this->window != nullptr && this->window->isVisible()) {
@@ -3185,6 +3186,11 @@ void WinPanelWindow::applyBoundedMask(bool hasMask) {
 
 bool WinPanelWindow::handleNativeMessage(MSG* msg, qintptr* result) {
 	if (this->window == nullptr) return false;
+
+	if (this->foregroundWinGuard.handleMessage(*msg)) {
+		*result = 0;
+		return true;
+	}
 
 	if (msg->message == WM_MOUSEACTIVATE) {
 		auto activation =
