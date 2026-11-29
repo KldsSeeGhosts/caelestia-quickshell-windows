@@ -53,7 +53,8 @@ bool setNativeTracking(bool enabled) {
 
 bool hoverFocusBlocked(HWND foreground) {
 	if (foreground == nullptr || isOwnProcessWindow(foreground)
-	    || InputMaskTracker::mouseButtonsDown())
+	    || InputMaskTracker::mouseButtonsDown()
+	    || system_surface::isShellSurface(system_surface::observe(foreground)))
 	{
 		return true;
 	}

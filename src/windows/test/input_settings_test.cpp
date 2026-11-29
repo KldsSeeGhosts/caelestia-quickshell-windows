@@ -30,6 +30,8 @@ struct FakeDesktop {
 	DWORD guiFlags = 0;
 	std::wstring_view targetClass = L"TestApp";
 	std::wstring_view targetImage = L"C:\\fixtures\\TestApp.exe";
+	std::wstring_view foregroundClass = L"TestApp";
+	std::wstring_view foregroundImage = L"C:\\fixtures\\TestApp.exe";
 	LONG_PTR targetStyle = 0;
 	DWORD targetIntegrity = SECURITY_MANDATORY_MEDIUM_RID;
 	DWORD processError = ERROR_SUCCESS;
@@ -47,7 +49,8 @@ struct FakeDesktop {
 	int nativeRaiseOrDelaySets = 0;
 	int hitTests = 0;
 	int guiChecks = 0;
-	int processQueries = 0;
+	int targetProcessQueries = 0;
+	int foregroundProcessQueries = 0;
 	int foregroundRequests = 0;
 	int restacks = 0;
 	UINT restackFlags = 0;
@@ -108,8 +111,9 @@ BOOL WINAPI fakeVisible(HWND hwnd) { return hwnd != g.target || g.targetVisible;
 BOOL WINAPI fakeTrueWindow(HWND) { return TRUE; }
 BOOL WINAPI fakeFalseWindow(HWND) { return FALSE; }
 LONG_PTR WINAPI fakeWindowStyle(HWND hwnd, int) { return hwnd == g.target ? g.targetStyle : 0; }
-int WINAPI fakeWindowClass(HWND, LPWSTR name, int size) {
-	return static_cast<int>(g.targetClass.copy(name, static_cast<size_t>(size)));
+int WINAPI fakeWindowClass(HWND hwnd, LPWSTR name, int size) {
+	auto windowClass = hwnd == g.foreground ? g.foregroundClass : g.targetClass;
+	return static_cast<int>(windowClass.copy(name, static_cast<size_t>(size)));
 }
 HRESULT WINAPI fakeDwmAttribute(HWND, DWORD, PVOID value, DWORD) {
 	*static_cast<DWORD*>(value) = g.cloaked;
@@ -121,12 +125,17 @@ DWORD WINAPI fakeThreadProcess(HWND hwnd, LPDWORD pid) {
 	return static_cast<DWORD>(id);
 }
 HANDLE WINAPI fakeOpenProcess(DWORD, BOOL, DWORD pid) {
-	g.processQueries++;
-	if (g.processError != ERROR_SUCCESS) {
-		SetLastError(g.processError);
-		return nullptr;
+	auto* process = window(static_cast<int>(pid));
+	if (process == g.foreground) {
+		g.foregroundProcessQueries++;
+	} else {
+		g.targetProcessQueries++;
+		if (g.processError != ERROR_SUCCESS) {
+			SetLastError(g.processError);
+			return nullptr;
+		}
 	}
-	return window(static_cast<int>(pid));
+	return process;
 }
 BOOL WINAPI fakeProcessToken(HANDLE process, DWORD, PHANDLE token) {
 	if (process != GetCurrentProcess() && g.tokenError != ERROR_SUCCESS) {
@@ -156,9 +165,10 @@ BOOL WINAPI fakeTokenInformation(
 	return TRUE;
 }
 BOOL WINAPI fakeCloseHandle(HANDLE) { return TRUE; }
-BOOL WINAPI fakeProcessImage(HANDLE, DWORD, LPWSTR name, PDWORD size) {
-	if (*size <= g.targetImage.size()) return FALSE;
-	*size = static_cast<DWORD>(g.targetImage.copy(name, *size));
+BOOL WINAPI fakeProcessImage(HANDLE process, DWORD, LPWSTR name, PDWORD size) {
+	auto image = process == g.foreground ? g.foregroundImage : g.targetImage;
+	if (*size <= image.size()) return FALSE;
+	*size = static_cast<DWORD>(image.copy(name, *size));
 	name[*size] = L'\0';
 	return TRUE;
 }
@@ -311,7 +321,7 @@ private slots:
 		settings.setRaiseOnFocus(raise);
 		settings.setFocusFollowsMouse(true);
 		moveOver(SecondApp);
-		QCOMPARE(g.processQueries, 0);
+		QCOMPARE(g.targetProcessQueries, 0);
 		QCOMPARE(g.foreground, window(FirstApp));
 		QTest::qWait(10);
 		QCOMPARE(g.foregroundRequests, 0);
@@ -343,7 +353,7 @@ private slots:
 		settings.setFocusFollowsMouseDelayMs(0);
 		settings.setFocusFollowsMouse(true);
 		moveOver(SecondApp);
-		QTRY_COMPARE(g.processQueries, 1);
+		QTRY_COMPARE(g.targetProcessQueries, 1);
 		QCOMPARE(g.foregroundRequests, 0);
 		QCOMPARE(g.foreground, window(FirstApp));
 	}
@@ -380,7 +390,7 @@ private slots:
 		settings.setFocusFollowsMouse(true);
 		moveOver(target);
 		QTRY_COMPARE(g.hitTests, 1);
-		QCOMPARE(g.processQueries, 0);
+		QCOMPARE(g.targetProcessQueries, 0);
 		QCOMPARE(g.foregroundRequests, 0);
 	}
 
@@ -391,8 +401,30 @@ private slots:
 		settings.setFocusFollowsMouseDelayMs(0);
 		settings.setFocusFollowsMouse(true);
 		moveOver(SecondApp);
-		QTRY_COMPARE(g.processQueries, 1);
+		QTRY_COMPARE(g.targetProcessQueries, 1);
 		QCOMPARE(g.foregroundRequests, 0);
+	}
+
+	void shellSurfaceInForeground_data() {
+		QTest::addColumn<QString>("imagePath");
+		QTest::newRow("start") << QString("C:\\Windows\\SystemApps\\StartMenuExperienceHost.exe");
+		QTest::newRow("search") << QString("C:\\Windows\\SystemApps\\SearchHost.exe");
+	}
+
+	void shellSurfaceInForeground() {
+		QFETCH(QString, imagePath);
+		const auto image = imagePath.toStdWString();
+		g.foreground = window(ThirdApp);
+		g.foregroundClass = L"Windows.UI.Core.CoreWindow";
+		g.foregroundImage = image;
+		InputSettings settings;
+		settings.setFocusFollowsMouseDelayMs(0);
+		settings.setFocusFollowsMouse(true);
+		moveOver(SecondApp);
+		QTRY_COMPARE(g.foregroundProcessQueries, 1);
+		QCOMPARE(g.hitTests, 0);
+		QCOMPARE(g.foregroundRequests, 0);
+		QCOMPARE(g.foreground, window(ThirdApp));
 	}
 
 	void inputInProgress() {
