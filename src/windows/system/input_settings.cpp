@@ -544,8 +544,11 @@ void InputSettings::refreshMouse() {
 
 	if (!hoverOwners.isEmpty() && hoverOwners.back() == this) {
 		BOOL tracking = FALSE;
-		if (SystemParametersInfoW(SPI_GETACTIVEWINDOWTRACKING, 0, &tracking, 0) != 0 && tracking)
+		if (SystemParametersInfoW(SPI_GETACTIVEWINDOWTRACKING, 0, &tracking, 0) != 0 && tracking) {
+			// Keep the user's choice if Windows re-enables X-Mouse during this session.
+			nativeTrackingBeforeHover = true;
 			setNativeTracking(false);
+		}
 	}
 }
 

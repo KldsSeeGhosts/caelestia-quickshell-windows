@@ -31,6 +31,8 @@ class InputSettings: public QObject {
 	Q_PROPERTY(bool leftHanded READ leftHanded WRITE setLeftHanded NOTIFY leftHandedChanged);
 	Q_PROPERTY(bool hidePointerWhileTyping READ hidePointerWhileTyping WRITE setHidePointerWhileTyping NOTIFY hidePointerWhileTypingChanged);
 	Q_PROPERTY(int wheelScrollLines READ wheelScrollLines WRITE setWheelScrollLines NOTIFY wheelScrollLinesChanged);
+
+	Q_PROPERTY(bool managedFocusFollowsMouseSupported READ managedFocusFollowsMouseSupported CONSTANT);
 	Q_PROPERTY(bool focusFollowsMouse READ focusFollowsMouse WRITE setFocusFollowsMouse NOTIFY focusFollowsMouseChanged);
 	Q_PROPERTY(bool raiseOnFocus READ raiseOnFocus WRITE setRaiseOnFocus NOTIFY raiseOnFocusChanged);
 	Q_PROPERTY(int focusFollowsMouseDelayMs READ focusFollowsMouseDelayMs WRITE setFocusFollowsMouseDelayMs NOTIFY focusFollowsMouseDelayMsChanged);
@@ -78,9 +80,18 @@ public:
 	[[nodiscard]] int wheelScrollLines() const { return this->mWheelScrollLines; }
 	void setWheelScrollLines(int value);
 
+	// QML callers can check this capability before writing any hover-focus
+	// property. Older backends used the same writable property names for X-Mouse.
+	[[nodiscard]] bool managedFocusFollowsMouseSupported() const { return true; }
+
+	// Enables Caelestia's managed hover-focus controller, not Windows X-Mouse.
+	// While managed hover-focus is enabled, native activation tracking is
+	// temporarily disabled and restored when the last controller exits.
 	[[nodiscard]] bool focusFollowsMouse() const { return this->mFocusFollowsMouse; }
 	void setFocusFollowsMouse(bool value);
 
+	// These tune the managed controller only. They start with the native defaults
+	// but writes do not change the Windows tracking timeout or raise setting.
 	[[nodiscard]] bool raiseOnFocus() const { return this->mRaiseOnFocus; }
 	void setRaiseOnFocus(bool value);
 

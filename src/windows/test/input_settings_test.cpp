@@ -439,6 +439,7 @@ private slots:
 		g.nativeTracking = nativeTracking;
 		QCOMPARE(focusFollowsMouseEnabled(), nativeTracking);
 		InputSettings settings;
+		QVERIFY(settings.property("managedFocusFollowsMouseSupported").toBool());
 		QSignalSpy focusChanges(&settings, &InputSettings::focusFollowsMouseChanged);
 		QSignalSpy raiseChanges(&settings, &InputSettings::raiseOnFocusChanged);
 		QSignalSpy delayChanges(&settings, &InputSettings::focusFollowsMouseDelayMsChanged);
@@ -464,6 +465,35 @@ private slots:
 		QCOMPARE(focusFollowsMouseEnabled(), nativeTracking);
 		QCOMPARE(g.nativeTracking, nativeTracking);
 		QCOMPARE(g.trackingSets, nativeTracking ? 2 : 0);
+		QVERIFY(!g.persistedSetting);
+	}
+
+	void externalNativeTrackingEnable_data() {
+		QTest::addColumn<bool>("disableExplicitly");
+		QTest::newRow("disable") << true;
+		QTest::newRow("teardown") << false;
+	}
+
+	void externalNativeTrackingEnable() {
+		QFETCH(bool, disableExplicitly);
+		{
+			InputSettings settings;
+			settings.setFocusFollowsMouse(true);
+			QVERIFY(!g.nativeTracking);
+
+			g.nativeTracking = true;
+			settings.refresh();
+			QVERIFY(settings.focusFollowsMouse());
+			QVERIFY(!g.nativeTracking);
+			QCOMPARE(g.trackingSets, 1);
+
+			if (disableExplicitly) {
+				settings.setFocusFollowsMouse(false);
+				QVERIFY(g.nativeTracking);
+			}
+		}
+		QVERIFY(g.nativeTracking);
+		QCOMPARE(g.trackingSets, 2);
 		QVERIFY(!g.persistedSetting);
 	}
 
