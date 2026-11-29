@@ -7,6 +7,7 @@
 #include <cwctype>
 #include <limits>
 #include <memory>
+#include <utility>
 #include <vector>
 
 #include <qcoreapplication.h>

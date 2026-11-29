@@ -1247,6 +1247,14 @@ private slots:
 		sampleWindow(foregroundA);
 		desktop.foreground = foregroundB;
 		QCOMPARE(foregroundIntegrity(), ForegroundIntegrity::Unknown);
+		physical(VK_LWIN, false, 20);
+		physical(VK_LWIN, true, 40);
+		QCOMPARE(taps(), 0);
+		QCOMPARE(desktop.delivered.size(), size_t(2));
+		QVERIFY(desktop.startOpened);
+		desktop.delivered.clear();
+		desktop.startOpened = false;
+
 		physical(VK_RWIN, false, 100);
 		sampleWindow(foregroundB);
 		QCOMPARE(foregroundIntegrity(), ForegroundIntegrity::KnownAllowed);
@@ -1539,14 +1547,32 @@ private slots:
 		QCOMPARE(desktop.injections, 0);
 	}
 
+	void unboundWinChordStillPassesThrough_data() {
+		QTest::addColumn<int>("vk");
+		QTest::newRow("Explorer shortcut") << int('E');
+		QTest::newRow("lock shortcut") << int('L');
+		QTest::newRow("input language shortcut") << int(VK_SPACE);
+	}
+
 	void unboundWinChordStillPassesThrough() {
+		QFETCH(int, vk);
+		desktop.windowPids = {{foregroundA, PID_A}, {foregroundB, PID_B}};
+		addProcess(PID_A);
+		addProcess(PID_B);
+		sampleWindow(foregroundB);
+		sampleWindow(foregroundA);
 		physical(VK_LWIN, false, 100);
-		physical('E', false, 120);
-		physical('E', true, 150);
+		desktop.foreground = foregroundB;
+		physical(vk, false, 120);
+		physical(vk, true, 150);
 		physical(VK_LWIN, true, 200);
 		QCOMPARE(taps(), 0);
 		QVERIFY(!desktop.startOpened);
 		QCOMPARE(desktop.delivered.size(), size_t(4));
+		QCOMPARE(desktop.delivered[0].vkCode, DWORD(VK_LWIN));
+		QCOMPARE(desktop.delivered[1].vkCode, DWORD(vk));
+		QCOMPARE(desktop.delivered[2].vkCode, DWORD(vk));
+		QCOMPARE(desktop.delivered[3].vkCode, DWORD(VK_LWIN));
 		QCOMPARE(desktop.otherChainCalls, 4);
 	}
 
@@ -1956,9 +1982,32 @@ private slots:
 
 	void startingSeedsKeysAlreadyDown() {
 		desktop.down['A'] = true;
-		seedPhysicalState();
+		seedPhysicalState(100);
 		QVERIFY(gPhysicalDown['A'].load());
 		QVERIFY(!gPhysicalSwallowed['A']);
+	}
+
+	void rearmDoesNotClaimANativeWinAlreadyDown() {
+		auto snapshot = std::make_shared<HookSnapshot>(*gSnapshot.load());
+		snapshot->triggers.push_back({.kind = HookTrigger::Combo, .combo = {.mods = ModSuper, .vk = 'V'}});
+		KeyboardHook::setSnapshot(snapshot);
+
+		desktop.down[VK_LWIN] = true; // Windows received this down before rearm.
+		seedPhysicalState(100);
+		const auto now = 100 + WIN_LEASE_MS;
+		QVERIFY(!expireWin(now));
+		physical('V', false, now + 20);
+		physical('V', true, now + 30);
+		physical(VK_LWIN, true, now + 40);
+		QCOMPARE(desktop.delivered.size(), size_t(3));
+		QVERIFY(desktop.posted.empty());
+		QVERIFY(!KeyboardHook::superDown());
+
+		physical(VK_LWIN, false, now + 90);
+		physical(VK_LWIN, true, now + 120);
+		QCOMPARE(taps(), 1);
+		QCOMPARE(desktop.injections, 0);
+		QVERIFY(!desktop.startOpened);
 	}
 
 	void inputDesktopChangeDropsHoldsAndNotifies() {

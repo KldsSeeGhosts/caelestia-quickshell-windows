@@ -942,12 +942,15 @@ void cancelWin(const HookSnapshot* snapshot, bool releaseReplayed = true) {
 }
 
 bool expireWin(DWORD now) {
-	auto snapshot = gSnapshot.load(std::memory_order_acquire);
-	for (const auto& key: gWin) {
-		if (key.down && now - key.lastTime >= WIN_LEASE_MS) {
-			cancelWin(snapshot.get());
-			return true;
-		}
+	for (size_t i = 0; i < gWin.size(); ++i) {
+		const auto& key = gWin[i];
+		if (!key.down || now - key.lastTime < WIN_LEASE_MS) continue;
+		// The lease recovers missing releases. A native down Windows still
+		// reports is not missing and must remain outside routing.
+		if (!key.consumed && isDown(i == 0 ? VK_LWIN : VK_RWIN)) continue;
+		auto snapshot = gSnapshot.load(std::memory_order_acquire);
+		cancelWin(snapshot.get());
+		return true;
 	}
 	return false;
 }
@@ -968,12 +971,22 @@ std::vector<uint8_t> physicalKeys() {
 
 // The hook starts after a registered chord's keys may already be down, so seed
 // its physical view from Windows once. A later rearm reconciles instead.
-void seedPhysicalState() {
+void seedPhysicalState(DWORD now) {
 	for (int vk = 0x08; vk <= 0xFE; ++vk) {
 		if (vk == KeyboardHook::MASK_KEY) continue;
 		gPhysicalDown[vk].store((GetAsyncKeyState(vk) & 0x8000) != 0, std::memory_order_release);
 		gPhysicalSwallowed[vk] = false;
 	}
+	// If Windows already has a Win-down at install/rearm, we did not own
+	// it. Don't take its chords or its release under the new hook.
+	for (size_t i = 0; i < gWin.size(); ++i) {
+		const auto vk = i == 0 ? VK_LWIN : VK_RWIN;
+		if (gPhysicalDown[vk].load(std::memory_order_acquire)) {
+			gWin[i] = {.down = true, .bypassed = true, .lastTime = now};
+		}
+	}
+	gWinDown.store(gWin[0].down || gWin[1].down);
+	updateWinLeaseTimer();
 }
 
 // A release can be lost to another hook or an input-desktop change. A key the
@@ -1144,7 +1157,10 @@ WinDecision onWin(
 			reasons |= input_timing::FlagWinOwnershipLost;
 		}
 		if (key.down) {
-			if (!allowed) gTapCandidate = 0;
+			if (!allowed && gTapCandidate == ModSuper) {
+				gTapCandidate = 0;
+				reasons |= input_timing::FlagWinOwnershipLost;
+			}
 			key.lastTime = info->time;
 			return {.swallow = key.consumed, .reasons = reasons};
 		}
@@ -1648,6 +1664,7 @@ LRESULT CALLBACK hookProc(int code, WPARAM wParam, LPARAM lParam) {
 	if (gRoutingStopped.exchange(false, std::memory_order_acq_rel)) {
 		gHeld.fill({});
 		for (auto& masked: gMaskHeld) masked = false;
+		if (gTapCandidate == ModSuper) winReasons |= input_timing::FlagWinOwnershipLost;
 		gTapCandidate = 0;
 		gHoldActive = 0;
 	}
@@ -1669,11 +1686,10 @@ LRESULT CALLBACK hookProc(int code, WPARAM wParam, LPARAM lParam) {
 		// installed, routing or not: Super down/up feeds superDown(), and the
 		// releases of keys the hook swallowed must still be handled. Only bind
 		// matching and swallowing use the routing snapshot.
-		static uint32_t routingSerial = 0;
-		if (snapshot == nullptr) {
-			routingSerial = 0;
-		} else if (routingSerial != snapshot->serial) {
-			routingSerial = snapshot->serial;
+		thread_local uint32_t routingSerial = 0;
+		if (routingSerial != routing.serial) {
+			routingSerial = routing.serial;
+			if (gTapCandidate == ModSuper) winReasons |= input_timing::FlagWinOwnershipLost;
 			gTapCandidate = gHoldActive = 0;
 		}
 		auto bit = modifierBit(info->vkCode);
@@ -1814,7 +1830,7 @@ void hookThreadMain(uint64_t generation) {
 	    WINEVENT_OUTOFCONTEXT
 	);
 
-	seedPhysicalState();
+	seedPhysicalState(GetTickCount());
 	signalReady();
 
 	while (!gStopRequested.load() && GetMessageW(&msg, nullptr, 0, 0) > 0) {

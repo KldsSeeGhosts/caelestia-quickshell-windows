@@ -529,6 +529,40 @@ private slots:
 		QCOMPARE(watchdogs[1].resultCode, int64_t(1));
 	}
 
+	void winDecisionsAreExportedEvenWithoutStalls() {
+		resetAll(true);
+		gFake.foreground = reinterpret_cast<HWND>(0x1000);
+		KBDLLHOOKSTRUCT info {.vkCode = VK_LWIN, .time = 50'000};
+		auto data = reinterpret_cast<LPARAM>(&info);
+		QCOMPARE(hookProc(HC_ACTION, WM_KEYDOWN, data), LRESULT(0)); // Unverified foreground.
+		info.flags = LLKHF_UP;
+		QCOMPARE(hookProc(HC_ACTION, WM_KEYUP, data), LRESULT(0));
+
+		gForegroundIntegrity.publish(
+		    gForegroundEpoch.load(),
+		    {.window = identifyForeground(gFake.foreground), .integrity = ForegroundIntegrity::KnownBlocked}
+		);
+		QCOMPARE(hookProc(HC_ACTION, WM_KEYUP, data), LRESULT(0)); // Untracked release, refused foreground.
+		const auto now = timing::nowNs();
+		timing::record(
+		    timing::TimingKind::HookWatchdog, now, now, 0, 1, 0,
+		    static_cast<uint32_t>(timing::WatchdogEvent::Rearm)
+		); // A generic retry does not count as a keyboard rearm.
+		timing::record(
+		    timing::TimingKind::HookWatchdog, now, now, 0, 1, 2,
+		    static_cast<uint32_t>(timing::WatchdogEvent::Rearm)
+		);
+
+		const auto summary = timing::summarizeCurrent();
+		QVERIFY(summary.recentStalls.empty());
+		const auto wins = timing::summaryToJson(summary).value(QStringLiteral("winDecisions")).toObject();
+		QCOMPARE(wins.value(QStringLiteral("passThrough")).toInt(), 3);
+		QCOMPARE(wins.value(QStringLiteral("ownershipLost")).toInt(), 1);
+		QCOMPARE(wins.value(QStringLiteral("unknownForeground")).toInt(), 2);
+		QCOMPARE(wins.value(QStringLiteral("integrityRefusal")).toInt(), 1);
+		QCOMPARE(wins.value(QStringLiteral("keyboardWatchdogRearm")).toInt(), 1);
+	}
+
 	void foregroundRequestAttributesAttachAndDetach() {
 		resetAll(true);
 
