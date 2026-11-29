@@ -60,3 +60,8 @@ windows. Only measured frame borders may extend past the virtual screen.
   unknown or a bypassed Super press blocks normal chord handling.
 - The Medium hook sees the relay as connected only after the client accepts
   a `Ready` message for the initial snapshot.
+- The native fixture exercises a real Medium window refusal and disconnect
+  cleanup for both a queued and an in-flight placement.
+- Rebuilt the helper, changed shell objects, and all Windows fixtures with
+  VS 2022 14.44, clang-cl 20.1.8, and Qt 6.11.3. All 9 focused CTests and
+  all 71 portable CTests passed with offscreen Qt and software rendering.
