@@ -801,6 +801,7 @@ qs_add_portable_suite(keyboard_hook
 	${QS_WINDOWS_SRC}/input_mask.hpp
 	${QS_WINDOWS_SRC}/input_timing.cpp
 )
+target_compile_definitions(qs_suite_keyboard_hook PRIVATE QS_ELEVATED_HELPER_CLIENT)
 target_compile_definitions(qs_suite_keyboard_hook PRIVATE QS_TEST NOMINMAX WIN32_LEAN_AND_MEAN)
 target_link_libraries(qs_suite_keyboard_hook PRIVATE
 	Qt6::Gui Qt6::GuiPrivate Qt6::Qml Qt6::Test user32 advapi32
@@ -1371,6 +1372,26 @@ qs_add_portable_suite(fileview_transaction
 target_compile_definitions(qs_suite_fileview_transaction PRIVATE QS_FILEVIEW_TEST)
 target_link_libraries(qs_suite_fileview_transaction PRIVATE Qt6::Qml Qt6::Test)
 
+qs_add_portable_suite(elevated_helper
+	elevated_helper_test.cpp
+	${QS_WINDOWS_SRC}/elevated_helper/native.cpp
+	${QS_WINDOWS_SRC}/elevated_helper/protocol.cpp
+)
+target_compile_definitions(qs_suite_elevated_helper PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+target_include_directories(qs_suite_elevated_helper PRIVATE ${QS_WINDOWS_SRC})
+target_link_libraries(qs_suite_elevated_helper PRIVATE Qt6::Core Qt6::Test user32 advapi32 dwmapi)
+
+qs_add_test_executable(elevated_helper_pipe_test
+	elevated_helper_pipe_test.cpp
+	${QS_WINDOWS_SRC}/elevated_helper/client.hpp
+	${QS_WINDOWS_SRC}/elevated_helper/native.cpp
+	${QS_WINDOWS_SRC}/elevated_helper/protocol.cpp
+)
+target_compile_definitions(elevated_helper_pipe_test PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+target_include_directories(elevated_helper_pipe_test PRIVATE ${QS_WINDOWS_SRC})
+target_link_libraries(elevated_helper_pipe_test PRIVATE Qt6::Core Qt6::Test user32 advapi32 dwmapi)
+add_test(NAME elevated_helper_pipe COMMAND elevated_helper_pipe_test)
+
 # Metaobjects for the tiling fake-desktop boundary, shared by every suite in
 # the portable_tiling domain runner instead of being generated per fixture.
 add_library(qs_tiling_fakes OBJECT
@@ -1397,6 +1418,7 @@ qs_add_portable_runner(portable_core SUITES
 qs_add_portable_runner(portable_runtime SUITES
 	fs_utils ipc_limits input_settle super_drag_wait process_image_name window_action
 	idle_request fullscreen_ownership capture_affinity explorer_hang_hardening desktop_embedding
+	elevated_helper
 )
 qs_add_portable_runner(portable_tiling SUITES
 	tiling_layout tiling_observability tiling_manager tiling_drag tiling_reload
@@ -1498,11 +1520,11 @@ set(QS_TESTS_PORTABLE
 	network_wifi_route runtime_paths lazyloader app_actions dispatch_refusal hyprland_qml
 	fullscreen_ownership display_transaction clipboard_capture clipboard_writer capture_dimensions
 	erm625_native_desktop_facade network_wifi_identity capture_affinity window_stack
-	fileview_transaction desktop_embedding
+	fileview_transaction desktop_embedding elevated_helper
 )
 set(QS_TESTS_NATIVE
 	appbar_call tray_hook tray_host tray_notify keyboard_layout native_lifetime
-	notification_mirror_consent desktop_underlay capture_native daemon_handshake
+	notification_mirror_consent desktop_underlay capture_native daemon_handshake elevated_helper_pipe
 )
 # Additional hosted selection, not a replacement runtime tier. These fixtures
 # supply their own windows/services and need neither Explorer nor D3D hardware.

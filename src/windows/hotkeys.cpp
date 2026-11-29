@@ -33,6 +33,7 @@
 #include "../core/rootwrapper.hpp"
 #include "../io/ipchandler.hpp"
 #include "activation_policy.hpp"
+#include "elevated_helper/binding_policy.hpp"
 #include "input_mask.hpp"
 #include "input_settle.hpp"
 #include "keyboard_hook.hpp"
@@ -40,6 +41,10 @@
 #include "redact.hpp"
 #include "system/keyboard.hpp"
 #include "util.hpp"
+
+#ifdef QS_ELEVATED_HELPER_CLIENT
+#include "elevated_helper/client.hpp"
+#endif
 
 namespace qs::windows::hotkeys {
 
@@ -257,41 +262,11 @@ QByteArray extendDefaults(const QJsonObject& user, const QByteArray& defaults, Q
 }
 
 bool policyBindable(const KeyCombo& combo) {
-	const auto mods = combo.mods;
-	const auto vk = combo.vk;
-	const auto super = (mods & ModSuper) != 0;
-	const auto ctrl = (mods & ModCtrl) != 0;
-	const auto alt = (mods & ModAlt) != 0;
-	const auto shift = (mods & ModShift) != 0;
-
-	// Keep system, language switching, and accessibility gestures native.
-	// Check parsed virtual keys so aliases and raw VK values cannot bypass this.
+	namespace eh = elevated_helper;
+	static_assert(unsigned(ModCtrl) == unsigned(eh::Ctrl) && unsigned(ModAlt) == unsigned(eh::Alt)
+		&& unsigned(ModShift) == unsigned(eh::Shift) && unsigned(ModSuper) == unsigned(eh::Super));
 	if (combo.lone != 0) return combo.lone == ModSuper;
-	if (vk == VK_CONTROL || vk == VK_MENU || vk == VK_SHIFT || vk == VK_LWIN || vk == VK_RWIN
-	    || (vk >= VK_LSHIFT && vk <= VK_RMENU) || vk == VK_CAPITAL || vk == VK_NUMLOCK
-	    || vk == VK_SCROLL || vk == VK_KANA || vk == VK_IME_ON || vk == VK_JUNJA
-	    || vk == VK_FINAL || vk == VK_HANJA || vk == VK_IME_OFF
-	    || (vk >= VK_CONVERT && vk <= VK_MODECHANGE) || vk == VK_PROCESSKEY || vk == VK_PACKET)
-	{
-		return false;
-	}
-	if (ctrl && alt && vk == VK_DELETE) return false;
-	if (ctrl && vk == VK_SPACE) return false;
-	if (ctrl && shift && vk == VK_ESCAPE) return false;
-	if (alt && (vk == VK_TAB || vk == VK_ESCAPE || vk == VK_F4)) return false;
-	if (alt && shift && (vk == VK_SNAPSHOT || vk == VK_NUMLOCK)) return false;
-	if (super) {
-		if (vk == 'L' || vk == 'U' || vk == 'H' || vk == VK_SPACE || vk == VK_RETURN || vk == VK_ESCAPE
-		    || vk == VK_ADD || vk == VK_SUBTRACT || vk == VK_OEM_PLUS || vk == VK_OEM_MINUS)
-		{
-			return false;
-		}
-		if (ctrl && (vk == 'C' || vk == 'O' || vk == 'N' || vk == 'S' || (shift && vk == 'B')))
-		{
-			return false;
-		}
-	}
-	return true;
+	return !eh::reservedCombo(combo.mods, combo.vk);
 }
 
 bool isSurfaceOff(const Bind& bind) {
@@ -557,6 +532,50 @@ HotkeyManager::HotkeyManager(QObject* parent): QObject(parent) {
 	QObject::connect(InputMaskTracker::instance(), &InputMaskTracker::buttonPressed, this, [this] {
 		if (this->inputSettle.pending()) this->finishInputSettle(false);
 	});
+#ifdef QS_ELEVATED_HELPER_CLIENT
+	auto* helper = elevated_helper::Client::instance();
+	connect(helper, &elevated_helper::Client::connectionChanged, this, [this, helper] {
+		if (!helper->connected()) this->resetElevatedRouting();
+		emit this->elevatedHelperConnectionChanged();
+	});
+	connect(helper, &elevated_helper::Client::routingReset, this, [this](uint32_t routing) {
+		if (routing == this->elevatedSerial) this->resetElevatedRouting();
+	});
+	connect(helper, &elevated_helper::Client::triggered, this,
+	    [this](uint32_t routing, uint32_t id, elevated_helper::Phase phase) {
+		if (routing != this->elevatedSerial || id >= static_cast<uint32_t>(this->triggers.size())) return;
+		const auto& trigger = this->triggers.at(id);
+		if (trigger.binds.isEmpty()) return;
+		HookEvent event;
+		switch (phase) {
+		case elevated_helper::Phase::Press: {
+			if (trigger.kind == HookTrigger::Tap || this->elevatedPressed.contains(id)) return;
+			QList<Bind> pressed;
+			for (auto index: trigger.binds) {
+				const auto& bind = this->binds.at(index);
+				if (bind.action == Bind::Action::Global && !bind.onRelease) pressed.append(bind);
+			}
+			this->elevatedPressed.insert(id, std::move(pressed));
+			event = HookPressed;
+			break;
+		}
+		case elevated_helper::Phase::Repeat:
+			if (!trigger.repeat || !this->elevatedPressed.contains(id)) return;
+			event = HookRepeated;
+			break;
+		case elevated_helper::Phase::Release:
+			if (this->elevatedPressed.remove(id) == 0) return;
+			event = HookReleased;
+			break;
+		case elevated_helper::Phase::Tap:
+			if (trigger.kind != HookTrigger::Tap) return;
+			event = HookTapped;
+			break;
+		default: return;
+		}
+		this->onHookEvent(event, id, this->serial);
+	});
+#endif
 	QObject::connect(QCoreApplication::instance(), &QCoreApplication::aboutToQuit, this, [this] {
 		this->shuttingDown = true;
 		this->resetPolicy();
@@ -990,6 +1009,8 @@ void HotkeyManager::unregisterAll(bool resetSubmap, bool detachHook) {
 	}
 
 	this->releaseAllGlobals();
+	this->elevatedPressed.clear();
+	++this->elevatedSerial;
 	this->releaseTimer.stop();
 
 	for (const auto& trigger: this->triggers) {
@@ -1169,6 +1190,30 @@ void HotkeyManager::registerTriggers(bool drainHook) {
 		       return !trigger.binds.isEmpty() && trigger.combo.lone == ModSuper;
 	       });
 
+#ifdef QS_ELEVATED_HELPER_CLIENT
+	namespace eh = elevated_helper;
+	eh::Snapshot elevated {++this->elevatedSerial, snapshot->nativeSuperTap, {}};
+	for (qsizetype i = 0; i < this->triggers.size(); ++i) {
+		const auto& trigger = this->triggers.at(i);
+		if (trigger.binds.isEmpty()) continue;
+		const auto kind = trigger.kind == HookTrigger::Tap ? eh::Kind::Tap
+		    : trigger.kind == HookTrigger::Hold ? eh::Kind::Hold : eh::Kind::Combo;
+		if (kind == eh::Kind::Combo && !eh::relayComboAllowed(trigger.combo.mods, trigger.combo.vk))
+			continue;
+		elevated.bindings.push_back({static_cast<uint32_t>(i), kind,
+		    kind == eh::Kind::Combo ? trigger.combo.mods : trigger.combo.lone,
+		    trigger.combo.vk, trigger.repeat});
+		if (elevated.bindings.size() > eh::MaxBindings) break;
+	}
+	if (!eh::valid(elevated)) {
+		qCWarning(logHotkeys) << "The active bindings cannot fit the elevated helper protocol;"
+		                        " elevated hotkeys are disabled for this map.";
+		elevated.bindings.clear();
+	}
+	eh::Client::instance()->publish(std::move(elevated));
+	this->resetElevatedRouting();
+#endif
+
 	for (auto i = 0; i < this->triggers.size(); i++) {
 		auto& trigger = this->triggers[i];
 		if (trigger.binds.isEmpty()) continue;
@@ -1272,6 +1317,24 @@ void HotkeyManager::registerTriggers(bool drainHook) {
 }
 
 bool HotkeyManager::hookActive() const { return this->hookRequested && KeyboardHook::isRunning(); }
+
+bool HotkeyManager::elevatedHelperConnected() const {
+#ifdef QS_ELEVATED_HELPER_CLIENT
+	return elevated_helper::Client::instance()->connected();
+#else
+	return false;
+#endif
+}
+
+void HotkeyManager::resetElevatedRouting() {
+	const auto pressed = std::exchange(this->elevatedPressed, {});
+	for (const auto& binds: pressed) {
+		for (const auto& bind: binds) {
+			if (this->pressedGlobals.contains(qMakePair(bind.appid, bind.name)))
+				this->emitGlobal(bind.appid, bind.name, false, bind.policy);
+		}
+	}
+}
 
 QVariantList HotkeyManager::bindsInfo() const { return this->describeBinds(true); }
 
@@ -1430,6 +1493,7 @@ void HotkeyManager::onInputLifecycleLost() {
 	// will never arrive, so the wait must not stay armed.
 	if (this->gateActive) this->finishInputSettle(false);
 	this->releaseAllGlobals();
+	this->elevatedPressed.clear();
 	(void)this->setSubmap(QStringLiteral("reset"));
 }
 
@@ -1783,6 +1847,7 @@ Hotkeys::Hotkeys(QObject* parent): QObject(parent) {
 		if (manager->policyOwner == owner) manager->clearPolicyBinds();
 	});
 	QObject::connect(HotkeyManager::instance(), &HotkeyManager::bindsChanged, this, &Hotkeys::bindsChanged);
+	connect(manager, &HotkeyManager::elevatedHelperConnectionChanged, this, &Hotkeys::elevatedHelperConnectionChanged);
 	QObject::connect(
 	    HotkeyManager::instance(), &HotkeyManager::activeSubmapChanged,
 	    this, &Hotkeys::activeSubmapChanged
@@ -1800,6 +1865,8 @@ Hotkeys::Hotkeys(QObject* parent): QObject(parent) {
 	    &Hotkeys::chordReleaseCancelled
 	);
 }
+
+bool Hotkeys::elevatedHelperConnected() const { return HotkeyManager::instance()->elevatedHelperConnected(); }
 
 Hotkeys* Hotkeys::create(QQmlEngine* engine, QJSEngine* /*jsEngine*/) {
 	auto* hotkeys = new Hotkeys(nullptr);

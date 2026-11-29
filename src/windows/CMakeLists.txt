@@ -1,4 +1,8 @@
 qt_add_library(quickshell-windows STATIC
+	elevated_helper/client.cpp
+	elevated_helper/client.hpp
+	elevated_helper/native.cpp
+	elevated_helper/protocol.cpp
 	util.cpp
 	screen_identity.cpp
 	fullscreen_occluders.cpp
@@ -104,6 +108,7 @@ qt_add_library(quickshell-windows STATIC
 	recorder/audio_capture.cpp
 	recorder/audio_dsp.cpp
 )
+target_compile_definitions(quickshell-windows PRIVATE QS_ELEVATED_HELPER_CLIENT)
 
 qt_add_executable(brightness-probe MANUAL_FINALIZATION
 	tools/brightness_probe.cpp

@@ -235,6 +235,8 @@ private:
 		Layout* layout = nullptr;
 		Override override = Override::None;
 		bool elevated = false;
+		bool helperEligible = false;
+		[[nodiscard]] bool elevationBlocked() const { return elevated && !helperEligible; }
 		bool autoFloat = false;
 		bool waitingForConsoleFocus = false;
 		// A live Windows Terminal surface (CASCADIA_HOSTING_WINDOW_CLASS) can
