@@ -1455,7 +1455,9 @@ add_test(NAME keyboard_hook_taskbar_filter COMMAND portable_input
 )
 qs_add_portable_runner(portable_input_timing SUITES input_timing)
 qs_add_portable_runner(portable_input_settings SUITES input_settings)
-add_test(NAME input_mask COMMAND portable_input_settings --suite input_settings hookTracksSwallowedButtons)
+add_test(NAME input_mask COMMAND portable_input_settings --suite input_settings
+	hookTracksSwallowedButtons hookRecoversFromMissingButtonUp
+)
 qs_add_portable_runner(portable_network SUITES
 	network_wifi_identity native_desktop_recovery
 )

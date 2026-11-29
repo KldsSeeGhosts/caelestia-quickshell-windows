@@ -41,6 +41,7 @@ struct FakeDesktop {
 	bool nativeRaise = false;
 	DWORD nativeDelay = 500;
 	bool buttonDown = false;
+	bool swallowHookButtons = false;
 	bool persistedSetting = false;
 	int trackingSets = 0;
 	int nativeRaiseOrDelaySets = 0;
@@ -246,7 +247,7 @@ LRESULT WINAPI fakeNextHook(HHOOK, int, WPARAM, LPARAM) { return 0; }
 #undef CallNextHookEx
 
 namespace qs::windows {
-bool SuperDragManager::onMouseHook(WPARAM, const MSLLHOOKSTRUCT*) { return true; }
+bool SuperDragManager::onMouseHook(WPARAM, const MSLLHOOKSTRUCT*) { return g.swallowHookButtons; }
 void SuperDragManager::onHookStopped() {}
 void DesktopDropManager::onMouseHook(WPARAM, const MSLLHOOKSTRUCT*) {}
 bool hotkeys::KeyboardHook::superDown() { return false; }
@@ -405,6 +406,7 @@ private slots:
 		g.buttonDown = false;
 
 		moveOver(SecondApp);
+		g.swallowHookButtons = true;
 		hookButton(WM_LBUTTONDOWN);
 		QTest::qWait(25);
 		hookButton(WM_LBUTTONUP);
@@ -516,6 +518,7 @@ private slots:
 	}
 
 	void hookTracksSwallowedButtons() {
+		g.swallowHookButtons = true;
 		QVERIFY(!InputMaskTracker::mouseButtonsDown());
 		hookButton(WM_LBUTTONDOWN);
 		hookButton(WM_XBUTTONDOWN, MAKEWPARAM(0, XBUTTON2));
@@ -524,6 +527,25 @@ private slots:
 		QVERIFY(InputMaskTracker::mouseButtonsDown());
 		hookButton(WM_XBUTTONUP, MAKEWPARAM(0, XBUTTON2));
 		QVERIFY(!InputMaskTracker::mouseButtonsDown());
+	}
+
+	void hookRecoversFromMissingButtonUp() {
+		InputSettings settings;
+		settings.setFocusFollowsMouseDelayMs(0);
+		settings.setFocusFollowsMouse(true);
+
+		g.buttonDown = true;
+		hookButton(WM_LBUTTONDOWN);
+		QVERIFY(InputMaskTracker::mouseButtonsDown());
+		moveOver(SecondApp);
+		QTest::qWait(25);
+		QCOMPARE(g.foreground, window(FirstApp));
+
+		// The release inside an elevated window never reaches the hook.
+		g.buttonDown = false;
+		QVERIFY(!InputMaskTracker::mouseButtonsDown());
+		moveOver(SecondApp);
+		QTRY_COMPARE(g.foreground, window(SecondApp));
 	}
 };
 
