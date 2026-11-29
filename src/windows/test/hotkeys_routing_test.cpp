@@ -1,6 +1,10 @@
 #include <qcoreapplication.h>
 #include <qjsondocument.h>
+#include <qqmlcomponent.h>
+#include <qqmlcontext.h>
+#include <qscopeguard.h>
 #include <qsignalspy.h>
+#include <qtemporarydir.h>
 #include <qtest.h>
 
 // The fixture opens HotkeyManager's private members before anything else
@@ -19,8 +23,15 @@ using qs::windows::hotkeys::shouldRegisterHotkey;
 using qs::windows::hotkeys::supervisorOwnsChord;
 using qs::windows::hotkeys::swallowModifierRelease;
 
+namespace hotkey_fixture {
+bool trackedKeyDown = false;
+}
+
+bool qs::windows::hotkeys::KeyboardHook::anyTrackedKeyDown() { return hotkey_fixture::trackedKeyDown; }
+
 class RoutingShortcut: public QObject {
 	Q_OBJECT;
+	Q_PROPERTY(QString name MEMBER shortcutName NOTIFY nameChanged);
 
 public:
 	explicit RoutingShortcut(const QString& name) {
@@ -30,14 +41,26 @@ public:
 	int presses = 0;
 	int releases = 0;
 	std::optional<qs::windows::ActivationSource> source;
+	QString shortcutName;
+
+signals:
+	void nameChanged();
+	void receivedPress();
 
 public slots:
 	void pressed() {
 		this->presses++;
 		this->source = qs::windows::currentActivationSource();
+		emit this->receivedPress();
 	}
 	void released() { this->releases++; }
 };
+
+static QVariantMap policyEntry(
+    const QString& keys, const QString& name, bool onRelease = false
+) {
+	return {{"keys", keys}, {"action", "global"}, {"name", name}, {"onRelease", onRelease}};
+}
 
 class HotkeysRoutingTest: public QObject {
 	Q_OBJECT;
@@ -102,7 +125,9 @@ private slots:
 	void cleanup() {
 		auto* manager = qs::windows::hotkeys::HotkeyManager::instance();
 		manager->unregisterAll();
+		manager->resetPolicy();
 		manager->binds.clear();
+		manager->shortcuts.clear();
 		// Reset the fake hook between cases. With the taskbar policy enabled,
 		// an empty map intentionally keeps the production hook running.
 		manager->hookRequested = false;
@@ -112,6 +137,235 @@ private slots:
 		hotkey_fixture::registerChords = false;
 		hotkey_fixture::canStart = true;
 		hotkey_fixture::generation = 1;
+		hotkey_fixture::trackedKeyDown = false;
+	}
+
+	void qmlPolicyRoutesOnlyAvailableShortcuts() {
+		using namespace qs::windows::hotkeys;
+		auto* manager = HotkeyManager::instance();
+		Hotkeys hotkeys(nullptr);
+		QQmlEngine engine;
+		engine.rootContext()->setContextProperty("hotkeys", &hotkeys);
+		QQmlComponent component(&engine);
+		component.setData(R"(
+			import QtQml
+			QtObject {
+				readonly property bool oneArgument: hotkeys.setPolicyBinds([
+					{ keys: "Ctrl+Escape", action: "global", name: "start" },
+					{ keys: "Super+S", action: "global", name: "search", description: "Search" },
+					{ keys: "Super+Q", action: "global", name: "search" },
+					{ keys: "Super+A", action: "global", name: "quickSettings", surface: "quickSettings" },
+					{ keys: "Super+W", action: "global", name: "caelestia:surfaceOff", surface: "widgets" },
+					{ keys: "Super+X", action: "global", name: "powerMenu", onRelease: true }
+				])
+				function applyBoth(): bool {
+					return hotkeys.setPolicyBinds([], ["Super", {keys: "Super+N", surface: "notifications"}])
+				}
+			}
+		)", QUrl());
+		QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+		const auto instance = std::unique_ptr<QObject>(component.create());
+		QVERIFY2(instance != nullptr, qPrintable(component.errorString()));
+		QVERIFY(instance->property("oneArgument").toBool());
+		QCOMPARE(hotkeys.loadedBinds().size(), 0);
+		QCOMPARE(hotkeys.binds().size(), 6);
+		QCOMPARE(hotkey_fixture::snapshot->triggers.size(), size_t(1));
+		QVERIFY(hotkey_fixture::snapshot->nativeSuperTap);
+		QCOMPARE(hotkey_fixture::snapshot->triggers.front().combo, (KeyCombo {.mods = ModSuper, .vk = 'W'}));
+		// surfaceOff is neither a shortcut dispatch nor a missing target.
+		RoutingShortcut off("surfaceOff");
+		off.setProperty("appid", "caelestia");
+		hotkeys.registerShortcut(&off);
+		manager->onHookEvent(HookPressed, 0, manager->serial);
+		manager->onHookEvent(HookReleased, 0, manager->serial);
+		QCOMPARE(off.presses, 0);
+		QCOMPARE(off.releases, 0);
+		QVERIFY(manager->pressedGlobals.isEmpty());
+
+		RoutingShortcut start("start"), search("search"), settings("quickSettings"), power("powerMenu");
+		for (auto* shortcut: {&start, &search, &settings, &power}) hotkeys.registerShortcut(shortcut);
+		QCOMPARE(hotkey_fixture::snapshot->triggers.size(), size_t(6));
+		QCOMPARE(hotkey_fixture::snapshot->triggers.front().combo, (KeyCombo {.mods = ModCtrl, .vk = VK_ESCAPE}));
+		const auto serial = manager->serial;
+		manager->onHookEvent(HookPressed, 0, serial);
+		QCOMPARE(start.presses, 1);
+		manager->onHookEvent(HookReleased, 5, serial);
+		QCOMPARE(power.presses, 1);
+		QCOMPARE(power.releases, 1);
+
+		bool applied = false;
+		QVERIFY(QMetaObject::invokeMethod(instance.get(), "applyBoth", Q_RETURN_ARG(bool, applied)));
+		QVERIFY(applied);
+		QCOMPARE(manager->policyReleases.size(), 2);
+		QVERIFY(manager->triggers.isEmpty());
+		QCOMPARE(start.releases, 1);
+		manager->onHookEvent(HookPressed, 0, serial);
+		QCOMPARE(start.presses, 1); // A queued event from the removed policy.
+	}
+
+	void policyReleaseRestoresOnlyShippedChords() {
+		using namespace qs::windows::hotkeys;
+		auto* manager = HotkeyManager::instance();
+		QTemporaryDir root;
+		QVERIFY(root.isValid());
+		const auto originalOverride = qgetenv("CAELESTIA_WINDOWS_KEYBINDS");
+		const auto revert = qScopeGuard([&] {
+			if (originalOverride.isNull()) qunsetenv("CAELESTIA_WINDOWS_KEYBINDS");
+			else qputenv("CAELESTIA_WINDOWS_KEYBINDS", originalOverride);
+			manager->watcher.removePaths(manager->watcher.files() + manager->watcher.directories());
+			manager->reloadTimer.stop();
+			manager->shellDir.clear();
+			manager->loaded = manager->parsed = false;
+		});
+		QVERIFY(QDir(root.path()).mkpath("defaults/windows"));
+		QFile defaults(root.filePath("defaults/windows/keybinds.json"));
+		const auto shipped = QByteArray(R"({"binds":[
+			{"keys":"Super","action":"global","name":"caelestia:launcher","surface":"start","onRelease":true},
+			{"keys":"Super+N","action":"global","name":"caelestia:notifications","surface":"notifications"},
+			{"keys":"Super+A","action":"global","name":"caelestia:dashboard"},
+			{"keys":"Super+S","action":"global","name":"caelestia:search","since":"test"}
+		]})");
+		QVERIFY(defaults.open(QIODevice::WriteOnly));
+		QCOMPARE(defaults.write(shipped), shipped.size());
+		defaults.close();
+
+		QFile user(root.filePath("keybinds.json"));
+		auto custom = QByteArray(R"({"extends":"defaults","binds":[
+			{"base":"global:caelestia:dashboard","keys":"Win+A"},
+			{"keys":"Win+X","action":"global","name":"my-power"}
+		]})");
+		QVERIFY(user.open(QIODevice::WriteOnly));
+		QCOMPARE(user.write(custom), custom.size());
+		user.close();
+		QVERIFY(qputenv("CAELESTIA_WINDOWS_KEYBINDS", user.fileName().toLocal8Bit()));
+		manager->setShellDir(root.path());
+		QCOMPARE(manager->triggers.size(), 5);
+
+		const QVariantList releases {
+		    "Super",
+		    QVariantMap {{"keys", "Win+N"}, {"identity", "global:caelestia:notifications"}, {"surface", "notifications"}},
+		    "Super+A",
+		    "Super+X",
+		};
+		const QVariantList binds {
+		    policyEntry("Super+A", "caelestia:surfaceOff"),
+		    policyEntry("Super+X", "caelestia:surfaceOff"),
+		};
+		QVERIFY(manager->setPolicyBinds(binds, releases));
+		QCOMPARE(manager->triggers.size(), 3);
+		QVERIFY(hotkey_fixture::snapshot->nativeSuperTap);
+		const auto hasChord = [&](KeyCombo combo) {
+			return std::ranges::any_of(manager->triggers, [&](const auto& trigger) { return trigger.combo == combo; });
+		};
+		QVERIFY(!hasChord({.lone = ModSuper}));
+		QVERIFY(!hasChord({.mods = ModSuper, .vk = 'N'}));
+		QVERIFY(hasChord({.mods = ModSuper, .vk = 'A'}));
+		QVERIFY(hasChord({.mods = ModSuper, .vk = 'X'}));
+		for (const auto& trigger: manager->triggers) {
+			QVERIFY(!manager->binds.at(trigger.binds.first()).policy);
+		}
+
+		QVERIFY(manager->setPolicyBinds(binds, {
+		    QVariantMap {{"keys", "Super+N"}, {"identity", "global:caelestia:wrong"}},
+		    QVariantMap {{"keys", "Super+N"}, {"surface", "wrong"}},
+		}));
+		QCOMPARE(manager->triggers.size(), 5);
+		QVERIFY(!hotkey_fixture::snapshot->nativeSuperTap);
+		QVERIFY(manager->setPolicyBinds(binds, releases));
+		manager->clearPolicyBinds();
+		QCOMPARE(manager->triggers.size(), 5);
+		QVERIFY(manager->setPolicyBinds(binds, releases));
+		manager->reload();
+		QCOMPARE(manager->triggers.size(), 5);
+		QCOMPARE(manager->binds.size(), 5);
+		QVERIFY(user.open(QIODevice::ReadOnly));
+		QCOMPARE(user.readAll(), custom);
+		QVERIFY(defaults.open(QIODevice::ReadOnly));
+		QCOMPARE(defaults.readAll(), shipped);
+
+		// The normal profile format also gets new shipped defaults via
+		// mergeDefaults. Releases must distinguish them from explicit binds.
+		user.close();
+		custom = R"({"binds":[{"keys":"Super+N","action":"global","name":"caelestia:notifications"}]})";
+		QVERIFY(user.open(QIODevice::WriteOnly | QIODevice::Truncate));
+		QCOMPARE(user.write(custom), custom.size());
+		user.close();
+		manager->reload();
+		QCOMPARE(manager->triggers.size(), 2);
+		QVERIFY(manager->setPolicyBinds({}, {"Super+N", "Super+S"}));
+		QCOMPARE(manager->triggers.size(), 1);
+		QVERIFY(hasChord({.mods = ModSuper, .vk = 'N'}));
+	}
+
+	void invalidPolicyDoesNotChangeRouting() {
+		using namespace qs::windows::hotkeys;
+		auto* manager = HotkeyManager::instance();
+		QVERIFY(manager->setPolicyBinds({policyEntry("Super+W", "caelestia:surfaceOff")}));
+		const auto snapshot = hotkey_fixture::snapshot;
+		for (const auto* reserved: {
+		         "Ctrl+Alt+Delete", "Super+L", "Ctrl+Shift+Escape", "Super+Space", "Super+Shift+Space",
+		         "Super+Ctrl+Return", "Super+U", "Alt+Shift+PrintScreen", "Win+0x20", "0x5B",
+		     })
+		{
+			QVERIFY(!manager->setPolicyBinds({policyEntry(reserved, "caelestia:surfaceOff")}));
+			QVERIFY(hotkey_fixture::snapshot == snapshot);
+		}
+		QVERIFY(!manager->setPolicyBinds({}, {QVariantMap {{"keys", "Super"}, {"identity", 10}}}));
+		QVERIFY(hotkey_fixture::snapshot == snapshot);
+	}
+
+	void policyListenerDisappearancePassesThroughAndKeepsOff() {
+		using namespace qs::windows::hotkeys;
+		auto* manager = HotkeyManager::instance();
+		auto first = std::make_unique<RoutingShortcut>("launcher");
+		manager->registerShortcut(first.get());
+		QVERIFY(manager->setPolicyBinds({
+		    policyEntry("Super", "launcher", true),
+		    policyEntry("Super+W", "caelestia:surfaceOff"),
+		}));
+		const auto serial = manager->serial;
+		QCOMPARE(manager->triggers.size(), 2);
+		QVERIFY(!hotkey_fixture::snapshot->nativeSuperTap);
+		QVERIFY(manager->setPolicyBinds({
+		    policyEntry("Super", "launcher", true),
+		    policyEntry("Super+W", "caelestia:surfaceOff"),
+		}));
+		QCOMPARE(manager->serial, serial);
+
+		first.reset();
+		QCOMPARE(manager->triggers.size(), 1);
+		QVERIFY(hotkey_fixture::snapshot->nativeSuperTap);
+		RoutingShortcut second("launcher");
+		manager->registerShortcut(&second);
+		QCOMPARE(manager->triggers.size(), 2);
+		second.setProperty("name", "differentTarget");
+		QCOMPARE(manager->triggers.size(), 1);
+		second.setProperty("name", "launcher");
+		QCOMPARE(manager->triggers.size(), 2);
+		manager->unregisterShortcut(&second);
+		QCOMPARE(manager->triggers.size(), 1);
+		QCOMPARE(hotkey_fixture::snapshot->triggers.front().combo.vk, uint8_t('W'));
+	}
+
+	void clearingLastPolicyRouteBalancesPressAndDrainsPhysicalKeys() {
+		using namespace qs::windows::hotkeys;
+		auto* manager = HotkeyManager::instance();
+		RoutingShortcut power("powerMenu");
+		manager->registerShortcut(&power);
+		QVERIFY(manager->setPolicyBinds({policyEntry("Super+X", "powerMenu", true)}));
+		QObject::connect(&power, &RoutingShortcut::receivedPress, manager, &HotkeyManager::clearPolicyBinds);
+		hotkey_fixture::trackedKeyDown = true;
+		manager->onHookEvent(HookReleased, 0, manager->serial);
+		QCOMPARE(power.presses, 1);
+		QCOMPARE(power.releases, 1);
+		QVERIFY(manager->triggers.isEmpty());
+		QVERIFY(hotkey_fixture::snapshot->triggers.empty());
+		QVERIFY(manager->hookActive());
+		if (!taskbarShortcutFilterEnabled()) {
+			QVERIFY(manager->routingDrainTimer.isActive());
+			hotkey_fixture::trackedKeyDown = false;
+			QTRY_VERIFY(!manager->hookActive());
+		}
 	}
 
 	void submapMembershipRoutesOnlyTheGlobalMapInitially() {

@@ -1576,6 +1576,88 @@ private slots:
 		QCOMPARE(desktop.otherChainCalls, 4);
 	}
 
+	void releasedStartAndNotificationsStayNativeWithWidgetsOff() {
+		auto snapshot = std::make_shared<HookSnapshot>();
+		snapshot->serial = 21;
+		snapshot->nativeSuperTap = true;
+		snapshot->triggers.push_back({.kind = HookTrigger::Combo, .combo = {.mods = ModSuper, .vk = 'W'}});
+		KeyboardHook::setSnapshot(snapshot);
+
+		physical(VK_LWIN, false, 100);
+		QVERIFY(desktop.down[VK_LWIN]);
+		physical(VK_LWIN, true, 150);
+		QVERIFY(desktop.startOpened);
+		QVERIFY(!desktop.down[VK_LWIN]);
+		QCOMPARE(desktop.injections, 0);
+		QVERIFY(desktop.posted.empty());
+
+		desktop.startOpened = false;
+		desktop.delivered.clear();
+		physical(VK_LWIN, false, 200);
+		physical('N', false, 210);
+		physical('N', true, 220);
+		physical(VK_LWIN, true, 230);
+		QCOMPARE(desktop.delivered.size(), size_t(4));
+		QVERIFY(!desktop.startOpened);
+		QVERIFY(desktop.posted.empty());
+
+		desktop.delivered.clear();
+		physical(VK_LWIN, false, 300);
+		physical('W', false, 310);
+		physical('W', true, 320);
+		physical(VK_LWIN, true, 330);
+		QCOMPARE(desktop.posted, (std::vector<HookEvent>{HookPressed, HookReleased}));
+		QVERIFY(!desktop.startOpened);
+		QVERIFY(!desktop.down[VK_LWIN]);
+		QVERIFY(std::ranges::none_of(desktop.delivered, [](const auto& event) { return event.vkCode == 'W'; }));
+	}
+
+	void policySwapsKeepTheOwnerOfAnInFlightChord() {
+		auto shell = std::make_shared<HookSnapshot>();
+		shell->serial = 31;
+		shell->triggers.push_back({.kind = HookTrigger::Combo, .combo = {.mods = ModSuper, .vk = 'N'}});
+		auto native = std::make_shared<HookSnapshot>();
+		native->serial = 32;
+		native->nativeSuperTap = true;
+
+		KeyboardHook::setSnapshot(shell);
+		physical(VK_LWIN, false, 100);
+		physical('N', false, 110);
+		KeyboardHook::setSnapshot(native);
+		physical('N', false, 120);
+		physical('N', true, 130);
+		physical(VK_LWIN, true, 140);
+		QCOMPARE(desktop.posted, (std::vector<HookEvent>{HookPressed, HookRepeated, HookReleased}));
+		QVERIFY(desktop.delivered.empty());
+		QVERIFY(!KeyboardHook::anyTrackedKeyDown());
+
+		desktop.posted.clear();
+		physical(VK_RWIN, false, 200);
+		physical('N', false, 210);
+		KeyboardHook::setSnapshot(shell);
+		physical('N', false, 220);
+		physical('N', true, 230);
+		physical(VK_RWIN, true, 240);
+		QVERIFY(desktop.posted.empty());
+		QCOMPARE(desktop.delivered.size(), size_t(5));
+		QVERIFY(!desktop.down['N']);
+		QVERIFY(!desktop.down[VK_RWIN]);
+		QVERIFY(!desktop.startOpened);
+		QVERIFY(!KeyboardHook::anyTrackedKeyDown());
+
+		// A native Start press cannot turn into a shell tap on key-up.
+		KeyboardHook::setSnapshot(native);
+		physical(VK_LWIN, false, 300);
+		shell = std::make_shared<HookSnapshot>();
+		shell->serial = 33;
+		shell->triggers.push_back({.kind = HookTrigger::Tap, .combo = {.lone = ModSuper}});
+		KeyboardHook::setSnapshot(shell);
+		physical(VK_LWIN, true, 310);
+		QVERIFY(desktop.startOpened);
+		QVERIFY(!desktop.down[VK_LWIN]);
+		QVERIFY(desktop.posted.empty());
+	}
+
 	void newerHookCannotBreakBareWin_data() {
 		QTest::addColumn<int>("vk");
 		QTest::addColumn<bool>("mutate");

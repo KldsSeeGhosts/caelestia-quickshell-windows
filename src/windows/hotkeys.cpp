@@ -17,6 +17,7 @@
 #include <qjsvalue.h>
 #include <qlogging.h>
 #include <qloggingcategory.h>
+#include <qmetatype.h>
 #include <qmetaobject.h>
 #include <qobject.h>
 #include <qpointer.h>
@@ -53,6 +54,7 @@ constexpr UINT WM_QS_INPUT_RESET = WM_APP + 33;
 constexpr auto DEFAULT_FILE = "defaults/windows/keybinds.json";
 
 constexpr int RELEASE_POLL_MS = 15;
+constexpr int MAX_ROUTING_DRAIN_POLLS = 2000; // 30 seconds if a key-up is lost.
 
 HKL activeKeyboardLayout() {
 	auto* foreground = GetForegroundWindow();
@@ -208,7 +210,7 @@ QStringList defaultBindIds(const QJsonArray& binds) {
 	return ids;
 }
 
-QByteArray extendDefaults(const QJsonObject& user, const QByteArray& defaults) {
+QByteArray extendDefaults(const QJsonObject& user, const QByteArray& defaults, QStringList& defaultIds) {
 	auto defaultBinds = QJsonDocument::fromJson(defaults).object().value("binds").toArray();
 	auto ids = defaultBindIds(defaultBinds);
 
@@ -240,6 +242,9 @@ QByteArray extendDefaults(const QJsonObject& user, const QByteArray& defaults) {
 		}
 
 		merged.append(object);
+		// An inherited entry is shipped. A remapped or disabled entry is
+		// explicit user intent, even when it keeps the original chord.
+		defaultIds.append(override.isEmpty() ? ids.at(i) : QString());
 	}
 
 	for (const auto& base: overrides.keys()) {
@@ -249,6 +254,48 @@ QByteArray extendDefaults(const QJsonObject& user, const QByteArray& defaults) {
 	for (const auto& entry: added) merged.append(entry);
 
 	return QJsonDocument(QJsonObject {{"binds", merged}}).toJson(QJsonDocument::Compact);
+}
+
+bool policyBindable(const KeyCombo& combo) {
+	const auto mods = combo.mods;
+	const auto vk = combo.vk;
+	const auto super = (mods & ModSuper) != 0;
+	const auto ctrl = (mods & ModCtrl) != 0;
+	const auto alt = (mods & ModAlt) != 0;
+	const auto shift = (mods & ModShift) != 0;
+
+	// Keep system, language switching, and accessibility gestures native.
+	// Check parsed virtual keys so aliases and raw VK values cannot bypass this.
+	if (combo.lone != 0) return combo.lone == ModSuper;
+	if (vk == VK_CONTROL || vk == VK_MENU || vk == VK_SHIFT || vk == VK_LWIN || vk == VK_RWIN
+	    || (vk >= VK_LSHIFT && vk <= VK_RMENU) || vk == VK_CAPITAL || vk == VK_NUMLOCK
+	    || vk == VK_SCROLL || vk == VK_KANA || vk == VK_IME_ON || vk == VK_JUNJA
+	    || vk == VK_FINAL || vk == VK_HANJA || vk == VK_IME_OFF
+	    || (vk >= VK_CONVERT && vk <= VK_MODECHANGE) || vk == VK_PROCESSKEY || vk == VK_PACKET)
+	{
+		return false;
+	}
+	if (ctrl && alt && vk == VK_DELETE) return false;
+	if (ctrl && vk == VK_SPACE) return false;
+	if (ctrl && shift && vk == VK_ESCAPE) return false;
+	if (alt && (vk == VK_TAB || vk == VK_ESCAPE || vk == VK_F4)) return false;
+	if (alt && shift && (vk == VK_SNAPSHOT || vk == VK_NUMLOCK)) return false;
+	if (super) {
+		if (vk == 'L' || vk == 'U' || vk == 'H' || vk == VK_SPACE || vk == VK_RETURN || vk == VK_ESCAPE
+		    || vk == VK_ADD || vk == VK_SUBTRACT || vk == VK_OEM_PLUS || vk == VK_OEM_MINUS)
+		{
+			return false;
+		}
+		if (ctrl && (vk == 'C' || vk == 'O' || vk == 'N' || vk == 'S' || (shift && vk == 'B')))
+		{
+			return false;
+		}
+	}
+	return true;
+}
+
+bool isSurfaceOff(const Bind& bind) {
+	return bind.policy && bind.appid == "caelestia" && bind.name == "surfaceOff";
 }
 
 bool parseMouseKeys(const QString& text, KeyCombo& combo) {
@@ -495,6 +542,14 @@ HotkeyManager::HotkeyManager(QObject* parent): QObject(parent) {
 
 	this->releaseTimer.setInterval(RELEASE_POLL_MS);
 	QObject::connect(&this->releaseTimer, &QTimer::timeout, this, &HotkeyManager::pollReleases);
+	this->routingDrainTimer.setInterval(RELEASE_POLL_MS);
+	QObject::connect(&this->routingDrainTimer, &QTimer::timeout, this, [this] {
+		if (++this->routingDrainPolls < MAX_ROUTING_DRAIN_POLLS && KeyboardHook::anyTrackedKeyDown()) return;
+		this->routingDrainTimer.stop();
+		KeyboardHook::stop();
+		this->hookRequested = false;
+		emit this->bindsChanged();
+	});
 
 	QObject::connect(&this->watcher, &QFileSystemWatcher::fileChanged, this, &HotkeyManager::scheduleReload);
 	QObject::connect(&this->watcher, &QFileSystemWatcher::directoryChanged, this, &HotkeyManager::scheduleReload);
@@ -503,6 +558,8 @@ HotkeyManager::HotkeyManager(QObject* parent): QObject(parent) {
 		if (this->inputSettle.pending()) this->finishInputSettle(false);
 	});
 	QObject::connect(QCoreApplication::instance(), &QCoreApplication::aboutToQuit, this, [this] {
+		this->shuttingDown = true;
+		this->resetPolicy();
 		this->unregisterAll();
 		KeyboardHook::stop();
 		this->hookRequested = false;
@@ -510,6 +567,7 @@ HotkeyManager::HotkeyManager(QObject* parent): QObject(parent) {
 }
 
 HotkeyManager::~HotkeyManager() {
+	this->shuttingDown = true;
 	this->unregisterAll();
 	KeyboardHook::stop();
 
@@ -523,7 +581,10 @@ void HotkeyManager::setShellDir(const QString& shellDir) {
 	if (shellDir.isEmpty() || QDir::isRelativePath(shellDir)) return;
 	// A new QML generation must not inherit the previous generation's mode.
 	(void)this->setSubmap(QStringLiteral("reset"));
-	if (this->loaded && shellDir == this->shellDir) return;
+	if (this->loaded && shellDir == this->shellDir) {
+		this->clearPolicyBinds();
+		return;
+	}
 
 	this->shellDir = shellDir;
 	this->loaded = true;
@@ -534,6 +595,101 @@ void HotkeyManager::setShellDir(const QString& shellDir) {
 void HotkeyManager::reload() {
 	this->parsed = false;
 	this->loadFile();
+}
+
+bool HotkeyManager::setPolicyBinds(const QVariantList& binds, const QVariantList& release) {
+	return this->applyPolicyBinds(binds, release, nullptr);
+}
+
+bool HotkeyManager::applyPolicyBinds(
+    const QVariantList& binds, const QVariantList& release, QObject* owner
+) {
+	if (this->shuttingDown) return false;
+	auto policy = QList<Bind>();
+	auto releases = QList<PolicyRelease>();
+
+	for (const auto& entry: binds) {
+		const auto object = QJsonObject::fromVariantMap(entry.toMap());
+		auto bind = Bind();
+		auto error = QString();
+		bind.keys = object.value("keys").toString();
+		bind.surface = object.value("surface").toString();
+		bind.description = object.value("description").toString();
+		bind.onRelease = object.value("onRelease").toBool();
+		bind.action = Bind::Action::Global;
+		bind.policy = true;
+		parseGlobalName(object, bind);
+
+		if (object.value("action").toString() != "global"
+		    || (object.contains("onRelease") && !object.value("onRelease").isBool())
+		    || bind.appid.isEmpty()
+		    || bind.name.isEmpty() || !parseKeys(bind.keys, bind.combo, error)
+		    || !policyBindable(bind.combo)
+		    || std::ranges::any_of(policy, [&](const Bind& other) { return other.combo == bind.combo; }))
+		{
+			return false;
+		}
+		policy.append(bind);
+	}
+
+	for (const auto& entry: release) {
+		const auto object = entry.toMap();
+		for (const auto* field: {"identity", "surface"}) {
+			if (object.contains(field) && object.value(field).metaType().id() != QMetaType::QString) {
+				return false;
+			}
+		}
+		auto spec = PolicyRelease {
+		    .keys = entry.metaType().id() == QMetaType::QString ? entry.toString()
+		                                                      : object.value("keys").toString(),
+		    .identity = object.value("identity").toString(),
+		    .surface = object.value("surface").toString(),
+		};
+		auto error = QString();
+		if (!parseKeys(spec.keys, spec.combo, error)) return false;
+		releases.append(spec);
+	}
+
+	auto existing = this->binds.cbegin();
+	while (existing != this->binds.cend() && !existing->policy) ++existing;
+	this->policyOwner = owner;
+	if (releases == this->policyReleases
+	    && std::equal(existing, this->binds.cend(), policy.cbegin(), policy.cend(), [](const Bind& a, const Bind& b) {
+		       return a.keys == b.keys && a.combo == b.combo && a.appid == b.appid
+		           && a.name == b.name && a.onRelease == b.onRelease && a.surface == b.surface
+		           && a.description == b.description;
+	       }))
+	{
+		return true;
+	}
+
+	this->binds.removeIf([](const Bind& bind) { return bind.policy; });
+	this->binds.append(policy);
+	this->policyReleases = std::move(releases);
+	this->rebuildPolicyRouting();
+	return true;
+}
+
+void HotkeyManager::clearPolicyBinds() { this->setPolicyBinds({}); }
+
+void HotkeyManager::resetPolicy() {
+	this->policyOwner = nullptr;
+	this->policyReleases.clear();
+	this->binds.removeIf([](const Bind& bind) { return bind.policy; });
+}
+
+bool HotkeyManager::policyApplied() const {
+	return !this->policyReleases.isEmpty() || std::ranges::any_of(this->binds, &Bind::policy);
+}
+
+void HotkeyManager::rebuildPolicyRouting() {
+	auto pressed = std::exchange(this->pressedGlobals, {});
+	// Publish one replacement snapshot. The hook keeps ownership of keys
+	// already down, and the new serial rejects queued events from the old map.
+	this->unregisterAll(false, false);
+	this->registerAll(true);
+	for (const auto& [appid, name]: pressed) this->emitGlobal(appid, name, false);
+	emit this->bindsChanged();
 }
 
 bool HotkeyManager::setSubmap(const QString& name, QString* refusal) {
@@ -618,23 +774,29 @@ void HotkeyManager::loadFile() {
 	if (path.isEmpty() || !QFileInfo::exists(path)) path = this->defaultFilePath();
 
 	QByteArray data;
+	QStringList defaultIds;
 	auto file = QFile(path);
 	if (path.isEmpty() || !file.open(QFile::ReadOnly)) path.clear();
 	else data = file.readAll();
 
+	const auto userConfig = !path.isEmpty() && path == this->userFilePath();
 	auto extends = false;
-	if (!path.isEmpty() && path == this->userFilePath()) {
+	if (userConfig) {
 		auto user = QJsonDocument::fromJson(data).object();
 		if (user.value("extends").toString() == "defaults") {
 			auto defaults = QFile(this->defaultFilePath());
 			if (defaults.open(QFile::ReadOnly)) {
-				data = extendDefaults(user, defaults.readAll());
+				data = extendDefaults(user, defaults.readAll(), defaultIds);
 				extends = true;
 			}
 		}
+	} else if (!path.isEmpty()) {
+		defaultIds = defaultBindIds(QJsonDocument::fromJson(data).object().value("binds").toArray());
 	}
 
-	if (!this->parsed || path != this->mConfigPath || data != this->loadedData) {
+	if (!this->parsed || path != this->mConfigPath || data != this->loadedData
+	    || defaultIds != this->loadedDefaultIds)
+	{
 		if (path.isEmpty()) {
 			auto looked = QStringList {this->userFilePath(), this->defaultFilePath()};
 			looked.removeAll(QString());
@@ -646,11 +808,16 @@ void HotkeyManager::loadFile() {
 		this->parsed = true;
 		this->mConfigPath = path;
 		this->loadedData = data;
+		this->loadedDefaultIds = defaultIds;
 
-		this->unregisterAll();
-		this->parse(data, path);
-		if (!extends && !path.isEmpty() && path == this->userFilePath()) this->mergeDefaults();
-		this->registerAll();
+		const auto drainHook = this->policyApplied() || this->routingDrainTimer.isActive();
+		auto pressed = drainHook ? std::exchange(this->pressedGlobals, {}) : QList<QPair<QString, QString>>();
+		this->unregisterAll(true, !drainHook);
+		this->resetPolicy();
+		this->parse(data, path, defaultIds);
+		if (!extends && userConfig) this->mergeDefaults();
+		this->registerAll(drainHook);
+		for (const auto& [appid, name]: pressed) this->emitGlobal(appid, name, false);
 		emit this->bindsChanged();
 	}
 
@@ -667,7 +834,7 @@ void HotkeyManager::mergeDefaults() {
 	if (introduced.isEmpty()) return;
 
 	auto userBinds = this->binds;
-	this->parse(data, defaultPath);
+	this->parse(data, defaultPath, defaultBindIds(QJsonDocument::fromJson(data).object().value("binds").toArray()));
 	auto defaults = this->binds;
 	this->binds = userBinds;
 
@@ -711,7 +878,7 @@ void HotkeyManager::updateWatches() {
 	}
 }
 
-void HotkeyManager::parse(const QByteArray& data, const QString& path) {
+void HotkeyManager::parse(const QByteArray& data, const QString& path, const QStringList& defaultIds) {
 	this->binds.clear();
 	if (data.isEmpty()) return;
 
@@ -735,6 +902,8 @@ void HotkeyManager::parse(const QByteArray& data, const QString& path) {
 		bind.submap = object.value("submap").toString();
 		if (bind.submap == QStringLiteral("reset")) bind.submap.clear();
 		bind.description = object.value("description").toString();
+		bind.surface = object.value("surface").toString();
+		bind.defaultIdentity = defaultIds.value(i);
 		bind.onRelease = object.value("onRelease").toBool();
 		bind.repeat = object.value("repeat").toBool();
 		bind.preferRegister = object.value("register").toBool();
@@ -814,8 +983,11 @@ void HotkeyManager::parse(const QByteArray& data, const QString& path) {
 	                   << qs::windows::logPath(path);
 }
 
-void HotkeyManager::unregisterAll(bool resetSubmap) {
-	if (this->gateActive) this->finishInputSettle(false);
+void HotkeyManager::unregisterAll(bool resetSubmap, bool detachHook) {
+	if (detachHook) {
+		this->routingDrainTimer.stop();
+		if (this->gateActive) this->finishInputSettle(false);
+	}
 
 	this->releaseAllGlobals();
 	this->releaseTimer.stop();
@@ -830,7 +1002,7 @@ void HotkeyManager::unregisterAll(bool resetSubmap) {
 	this->triggers.clear();
 
 	this->serial++;
-	KeyboardHook::setSnapshot(nullptr);
+	if (detachHook) KeyboardHook::setSnapshot(nullptr);
 	if (resetSubmap && !this->mActiveSubmap.isEmpty()) {
 		this->mActiveSubmap.clear();
 		emit this->activeSubmapChanged();
@@ -873,17 +1045,46 @@ qsizetype HotkeyManager::addToTrigger(qsizetype index) {
 	return this->triggers.size() - 1;
 }
 
-void HotkeyManager::registerAll() {
+void HotkeyManager::registerAll(bool drainHook) {
 	if (this->messageWindow == nullptr) return;
 
 	for (auto i = 0; i < this->binds.size(); i++) {
 		auto& bind = this->binds[i];
+		if (bind.policy) {
+			bind.policyReady = isSurfaceOff(bind) || this->hasGlobalListener(bind.appid, bind.name);
+		}
 		if (bind.action == Bind::Action::Native) continue;
 		bind.mechanism = Bind::Mechanism::None;
-		if (bind.submap == this->mActiveSubmap) this->addToTrigger(i);
+		if (bind.submap == this->mActiveSubmap && this->policyAllows(bind)) this->addToTrigger(i);
 	}
 
-	this->registerTriggers();
+	this->registerTriggers(drainHook);
+}
+
+bool HotkeyManager::policyAllows(const Bind& bind) const {
+	if (bind.policy) {
+		return bind.policyReady && policyBindable(bind.combo)
+		    && !std::ranges::any_of(this->binds, [&](const Bind& other) {
+			       return !other.policy && other.defaultIdentity.isEmpty()
+			           && other.submap == bind.submap && other.combo == bind.combo;
+		       });
+	}
+	if (bind.defaultIdentity.isEmpty()) return true;
+
+	const auto released = std::ranges::any_of(this->policyReleases, [&](const PolicyRelease& spec) {
+		return spec.combo == bind.combo
+		    && (spec.identity.isEmpty() || spec.identity == bind.defaultIdentity
+		        || (bind.action == Bind::Action::Global && spec.identity == bind.appid + ':' + bind.name))
+		    && (spec.surface.isEmpty() || bind.surface.isEmpty() || spec.surface == bind.surface);
+	});
+	if (released) return false;
+
+	// A runtime replacement is authoritative for a shipped chord, even when
+	// its listener hasn't arrived yet. In that case the native action wins.
+	return !std::ranges::any_of(this->binds, [&](const Bind& other) {
+		return other.policy && other.submap == bind.submap && other.combo == bind.combo
+		    && policyBindable(other.combo);
+	});
 }
 
 void HotkeyManager::resetTrigger(qsizetype index) {
@@ -906,6 +1107,22 @@ void HotkeyManager::resetTrigger(qsizetype index) {
 }
 
 void HotkeyManager::relayout() {
+	if (this->policyApplied()) {
+		bool changed = false;
+		const auto update = [&](const QString& keys, KeyCombo& combo) {
+			if (!dependsOnLayout(keys)) return;
+			auto next = KeyCombo();
+			auto error = QString();
+			if (!parseKeys(keys, next, error) || combo == next) return;
+			combo = next;
+			changed = true;
+		};
+		for (auto& bind: this->binds) update(bind.keys, bind.combo);
+		for (auto& spec: this->policyReleases) update(spec.keys, spec.combo);
+		if (changed) this->rebuildPolicyRouting();
+		return;
+	}
+
 	auto moved = QList<qsizetype>();
 
 	for (auto i = 0; i < this->binds.size(); i++) {
@@ -944,9 +1161,13 @@ void HotkeyManager::relayout() {
 	emit this->bindsChanged();
 }
 
-void HotkeyManager::registerTriggers() {
+void HotkeyManager::registerTriggers(bool drainHook) {
 	auto snapshot = std::make_shared<HookSnapshot>();
 	snapshot->serial = this->serial;
+	snapshot->nativeSuperTap = this->policyApplied() && this->mActiveSubmap.isEmpty()
+	    && !std::ranges::any_of(this->triggers, [](const Trigger& trigger) {
+		       return !trigger.binds.isEmpty() && trigger.combo.lone == ModSuper;
+	       });
 
 	for (auto i = 0; i < this->triggers.size(); i++) {
 		auto& trigger = this->triggers[i];
@@ -968,7 +1189,7 @@ void HotkeyManager::registerTriggers() {
 			                   << "because the desktop supervisor consumes this chord, using the keyboard hook";
 		}
 
-		if (shouldRegisterHotkey(
+		if (!this->binds.at(trigger.binds.first()).policy && shouldRegisterHotkey(
 		        trigger.kind,
 		        trigger.combo.mods,
 		        trigger.combo.vk,
@@ -1018,9 +1239,21 @@ void HotkeyManager::registerTriggers() {
 	if (snapshot->triggers.empty() && snapshot->masks.empty() && !this->gateActive
 	    && this->mActiveSubmap.isEmpty() && !taskbarShortcutFilterEnabled())
 	{
-		KeyboardHook::stop();
-		this->hookRequested = false;
+		if (drainHook && this->hookActive()) {
+			// No new keys match, but the current hook still owes releases
+			// for downs it consumed or replayed using the previous snapshot.
+			KeyboardHook::setSnapshot(snapshot);
+			if (!this->routingDrainTimer.isActive()) {
+				this->routingDrainPolls = 0;
+				this->routingDrainTimer.start();
+			}
+		} else {
+			this->routingDrainTimer.stop();
+			KeyboardHook::stop();
+			this->hookRequested = false;
+		}
 	} else {
+		this->routingDrainTimer.stop();
 		KeyboardHook::setSnapshot(snapshot);
 
 		if (!this->hookRequested) {
@@ -1040,11 +1273,14 @@ void HotkeyManager::registerTriggers() {
 
 bool HotkeyManager::hookActive() const { return this->hookRequested && KeyboardHook::isRunning(); }
 
-QVariantList HotkeyManager::bindsInfo() const {
+QVariantList HotkeyManager::bindsInfo() const { return this->describeBinds(true); }
+
+QVariantList HotkeyManager::describeBinds(bool includePolicy) const {
 	QVariantList list;
 	const auto hookActive = this->hookActive();
 
 	for (const auto& bind: this->binds) {
+		if (!includePolicy && bind.policy) continue;
 		QVariantMap map;
 		map["keys"] = bind.keys;
 		map["submap"] = bind.submap;
@@ -1057,6 +1293,9 @@ QVariantList HotkeyManager::bindsInfo() const {
 		map["onRelease"] = bind.onRelease;
 		map["repeat"] = bind.repeat;
 		map["register"] = bind.preferRegister;
+		if (!bind.defaultIdentity.isEmpty()) map["identity"] = bind.defaultIdentity;
+		if (!bind.surface.isEmpty()) map["surface"] = bind.surface;
+		if (bind.policy) map["policy"] = true;
 
 		switch (bind.action) {
 		case Bind::Action::Global: map["name"] = bind.appid + ':' + bind.name; break;
@@ -1083,13 +1322,46 @@ QVariantList HotkeyManager::bindsInfo() const {
 void HotkeyManager::registerShortcut(QObject* shortcut) {
 	if (shortcut == nullptr) return;
 	this->shortcuts.removeIf([](const QPointer<QObject>& entry) { return entry.isNull(); });
-	if (!this->shortcuts.contains(shortcut)) this->shortcuts.append(shortcut);
+	if (this->shortcuts.contains(shortcut)) return;
+	this->shortcuts.append(shortcut);
+	QObject::connect(shortcut, &QObject::destroyed, this, &HotkeyManager::refreshPolicyListeners);
+	const auto* meta = shortcut->metaObject();
+	const auto slot = this->metaObject()->method(this->metaObject()->indexOfSlot("refreshPolicyListeners()"));
+	for (const auto* name: {"appid", "name"}) {
+		const auto index = meta->indexOfProperty(name);
+		if (index < 0) continue;
+		const auto property = meta->property(index);
+		if (property.hasNotifySignal()) {
+			QObject::connect(shortcut, property.notifySignal(), this, slot, Qt::UniqueConnection);
+		}
+	}
+	this->refreshPolicyListeners();
 }
 
 void HotkeyManager::unregisterShortcut(QObject* shortcut) {
-	this->shortcuts.removeIf([shortcut](const QPointer<QObject>& entry) {
+	auto removed = this->shortcuts.removeIf([shortcut](const QPointer<QObject>& entry) {
 		return entry.isNull() || entry == shortcut;
 	});
+	if (shortcut != nullptr && removed != 0) QObject::disconnect(shortcut, nullptr, this, nullptr);
+	if (removed != 0) this->refreshPolicyListeners();
+}
+
+bool HotkeyManager::hasGlobalListener(const QString& appid, const QString& name) const {
+	return std::ranges::any_of(this->shortcuts, [&](const QPointer<QObject>& shortcut) {
+		return !shortcut.isNull() && shortcut->property("appid").toString() == appid
+		    && shortcut->property("name").toString() == name;
+	});
+}
+
+void HotkeyManager::refreshPolicyListeners() {
+	if (this->shuttingDown) return;
+	if (std::ranges::any_of(this->binds, [&](const Bind& bind) {
+		    return bind.policy && !isSurfaceOff(bind)
+		        && bind.policyReady != this->hasGlobalListener(bind.appid, bind.name);
+	    }))
+	{
+		this->rebuildPolicyRouting();
+	}
 }
 
 bool HotkeyManager::beginChordReleaseWait() {
@@ -1309,14 +1581,20 @@ void HotkeyManager::fireBind(const Bind& bind, Phase phase) {
 	                    << static_cast<int>(phase);
 
 	if (bind.action == Bind::Action::Global) {
+		if (isSurfaceOff(bind)) return;
 		if (phase == Phase::Tap || (bind.onRelease && phase == Phase::Release)) {
-			this->emitGlobal(bind.appid, bind.name, true);
-			this->emitGlobal(bind.appid, bind.name, false);
+			const auto routingSerial = this->serial;
+			this->emitGlobal(bind.appid, bind.name, true, bind.policy);
+			// A pressed handler can replace the map. The replacement already
+			// balanced the old press, so don't release it a second time.
+			if (!bind.policy || routingSerial == this->serial) {
+				this->emitGlobal(bind.appid, bind.name, false, bind.policy);
+			}
 		} else if (!bind.onRelease) {
 			if (phase == Phase::Press || (phase == Phase::Repeat && bind.repeat)) {
-				this->emitGlobal(bind.appid, bind.name, true);
+				this->emitGlobal(bind.appid, bind.name, true, bind.policy);
 			} else if (phase == Phase::Release) {
-				this->emitGlobal(bind.appid, bind.name, false);
+				this->emitGlobal(bind.appid, bind.name, false, bind.policy);
 			}
 		}
 
@@ -1348,10 +1626,11 @@ void HotkeyManager::fireBind(const Bind& bind, Phase phase) {
 	this->dispatching = wasDispatching;
 }
 
-void HotkeyManager::emitGlobal(const QString& appid, const QString& name, bool pressed) {
+void HotkeyManager::emitGlobal(const QString& appid, const QString& name, bool pressed, bool policy) {
 	auto key = qMakePair(appid, name);
 
 	if (pressed) {
+		if (policy && !this->hasGlobalListener(appid, name)) return;
 		if (!this->pressedGlobals.contains(key)) this->pressedGlobals.append(key);
 	} else {
 		this->pressedGlobals.removeAll(key);
@@ -1359,8 +1638,10 @@ void HotkeyManager::emitGlobal(const QString& appid, const QString& name, bool p
 
 	auto delivered = false;
 
+	const auto routingSerial = this->serial;
 	auto shortcuts = this->shortcuts;
 	for (const auto& shortcut: shortcuts) {
+		if (policy && pressed && routingSerial != this->serial) break;
 		if (shortcut.isNull()) continue;
 		if (shortcut->property("appid").toString() != appid) continue;
 		if (shortcut->property("name").toString() != name) continue;
@@ -1369,7 +1650,7 @@ void HotkeyManager::emitGlobal(const QString& appid, const QString& name, bool p
 		delivered = true;
 	}
 
-	if (!delivered && pressed) {
+	if (!delivered && pressed && !policy) {
 		qCInfo(logHotkeys).noquote() << "No GlobalShortcut is listening for"
 		                             << qs::windows::logId(appid + ':' + name);
 	}
@@ -1487,6 +1768,7 @@ void HotkeyManager::runIpc(const Bind& bind) {
 }
 
 void HotkeyManager::runReload() {
+	this->clearPolicyBinds();
 	(void)this->setSubmap(QStringLiteral("reset"));
 	auto* generation = EngineGeneration::currentGeneration();
 	if (generation == nullptr || generation->wrapper == nullptr) return;
@@ -1496,6 +1778,10 @@ void HotkeyManager::runReload() {
 }
 
 Hotkeys::Hotkeys(QObject* parent): QObject(parent) {
+	auto* manager = HotkeyManager::instance();
+	QObject::connect(this, &QObject::destroyed, manager, [manager](QObject* owner) {
+		if (manager->policyOwner == owner) manager->clearPolicyBinds();
+	});
 	QObject::connect(HotkeyManager::instance(), &HotkeyManager::bindsChanged, this, &Hotkeys::bindsChanged);
 	QObject::connect(
 	    HotkeyManager::instance(), &HotkeyManager::activeSubmapChanged,
@@ -1550,6 +1836,14 @@ void Hotkeys::unregisterShortcut(QObject* shortcut) {
 }
 
 void Hotkeys::reload() { HotkeyManager::instance()->reload(); }
+
+bool Hotkeys::setPolicyBinds(const QVariantList& binds, const QVariantList& release) {
+	return HotkeyManager::instance()->applyPolicyBinds(binds, release, this);
+}
+
+void Hotkeys::clearPolicyBinds() { HotkeyManager::instance()->clearPolicyBinds(); }
+
+QVariantList Hotkeys::loadedBinds() const { return HotkeyManager::instance()->describeBinds(false); }
 
 void Hotkeys::trigger(const QString& name) { HotkeyManager::instance()->triggerGlobal(name); }
 
