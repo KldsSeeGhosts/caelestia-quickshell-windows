@@ -1,11 +1,16 @@
+#include <atomic>
+#include <condition_variable>
 #include <functional>
+#include <mutex>
 
 #include <qcoreapplication.h>
 #include <qdir.h>
+#include <qelapsedtimer.h>
 #include <qfile.h>
 #include <qsignalspy.h>
 #include <qtemporarydir.h>
 #include <qtest.h>
+#include <qthread.h>
 #include <qvector.h>
 
 #include <qt_windows.h>
@@ -50,6 +55,10 @@ void setFileAttributesInvokerForTest(const std::function<DWORD(const QString&)>&
 void setKnownFolderPathInvokerForTest(const KnownFolderPathInvoker& invoker);
 void setReparsePointInvokerForTest(const ReparsePointInvoker& invoker);
 void setDirectoryScanObserverForTest(const std::function<void(const QString&)>& observer);
+void setLinkReaderObserverForTest(const std::function<void(const QString&)>& observer);
+void setNegativeShortcutCacheTtlMsForTest(int ttlMs);
+bool waitForShortcutDiscoveryIdleForTest(int timeoutMs);
+void notifyApplicationsChangedForTest();
 void setShellExecuteTargetInvokerForTest(const ShellExecuteInvoker& invoker);
 void setOpenFileLocationInvokerForTest(const OpenFileLocationInvoker& invoker);
 void resetPropertiesTestHooks();
@@ -133,6 +142,34 @@ class AppActionsTest: public QObject {
 		QVERIFY((flags & SEE_MASK_FLAG_NO_UI) != 0);
 	}
 
+	bool resolveInfo(AppActions& actions, const QString& entryId, QVariantMap& out) {
+		QSignalSpy updated(&actions, &AppActions::appInfoUpdated);
+		auto info = actions.info(entryId);
+		if (!info.value(QStringLiteral("propertiesPending")).toBool()) {
+			out = info;
+			return true;
+		}
+		const auto requestId = info.value(QStringLiteral("requestId")).toULongLong();
+		const auto generation = info.value(QStringLiteral("catalogGeneration")).toULongLong();
+		const auto normalizedId = entryId.toLower();
+		const auto matched = QTest::qWaitFor(
+		    [&]() {
+			    for (const auto& call: updated) {
+				    if (call.size() == 4 && call.at(0).toString() == normalizedId
+				        && call.at(1).toULongLong() == requestId
+				        && call.at(2).toULongLong() == generation)
+				    {
+					    out = call.at(3).toMap();
+					    return true;
+				    }
+			    }
+			    return false;
+		    },
+		    5000
+		);
+		return matched;
+	}
+
 private slots:
 	void init() {
 		qs::windows::sys::test::resetPropertiesTestHooks();
@@ -172,16 +209,20 @@ private slots:
 		QVERIFY(!target.isEmpty());
 		qs::windows::sys::test::setParsingNameForId(QStringLiteral("fixture-known-folder"), target);
 
+		std::mutex flagsMutex;
 		QVector<DWORD> folderFlags;
 		qs::windows::sys::test::setKnownFolderPathInvokerForTest(
 		    [&](const GUID&, DWORD flags, QString*) {
+			    std::lock_guard lock(flagsMutex);
 			    folderFlags.append(flags);
 			    return E_FAIL;
 		    }
 		);
 
 		AppActions actions;
-		(void)actions.info(QStringLiteral("fixture-known-folder"));
+		QVariantMap info;
+		QVERIFY(resolveInfo(actions, QStringLiteral("fixture-known-folder"), info));
+		QVERIFY(qs::windows::sys::test::waitForShortcutDiscoveryIdleForTest(5000));
 		QCOMPARE(folderFlags.size(), 2);
 		for (const auto flags: folderFlags) QCOMPARE(flags, DWORD(KF_FLAG_DONT_VERIFY));
 	}
@@ -196,10 +237,12 @@ private slots:
 		InvokeLog invoke;
 		installInvoker(invoke);
 		AppActions actions;
-		const auto info = actions.info(QStringLiteral("fixture-win32"));
+		QVariantMap info;
+		QVERIFY(resolveInfo(actions, QStringLiteral("fixture-win32"), info));
 		QCOMPARE(info.value(QStringLiteral("packaged")).toBool(), false);
 		QCOMPARE(info.value(QStringLiteral("canOpenLocation")).toBool(), true);
 		QCOMPARE(info.value(QStringLiteral("canOpenProperties")).toBool(), true);
+		QCOMPARE(info.value(QStringLiteral("propertiesPending")).toBool(), false);
 
 		QVERIFY(actions.openProperties(QStringLiteral("fixture-win32")));
 		QCOMPARE(invoke.calls, 1);
@@ -263,15 +306,21 @@ private slots:
 		installInvoker(invoke);
 		AppActions actions;
 		const auto id = QStringLiteral("fixture-live");
-		QCOMPARE(actions.info(id).value(QStringLiteral("canOpenProperties")).toBool(), true);
+		QVariantMap info;
+		QVERIFY(resolveInfo(actions, id, info));
+		QCOMPARE(info.value(QStringLiteral("canOpenProperties")).toBool(), true);
 
 		QVERIFY(QFile::remove(target));
-		QCOMPARE(actions.info(id).value(QStringLiteral("canOpenProperties")).toBool(), false);
+		const auto removedInfo = actions.info(id);
+		QCOMPARE(removedInfo.value(QStringLiteral("propertiesPending")).toBool(), false);
+		QCOMPARE(removedInfo.value(QStringLiteral("canOpenProperties")).toBool(), false);
 		QVERIFY(!actions.openProperties(id));
 		QCOMPARE(invoke.calls, 0);
 
 		QCOMPARE(writeFile(directory, QStringLiteral("fixture.exe")), target);
-		QCOMPARE(actions.info(id).value(QStringLiteral("canOpenProperties")).toBool(), true);
+		const auto recreatedInfo = actions.info(id);
+		QCOMPARE(recreatedInfo.value(QStringLiteral("propertiesPending")).toBool(), false);
+		QCOMPARE(recreatedInfo.value(QStringLiteral("canOpenProperties")).toBool(), true);
 		QVERIFY(actions.openProperties(id));
 		QCOMPARE(invoke.calls, 1);
 		QCOMPARE(invoke.path, target);
@@ -292,12 +341,9 @@ private slots:
 		InvokeLog invoke;
 		installInvoker(invoke);
 		AppActions actions;
-		QCOMPARE(
-		    actions.info(QStringLiteral("fixture-shortcut"))
-		        .value(QStringLiteral("canOpenProperties"))
-		        .toBool(),
-		    true
-		);
+		QVariantMap info;
+		QVERIFY(resolveInfo(actions, QStringLiteral("fixture-shortcut"), info));
+		QCOMPARE(info.value(QStringLiteral("canOpenProperties")).toBool(), true);
 		QVERIFY(actions.openProperties(QStringLiteral("fixture-shortcut")));
 		QCOMPARE(invoke.calls, 1);
 		QCOMPARE(invoke.path, shortcut);
@@ -323,7 +369,10 @@ private slots:
 		installInvoker(invoke);
 		AppActions actions;
 		const auto id = QStringLiteral("fixture-registered");
-		QCOMPARE(actions.info(id).value(QStringLiteral("canOpenProperties")).toBool(), true);
+		const auto info = actions.info(id);
+		QCOMPARE(info.value(QStringLiteral("propertiesPending")).toBool(), false);
+		QCOMPARE(info.value(QStringLiteral("requestId")).toULongLong(), quint64(0));
+		QCOMPARE(info.value(QStringLiteral("canOpenProperties")).toBool(), true);
 		QVERIFY(actions.openProperties(id));
 		QCOMPARE(invoke.calls, 1);
 		QCOMPARE(invoke.path, shortcut);
@@ -355,7 +404,10 @@ private slots:
 		installInvoker(invoke);
 		AppActions actions;
 		const auto id = QStringLiteral("fixture-duplicate");
-		QCOMPARE(actions.info(id).value(QStringLiteral("canOpenProperties")).toBool(), true);
+		const auto info = actions.info(id);
+		QCOMPARE(info.value(QStringLiteral("propertiesPending")).toBool(), false);
+		QCOMPARE(info.value(QStringLiteral("requestId")).toULongLong(), quint64(0));
+		QCOMPARE(info.value(QStringLiteral("canOpenProperties")).toBool(), true);
 		QVERIFY(actions.openProperties(id));
 		QCOMPARE(invoke.calls, 1);
 		QCOMPARE(invoke.path, registered);
@@ -374,12 +426,9 @@ private slots:
 		InvokeLog invoke;
 		installInvoker(invoke);
 		AppActions actions;
-		QCOMPARE(
-		    actions.info(QStringLiteral("fixture-namespace"))
-		        .value(QStringLiteral("canOpenProperties"))
-		        .toBool(),
-		    true
-		);
+		QVariantMap info;
+		QVERIFY(resolveInfo(actions, QStringLiteral("fixture-namespace"), info));
+		QCOMPARE(info.value(QStringLiteral("canOpenProperties")).toBool(), true);
 		QVERIFY(actions.openProperties(QStringLiteral("fixture-namespace")));
 		QCOMPARE(invoke.calls, 1);
 		QCOMPARE(invoke.path, shortcut);
@@ -392,12 +441,9 @@ private slots:
 		qs::windows::sys::test::setParsingNameForId(QStringLiteral("fixture-missing"), missing);
 
 		AppActions actions;
-		QCOMPARE(
-		    actions.info(QStringLiteral("fixture-missing"))
-		        .value(QStringLiteral("canOpenProperties"))
-		        .toBool(),
-		    false
-		);
+		QVariantMap info;
+		QVERIFY(resolveInfo(actions, QStringLiteral("fixture-missing"), info));
+		QCOMPARE(info.value(QStringLiteral("canOpenProperties")).toBool(), false);
 		QVERIFY(!actions.openProperties(QStringLiteral("fixture-missing")));
 	}
 
@@ -414,12 +460,9 @@ private slots:
 		qs::windows::sys::test::setParsingNameForId(QStringLiteral("fixture-invalid"), target);
 
 		AppActions actions;
-		QCOMPARE(
-		    actions.info(QStringLiteral("fixture-invalid"))
-		        .value(QStringLiteral("canOpenProperties"))
-		        .toBool(),
-		    false
-		);
+		QVariantMap info;
+		QVERIFY(resolveInfo(actions, QStringLiteral("fixture-invalid"), info));
+		QCOMPARE(info.value(QStringLiteral("canOpenProperties")).toBool(), false);
 	}
 
 	void uncTargetsAreRejectedBeforeAnyFilesystemProbe_data() {
@@ -434,24 +477,27 @@ private slots:
 
 	void uncTargetsAreRejectedBeforeAnyFilesystemProbe() {
 		QFETCH(QString, target);
-		auto driveCalls = 0;
-		auto filesystemProbes = 0;
+		std::atomic<int> driveCalls {0};
+		std::atomic<int> filesystemProbes {0};
 		qs::windows::sys::test::setDriveTypeInvokerForTest([&](const QString&) {
-			driveCalls++;
+			driveCalls.fetch_add(1);
 			return DRIVE_FIXED;
 		});
 		qs::windows::sys::test::setFileAttributesInvokerForTest([&](const QString&) {
-			filesystemProbes++;
+			filesystemProbes.fetch_add(1);
 			return DWORD(FILE_ATTRIBUTE_NORMAL);
 		});
 		qs::windows::sys::test::setParsingNameForId(QStringLiteral("fixture-unc"), target);
 
 		AppActions actions;
 		const auto id = QStringLiteral("fixture-unc");
-		QCOMPARE(actions.info(id).value(QStringLiteral("canOpenProperties")).toBool(), false);
+		QVariantMap info;
+		QVERIFY(resolveInfo(actions, id, info));
+		QCOMPARE(info.value(QStringLiteral("canOpenProperties")).toBool(), false);
 		QVERIFY(!actions.openProperties(id));
-		QCOMPARE(driveCalls, 0);
-		QCOMPARE(filesystemProbes, 0);
+		QVERIFY(qs::windows::sys::test::waitForShortcutDiscoveryIdleForTest(5000));
+		QCOMPARE(driveCalls.load(), 0);
+		QCOMPARE(filesystemProbes.load(), 0);
 	}
 
 	void mappedNetworkDrivesAreRejectedBeforeTheTargetIsProbed_data() {
@@ -462,26 +508,29 @@ private slots:
 
 	void mappedNetworkDrivesAreRejectedBeforeTheTargetIsProbed() {
 		QFETCH(QString, target);
-		auto driveCalls = 0;
-		auto filesystemProbes = 0;
+		std::atomic<int> driveCalls {0};
+		std::atomic<int> filesystemProbes {0};
 		qs::windows::sys::test::setDriveTypeInvokerForTest([&](const QString& root) {
-			driveCalls++;
+			driveCalls.fetch_add(1);
 			if (root.compare(QStringLiteral("Z:\\"), Qt::CaseInsensitive) == 0) return UINT(DRIVE_REMOTE);
 			const auto wide = root.toStdWString();
 			return GetDriveTypeW(wide.c_str());
 		});
 		qs::windows::sys::test::setFileAttributesInvokerForTest([&](const QString&) {
-			filesystemProbes++;
+			filesystemProbes.fetch_add(1);
 			return DWORD(FILE_ATTRIBUTE_NORMAL);
 		});
 		qs::windows::sys::test::setParsingNameForId(QStringLiteral("fixture-mapped-network"), target);
 
 		AppActions actions;
 		const auto id = QStringLiteral("fixture-mapped-network");
-		QCOMPARE(actions.info(id).value(QStringLiteral("canOpenProperties")).toBool(), false);
+		QVariantMap info;
+		QVERIFY(resolveInfo(actions, id, info));
+		QCOMPARE(info.value(QStringLiteral("canOpenProperties")).toBool(), false);
 		QVERIFY(!actions.openProperties(id));
-		QCOMPARE(filesystemProbes, 0);
-		QVERIFY(driveCalls > 0);
+		QVERIFY(qs::windows::sys::test::waitForShortcutDiscoveryIdleForTest(5000));
+		QCOMPARE(filesystemProbes.load(), 0);
+		QVERIFY(driveCalls.load() > 0);
 	}
 
 	void redirectedShortcutRootsAreSkippedBeforeEnumeration() {
@@ -496,7 +545,9 @@ private slots:
 
 		AppActions actions;
 		const auto id = QStringLiteral("fixture-redirected-root");
-		QCOMPARE(actions.info(id).value(QStringLiteral("canOpenProperties")).toBool(), true);
+		QVariantMap info;
+		QVERIFY(resolveInfo(actions, id, info));
+		QCOMPARE(info.value(QStringLiteral("canOpenProperties")).toBool(), true);
 	}
 
 	void networkShortcutRootIsRejectedBeforeEnumeration() {
@@ -510,9 +561,9 @@ private slots:
 
 		const auto nativeRoot = QDir::toNativeSeparators(directory.path());
 		const auto driveRoot = nativeRoot.left(2) + QStringLiteral("\\");
-		auto rootValidationCalls = 0;
+		std::atomic<int> rootValidationCalls {0};
 		qs::windows::sys::test::setDriveTypeInvokerForTest([&](const QString& root) {
-			if (root.compare(driveRoot, Qt::CaseInsensitive) == 0 && rootValidationCalls++ == 0) {
+			if (root.compare(driveRoot, Qt::CaseInsensitive) == 0 && rootValidationCalls.fetch_add(1) == 0) {
 				return UINT(DRIVE_REMOTE);
 			}
 			const auto wide = root.toStdWString();
@@ -524,16 +575,19 @@ private slots:
 
 		AppActions actions;
 		const auto id = QStringLiteral("fixture-network-root");
-		QCOMPARE(actions.info(id).value(QStringLiteral("canOpenProperties")).toBool(), false);
-		QVERIFY(rootValidationCalls > 0);
+		QVariantMap info;
+		QVERIFY(resolveInfo(actions, id, info));
+		QVERIFY(qs::windows::sys::test::waitForShortcutDiscoveryIdleForTest(5000));
+		QCOMPARE(info.value(QStringLiteral("canOpenProperties")).toBool(), false);
+		QVERIFY(rootValidationCalls.load() > 0);
 	}
 
 	void directorySymlinkToUncIsRejectedBeforeProbingBelowIt() {
 		const auto redirectedAncestor = QStringLiteral("C:\\Redirected");
 		const auto redirectedRoot = QStringLiteral("C:\\Redirected\\Start Menu");
 		const auto redirectedTarget = QStringLiteral("C:\\Redirected\\Start Menu\\app.exe");
-		auto ancestorChecked = 0;
-		auto probedBelowSymlink = 0;
+		std::atomic<int> ancestorChecked {0};
+		std::atomic<int> probedBelowSymlink {0};
 
 		qs::windows::sys::test::setDriveTypeInvokerForTest([](const QString& root) {
 			if (root.compare(QStringLiteral("C:\\"), Qt::CaseInsensitive) == 0) return UINT(DRIVE_FIXED);
@@ -541,11 +595,11 @@ private slots:
 		});
 		qs::windows::sys::test::setFileAttributesInvokerForTest([&](const QString& path) {
 			if (path.compare(redirectedAncestor, Qt::CaseInsensitive) == 0) {
-				ancestorChecked++;
+				ancestorChecked.fetch_add(1);
 				return DWORD(FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT);
 			}
 			if (path.startsWith(redirectedAncestor + QStringLiteral("\\"), Qt::CaseInsensitive)) {
-				probedBelowSymlink++;
+				probedBelowSymlink.fetch_add(1);
 			}
 			return DWORD(INVALID_FILE_ATTRIBUTES);
 		});
@@ -564,10 +618,13 @@ private slots:
 
 		AppActions actions;
 		const auto id = QStringLiteral("fixture-symlink-unc");
-		QCOMPARE(actions.info(id).value(QStringLiteral("canOpenProperties")).toBool(), false);
+		QVariantMap info;
+		QVERIFY(resolveInfo(actions, id, info));
+		QCOMPARE(info.value(QStringLiteral("canOpenProperties")).toBool(), false);
 		QVERIFY(!actions.openProperties(id));
-		QVERIFY(ancestorChecked > 0);
-		QCOMPARE(probedBelowSymlink, 0);
+		QVERIFY(qs::windows::sys::test::waitForShortcutDiscoveryIdleForTest(5000));
+		QVERIFY(ancestorChecked.load() > 0);
+		QCOMPARE(probedBelowSymlink.load(), 0);
 	}
 
 	void directorySymlinkToLocalTargetStillAllowsProperties() {
@@ -602,8 +659,11 @@ private slots:
 		installInvoker(invoke);
 		AppActions actions;
 		const auto id = QStringLiteral("fixture-symlink-local");
-		QCOMPARE(actions.info(id).value(QStringLiteral("canOpenProperties")).toBool(), true);
+		QVariantMap info;
+		QVERIFY(resolveInfo(actions, id, info));
+		QCOMPARE(info.value(QStringLiteral("canOpenProperties")).toBool(), true);
 		QVERIFY(actions.openProperties(id));
+		QVERIFY(qs::windows::sys::test::waitForShortcutDiscoveryIdleForTest(5000));
 		QCOMPARE(invoke.calls, 1);
 		QCOMPARE(invoke.path, aliasTarget);
 	}
@@ -622,13 +682,13 @@ private slots:
 	void trailingSpaceOrDotSegmentsAreRejectedBeforeProbing() {
 		QFETCH(QString, root);
 		QFETCH(QString, target);
-		auto filesystemProbes = 0;
+		std::atomic<int> filesystemProbes {0};
 
 		qs::windows::sys::test::setDriveTypeInvokerForTest([](const QString&) {
 			return UINT(DRIVE_FIXED);
 		});
 		qs::windows::sys::test::setFileAttributesInvokerForTest([&](const QString&) {
-			filesystemProbes++;
+			filesystemProbes.fetch_add(1);
 			return DWORD(FILE_ATTRIBUTE_DIRECTORY);
 		});
 		qs::windows::sys::test::setShortcutRootsForTest({root});
@@ -637,9 +697,12 @@ private slots:
 
 		AppActions actions;
 		const auto id = QStringLiteral("fixture-trimmed-segment");
-		QCOMPARE(actions.info(id).value(QStringLiteral("canOpenProperties")).toBool(), false);
+		QVariantMap info;
+		QVERIFY(resolveInfo(actions, id, info));
+		QCOMPARE(info.value(QStringLiteral("canOpenProperties")).toBool(), false);
 		QVERIFY(!actions.openProperties(id));
-		QCOMPARE(filesystemProbes, 0);
+		QVERIFY(qs::windows::sys::test::waitForShortcutDiscoveryIdleForTest(5000));
+		QCOMPARE(filesystemProbes.load(), 0);
 	}
 
 	void ambiguousEnumeratedDirectoriesAreSkippedDuringLocalShortcutScan_data() {
@@ -682,8 +745,10 @@ private slots:
 		cleanup.shortcutPath = extendedShortcut;
 		QVERIFY(QFile::remove(target));
 
+		std::mutex patternsMutex;
 		QStringList scannedPatterns;
 		qs::windows::sys::test::setDirectoryScanObserverForTest([&](const QString& pattern) {
+			std::lock_guard lock(patternsMutex);
 			scannedPatterns.append(pattern);
 		});
 		qs::windows::sys::test::setShortcutRootsForTest({nativeRoot});
@@ -692,8 +757,11 @@ private slots:
 
 		AppActions actions;
 		const auto id = QStringLiteral("fixture-ambiguous-subdir");
-		QCOMPARE(actions.info(id).value(QStringLiteral("canOpenProperties")).toBool(), false);
+		QVariantMap info;
+		QVERIFY(resolveInfo(actions, id, info));
+		QCOMPARE(info.value(QStringLiteral("canOpenProperties")).toBool(), false);
 		QVERIFY(!actions.openProperties(id));
+		QVERIFY(qs::windows::sys::test::waitForShortcutDiscoveryIdleForTest(5000));
 		QVERIFY(!scannedPatterns.isEmpty());
 		const auto expectedRootPattern = nativeRoot + QStringLiteral("\\*");
 		for (const auto& pattern: scannedPatterns) {
@@ -741,11 +809,14 @@ private slots:
 
 		AppActions actions;
 		const auto id = QStringLiteral("fixture-remote-shortcut");
-		QCOMPARE(actions.info(id).value(QStringLiteral("canOpenProperties")).toBool(), false);
+		QVariantMap info;
+		QVERIFY(resolveInfo(actions, id, info));
+		QCOMPARE(info.value(QStringLiteral("canOpenProperties")).toBool(), false);
 		QVERIFY(!actions.openProperties(id));
 		QCOMPARE(properties.calls, 0);
 
 		QVERIFY(actions.runAsAdmin(id));
+		QVERIFY(qs::windows::sys::test::waitForShortcutDiscoveryIdleForTest(5000));
 		QCOMPARE(shell.calls, 1);
 		QCOMPARE(shell.target, shortcut);
 		QCOMPARE(shell.verb, QStringLiteral("runas"));
@@ -778,6 +849,7 @@ private slots:
 		AppActions actions;
 		const auto info = actions.info(QStringLiteral("fixture-packaged"));
 		QCOMPARE(info.value(QStringLiteral("packaged")).toBool(), true);
+		QCOMPARE(info.value(QStringLiteral("propertiesPending")).toBool(), false);
 		QCOMPARE(info.value(QStringLiteral("canOpenProperties")).toBool(), false);
 
 		QVERIFY(!actions.openProperties(QStringLiteral("fixture-packaged")));
@@ -785,6 +857,408 @@ private slots:
 		    actions.lastError(),
 		    QStringLiteral("Properties is not supported for this application")
 		);
+	}
+
+	void missingShortcutIsNegativelyCachedPerCatalogGeneration() {
+		QTemporaryDir directory;
+		QVERIFY(directory.isValid());
+		const auto unrelatedTarget = writeFile(directory, QStringLiteral("unrelated.exe"));
+		const auto target = writeFile(directory, QStringLiteral("fixture.exe"));
+		QVERIFY(!unrelatedTarget.isEmpty());
+		QVERIFY(!target.isEmpty());
+		const auto unrelatedShortcut = QDir::toNativeSeparators(
+		    directory.filePath(QStringLiteral("Unrelated.lnk"))
+		);
+		QVERIFY(createShortcut(unrelatedShortcut, unrelatedTarget));
+
+		std::atomic<int> directoryScans {0};
+		std::atomic<int> linkReads {0};
+		qs::windows::sys::test::setDirectoryScanObserverForTest([&](const QString&) {
+			directoryScans.fetch_add(1);
+		});
+		qs::windows::sys::test::setLinkReaderObserverForTest([&](const QString&) {
+			linkReads.fetch_add(1);
+		});
+		qs::windows::sys::test::setShortcutRootsForTest({QDir::toNativeSeparators(directory.path())});
+		qs::windows::sys::test::setParsingNameForId(QStringLiteral("fixture-no-shortcut"), target);
+
+		InvokeLog invoke;
+		installInvoker(invoke);
+		AppActions actions;
+		const auto id = QStringLiteral("fixture-no-shortcut");
+
+		QVariantMap firstInfo;
+		QVERIFY(resolveInfo(actions, id, firstInfo));
+		QCOMPARE(firstInfo.value(QStringLiteral("propertiesPending")).toBool(), false);
+		QCOMPARE(firstInfo.value(QStringLiteral("canOpenProperties")).toBool(), true);
+		QCOMPARE(directoryScans.load(), 1);
+		QCOMPARE(linkReads.load(), 1);
+
+		// Repeated info() and openProperties() calls in the same generation must
+		// hit the negative shortcut cache without rescanning or re-reading links.
+		for (int i = 0; i < 4; ++i) {
+			const auto cachedInfo = actions.info(id);
+			QCOMPARE(cachedInfo.value(QStringLiteral("propertiesPending")).toBool(), false);
+			QCOMPARE(cachedInfo.value(QStringLiteral("requestId")).toULongLong(), quint64(0));
+			QCOMPARE(cachedInfo.value(QStringLiteral("canOpenProperties")).toBool(), true);
+		}
+		QVERIFY(actions.openProperties(id));
+		QVERIFY(qs::windows::sys::test::waitForShortcutDiscoveryIdleForTest(5000));
+		QCOMPARE(directoryScans.load(), 1);
+		QCOMPARE(linkReads.load(), 1);
+		QCOMPARE(invoke.calls, 1);
+		QCOMPARE(invoke.path, target);
+	}
+
+	void catalogRefreshAndShortcutRemovalInvalidateCache() {
+		QTemporaryDir directory;
+		QVERIFY(directory.isValid());
+		const auto target = writeFile(directory, QStringLiteral("fixture.exe"));
+		QVERIFY(!target.isEmpty());
+		QVERIFY(QFile::remove(target));
+		const auto nativeRoot = QDir::toNativeSeparators(directory.path());
+
+		std::atomic<int> directoryScans {0};
+		qs::windows::sys::test::setDirectoryScanObserverForTest([&](const QString&) {
+			directoryScans.fetch_add(1);
+		});
+		qs::windows::sys::test::setShortcutRootsForTest({nativeRoot});
+		qs::windows::sys::test::setParsingNameForId(QStringLiteral("fixture-refresh"), target);
+		qs::windows::sys::test::setLinkTargetForId(QStringLiteral("fixture-refresh"), target);
+
+		InvokeLog invoke;
+		installInvoker(invoke);
+		AppActions actions;
+		const auto id = QStringLiteral("fixture-refresh");
+		const auto initialGeneration = actions.catalogGeneration();
+
+		// First lookup finds no shortcut and negatively caches the miss.
+		QVariantMap firstInfo;
+		QVERIFY(resolveInfo(actions, id, firstInfo));
+		QCOMPARE(firstInfo.value(QStringLiteral("canOpenProperties")).toBool(), false);
+		QCOMPARE(directoryScans.load(), 1);
+
+		// Install a matching shortcut, then refresh the catalog.
+		const auto shortcut = QDir::toNativeSeparators(directory.filePath(QStringLiteral("Fixture.lnk")));
+		QVERIFY(createShortcut(shortcut, target));
+
+		// Before catalog refresh, negative cache suppresses repeated scans.
+		const auto cachedMiss = actions.info(id);
+		QCOMPARE(cachedMiss.value(QStringLiteral("propertiesPending")).toBool(), false);
+		QCOMPARE(cachedMiss.value(QStringLiteral("canOpenProperties")).toBool(), false);
+		QCOMPARE(directoryScans.load(), 1);
+
+		// Catalog refresh advances generation and invalidates the negative cache.
+		QSignalSpy generationSpy(&actions, &AppActions::catalogGenerationChanged);
+		qs::windows::sys::test::notifyApplicationsChangedForTest();
+		QCOMPARE(generationSpy.size(), 1);
+		QVERIFY(actions.catalogGeneration() > initialGeneration);
+
+		QVariantMap installedInfo;
+		QVERIFY(resolveInfo(actions, id, installedInfo));
+		QCOMPARE(installedInfo.value(QStringLiteral("canOpenProperties")).toBool(), true);
+		QCOMPARE(directoryScans.load(), 2);
+		QVERIFY(actions.openProperties(id));
+		QCOMPARE(invoke.calls, 1);
+		QCOMPARE(invoke.path, shortcut);
+
+		// Removing the cached shortcut on disk invalidates the positive cache
+		// entry immediately even before another catalog refresh arrives.
+		QVERIFY(QFile::remove(shortcut));
+		QVariantMap removedInfo;
+		QVERIFY(resolveInfo(actions, id, removedInfo));
+		QCOMPARE(removedInfo.value(QStringLiteral("canOpenProperties")).toBool(), false);
+		QCOMPARE(directoryScans.load(), 3);
+		QVERIFY(!actions.openProperties(id));
+		QCOMPARE(invoke.calls, 1);
+		QVERIFY(qs::windows::sys::test::waitForShortcutDiscoveryIdleForTest(5000));
+	}
+
+	void delayedLinkReaderDoesNotBlockGuiThreadInfo() {
+		QTemporaryDir directory;
+		QVERIFY(directory.isValid());
+		const auto shellTarget = QStringLiteral("shell:::{26EE0668-A00A-44D7-9371-BEB064C98683}");
+		const auto shortcut = QDir::toNativeSeparators(directory.filePath(QStringLiteral("Delayed.lnk")));
+		QVERIFY(createShortcut(shortcut, shellTarget));
+
+		const auto* guiThread = QThread::currentThread();
+		std::mutex gateMutex;
+		std::condition_variable gateCv;
+		bool readerEntered = false;
+		bool releaseReader = false;
+		std::atomic<bool> ranOffGuiThread {false};
+		std::atomic<int> readCalls {0};
+
+		struct GateGuard {
+			std::mutex& mutex;
+			std::condition_variable& cv;
+			bool& release;
+			~GateGuard() {
+				{
+					std::lock_guard lock(mutex);
+					release = true;
+				}
+				cv.notify_all();
+				(void)qs::windows::sys::test::waitForShortcutDiscoveryIdleForTest(5000);
+			}
+		} gateGuard {gateMutex, gateCv, releaseReader};
+
+		qs::windows::sys::test::setLinkReaderObserverForTest([&](const QString&) {
+			readCalls.fetch_add(1);
+			ranOffGuiThread.store(QThread::currentThread() != guiThread);
+			std::unique_lock lock(gateMutex);
+			readerEntered = true;
+			gateCv.notify_all();
+			gateCv.wait_for(lock, std::chrono::seconds(5), [&] { return releaseReader; });
+		});
+		qs::windows::sys::test::setShortcutRootsForTest({QDir::toNativeSeparators(directory.path())});
+		qs::windows::sys::test::setParsingNameForId(QStringLiteral("fixture-delayed"), shellTarget);
+		qs::windows::sys::test::setLinkTargetForId(QStringLiteral("fixture-delayed"), shellTarget);
+
+		AppActions actions;
+		const auto id = QStringLiteral("fixture-delayed");
+		QSignalSpy updated(&actions, &AppActions::appInfoUpdated);
+
+		QElapsedTimer elapsed;
+		elapsed.start();
+		const auto initial = actions.info(id);
+		const auto infoMs = elapsed.elapsed();
+		QVERIFY2(infoMs < 200, "AppActions::info blocked on delayed link reader");
+		QCOMPARE(initial.value(QStringLiteral("propertiesPending")).toBool(), true);
+		QCOMPARE(initial.value(QStringLiteral("canOpenProperties")).toBool(), false);
+		const auto requestId = initial.value(QStringLiteral("requestId")).toULongLong();
+		const auto generation = initial.value(QStringLiteral("catalogGeneration")).toULongLong();
+		QVERIFY(requestId > 0);
+		QVERIFY(generation > 0);
+
+		// Wait until the worker thread is actively blocked in readLink.
+		{
+			std::unique_lock lock(gateMutex);
+			QVERIFY(gateCv.wait_for(lock, std::chrono::seconds(5), [&] { return readerEntered; }));
+		}
+		QVERIFY(ranOffGuiThread.load());
+
+		// Querying again while discovery is in flight coalesces to the same
+		// request ID without blocking or scheduling a duplicate scan.
+		const auto coalesced = actions.info(id);
+		QCOMPARE(coalesced.value(QStringLiteral("propertiesPending")).toBool(), true);
+		QCOMPARE(coalesced.value(QStringLiteral("requestId")).toULongLong(), requestId);
+		QCOMPARE(updated.size(), 0);
+
+		// Unblock the link reader and verify the async update delivers Properties.
+		{
+			std::lock_guard lock(gateMutex);
+			releaseReader = true;
+		}
+		gateCv.notify_all();
+
+		QVERIFY(QTest::qWaitFor([&]() { return updated.size() == 1; }, 5000));
+		QCOMPARE(updated.at(0).at(0).toString(), id);
+		QCOMPARE(updated.at(0).at(1).toULongLong(), requestId);
+		QCOMPARE(updated.at(0).at(2).toULongLong(), generation);
+		const auto resolved = updated.at(0).at(3).toMap();
+		QCOMPARE(resolved.value(QStringLiteral("propertiesPending")).toBool(), false);
+		QCOMPARE(resolved.value(QStringLiteral("canOpenProperties")).toBool(), true);
+		QCOMPARE(readCalls.load(), 1);
+
+		InvokeLog invoke;
+		installInvoker(invoke);
+		QVERIFY(actions.openProperties(id));
+		QCOMPARE(invoke.calls, 1);
+		QCOMPARE(invoke.path, shortcut);
+		QCOMPARE(readCalls.load(), 1);
+	}
+
+	void lateMetadataReplyForOlderGenerationAndRequestIdIsIgnored() {
+		QTemporaryDir directory;
+		QVERIFY(directory.isValid());
+		const auto shellTarget = QStringLiteral("shell:::{26EE0668-A00A-44D7-9371-BEB064C98683}");
+		const auto shortcut = QDir::toNativeSeparators(directory.filePath(QStringLiteral("Stale.lnk")));
+		QVERIFY(createShortcut(shortcut, shellTarget));
+
+		std::mutex gateMutex;
+		std::condition_variable gateCv;
+		bool blockFirstRead = true;
+		bool firstEntered = false;
+		bool releaseFirst = false;
+
+		struct GateGuard {
+			std::mutex& mutex;
+			std::condition_variable& cv;
+			bool& release;
+			~GateGuard() {
+				{
+					std::lock_guard lock(mutex);
+					release = true;
+				}
+				cv.notify_all();
+				(void)qs::windows::sys::test::waitForShortcutDiscoveryIdleForTest(5000);
+			}
+		} gateGuard {gateMutex, gateCv, releaseFirst};
+
+		qs::windows::sys::test::setLinkReaderObserverForTest([&](const QString&) {
+			std::unique_lock lock(gateMutex);
+			if (!blockFirstRead) return;
+			blockFirstRead = false;
+			firstEntered = true;
+			gateCv.notify_all();
+			gateCv.wait_for(lock, std::chrono::seconds(5), [&] { return releaseFirst; });
+		});
+		qs::windows::sys::test::setShortcutRootsForTest({QDir::toNativeSeparators(directory.path())});
+		const auto id = QStringLiteral("fixture-stale-gen");
+		qs::windows::sys::test::setParsingNameForId(id, shellTarget);
+		qs::windows::sys::test::setLinkTargetForId(id, shellTarget);
+
+		AppActions actions;
+		QSignalSpy updated(&actions, &AppActions::appInfoUpdated);
+
+		// Part 1: older catalog generation reply is ignored and does not pollute cache.
+		const auto gen1Info = actions.info(id);
+		QCOMPARE(gen1Info.value(QStringLiteral("propertiesPending")).toBool(), true);
+		const auto gen1RequestId = gen1Info.value(QStringLiteral("requestId")).toULongLong();
+		const auto gen1 = gen1Info.value(QStringLiteral("catalogGeneration")).toULongLong();
+
+		{
+			std::unique_lock lock(gateMutex);
+			QVERIFY(gateCv.wait_for(lock, std::chrono::seconds(5), [&] { return firstEntered; }));
+		}
+
+		// Remove the shortcut and advance the catalog generation while gen1 is in flight.
+		QVERIFY(QFile::remove(shortcut));
+		qs::windows::sys::test::notifyApplicationsChangedForTest();
+		const auto gen2 = actions.catalogGeneration();
+		QVERIFY(gen2 > gen1);
+
+		// Release the gen1 worker and verify its late reply is dropped cleanly.
+		{
+			std::lock_guard lock(gateMutex);
+			releaseFirst = true;
+		}
+		gateCv.notify_all();
+		QVERIFY(qs::windows::sys::test::waitForShortcutDiscoveryIdleForTest(5000));
+		QCoreApplication::processEvents();
+		QCOMPARE(updated.size(), 0);
+
+		// A fresh gen2 query resolves accurately to false (cache was not polluted).
+		QVariantMap gen2Resolved;
+		QVERIFY(resolveInfo(actions, id, gen2Resolved));
+		QCOMPARE(gen2Resolved.value(QStringLiteral("catalogGeneration")).toULongLong(), gen2);
+		QCOMPARE(gen2Resolved.value(QStringLiteral("canOpenProperties")).toBool(), false);
+		QVERIFY(gen2Resolved.value(QStringLiteral("requestId")).toULongLong() != gen1RequestId);
+
+		// Part 2: superseded request ID for the same entry (token changed) is ignored.
+		QVERIFY(createShortcut(shortcut, shellTarget));
+		qs::windows::sys::test::notifyApplicationsChangedForTest();
+		{
+			std::lock_guard lock(gateMutex);
+			blockFirstRead = true;
+			firstEntered = false;
+			releaseFirst = false;
+		}
+		updated.clear();
+
+		const auto oldReq = actions.info(id);
+		QCOMPARE(oldReq.value(QStringLiteral("propertiesPending")).toBool(), true);
+		const auto oldRequestId = oldReq.value(QStringLiteral("requestId")).toULongLong();
+		{
+			std::unique_lock lock(gateMutex);
+			QVERIFY(gateCv.wait_for(lock, std::chrono::seconds(5), [&] { return firstEntered; }));
+		}
+
+		// Replace the entry token so the same entryId gets a newer request ID.
+		const auto newTarget = writeFile(directory, QStringLiteral("replacement.exe"));
+		QVERIFY(!newTarget.isEmpty());
+		qs::windows::sys::test::setParsingNameForId(id, newTarget);
+		qs::windows::sys::test::setLinkTargetForId(id, newTarget);
+
+		const auto newReq = actions.info(id);
+		QCOMPARE(newReq.value(QStringLiteral("propertiesPending")).toBool(), true);
+		const auto newRequestId = newReq.value(QStringLiteral("requestId")).toULongLong();
+		QVERIFY(newRequestId != oldRequestId);
+
+		{
+			std::lock_guard lock(gateMutex);
+			releaseFirst = true;
+		}
+		gateCv.notify_all();
+
+		QVERIFY(QTest::qWaitFor([&]() { return updated.size() >= 1; }, 5000));
+		QVERIFY(qs::windows::sys::test::waitForShortcutDiscoveryIdleForTest(5000));
+		QCoreApplication::processEvents();
+		QCOMPARE(updated.size(), 1);
+		QCOMPARE(updated.at(0).at(1).toULongLong(), newRequestId);
+		QCOMPARE(updated.at(0).at(3).toMap().value(QStringLiteral("canOpenProperties")).toBool(), true);
+	}
+
+	void elevationAndPropertiesReuseCachedDiscoveryAndPreserveUacCancellation() {
+		QTemporaryDir directory;
+		QVERIFY(directory.isValid());
+		const auto target = writeFile(directory, QStringLiteral("fixture.exe"));
+		QVERIFY(!target.isEmpty());
+		const auto shortcut = QDir::toNativeSeparators(directory.filePath(QStringLiteral("Fixture.lnk")));
+		QVERIFY(createShortcut(shortcut, target));
+
+		std::atomic<int> directoryScans {0};
+		std::atomic<int> linkReads {0};
+		qs::windows::sys::test::setDirectoryScanObserverForTest([&](const QString&) {
+			directoryScans.fetch_add(1);
+		});
+		qs::windows::sys::test::setLinkReaderObserverForTest([&](const QString&) {
+			linkReads.fetch_add(1);
+		});
+		qs::windows::sys::test::setShortcutRootsForTest({QDir::toNativeSeparators(directory.path())});
+		const auto id = QStringLiteral("fixture-elevate-cache");
+		qs::windows::sys::test::setParsingNameForId(id, target);
+		qs::windows::sys::test::setLinkTargetForId(id, target);
+
+		ShellExecuteLog shell;
+		DWORD shellError = ERROR_SUCCESS;
+		qs::windows::sys::test::setShellExecuteTargetInvokerForTest(
+		    [&](const QString& shellTarget,
+		        const QString&,
+		        const QString&,
+		        const QString& verb,
+		        HWND,
+		        bool invokeIdList,
+		        bool) {
+			    shell.calls++;
+			    shell.target = shellTarget;
+			    shell.verb = verb;
+			    shell.invokeIdList = invokeIdList;
+			    return qs::windows::process::detail::launchResultForError(shellError);
+		    }
+		);
+
+		AppActions actions;
+		// Cheap elevation capability is available synchronously before discovery completes.
+		const auto immediate = actions.info(id);
+		QCOMPARE(immediate.value(QStringLiteral("canRunAsAdmin")).toBool(), true);
+		QCOMPARE(immediate.value(QStringLiteral("canOpenLocation")).toBool(), true);
+		QCOMPARE(immediate.value(QStringLiteral("propertiesPending")).toBool(), true);
+
+		QVariantMap resolved;
+		QVERIFY(resolveInfo(actions, id, resolved));
+		QCOMPARE(resolved.value(QStringLiteral("canOpenProperties")).toBool(), true);
+		QCOMPARE(directoryScans.load(), 1);
+		QCOMPARE(linkReads.load(), 1);
+
+		// Normal elevation reuses the discovered shortcut with zero extra scans.
+		const auto started = actions.runAsAdminDetailed(id);
+		QCOMPARE(started.value(QStringLiteral("status")).toString(), QStringLiteral("started"));
+		QCOMPARE(shell.calls, 1);
+		QCOMPARE(shell.target, shortcut);
+		QCOMPARE(shell.verb, QStringLiteral("runas"));
+		QVERIFY(shell.invokeIdList);
+		QCOMPARE(directoryScans.load(), 1);
+		QCOMPARE(linkReads.load(), 1);
+
+		// UAC cancellation preserves cancelled status and error reporting.
+		shellError = ERROR_CANCELLED;
+		const auto cancelled = actions.runAsAdminDetailed(id);
+		QCOMPARE(cancelled.value(QStringLiteral("status")).toString(), QStringLiteral("cancelled"));
+		QCOMPARE(shell.calls, 2);
+		QCOMPARE(directoryScans.load(), 1);
+		QCOMPARE(linkReads.load(), 1);
 	}
 };
 
