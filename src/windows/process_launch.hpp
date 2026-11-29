@@ -2,6 +2,7 @@
 
 #include <qt_windows.h>
 
+#include <functional>
 #include <optional>
 #include <string>
 #include <utility>
@@ -10,13 +11,17 @@
 #include <qstringlist.h>
 #include <qtypes.h>
 
+#include "launch_deadline.hpp"
+
 namespace qs::windows::process {
 
 enum class LaunchStatus : quint8 {
 	Started,
 	Cancelled,
 	Failed,
-	Indeterminate, // Explorer disconnected after receiving the request; do not retry.
+	Indeterminate,     // Explorer disconnected after receiving the request; do not retry.
+	TimedOut,          // The deadline expired before activation was dispatched.
+	ElevationRequired, // Internal handoff marker; never a terminal scheduler outcome.
 };
 
 struct LaunchResult {
@@ -85,8 +90,52 @@ struct LaunchCommand {
     bool invokeIdList = false,
     bool useExplorer = true
 );
+[[nodiscard]] LaunchResult shellExecuteTargetWithin(
+    const QString& target,
+    const QString& arguments,
+    const QString& workingDirectory,
+    const QString& verb,
+    HWND owner,
+    bool invokeIdList,
+    bool useExplorer,
+    const LaunchDeadline& deadline
+);
 
-// Internal early-entry mode for that helper. An ordinary invocation returns
+// Packaged-app activation is isolated for the same reason as Explorer and
+// ShellExecute: a hung activation helper is terminated instead of occupying a
+// launcher worker forever.
+[[nodiscard]] LaunchResult activateApplicationToken(
+    const QString& token,
+    const QString& arguments,
+    const LaunchDeadline& deadline
+);
+
+struct FileLocationRequest {
+	QString shortcutPath;
+	QString cachedShortcutPath;
+	QString targetPath;
+	QString token;
+	QString name;
+	QString linkTarget;
+	QStringList shortcutRoots;
+	bool discoverShortcut = false;
+	bool useDefaultShortcutRoots = true;
+};
+
+// Explorer file-location selection uses the same replaceable helper boundary.
+// The helper validates known shortcut candidates, performs any requested Start
+// Menu discovery, and then falls back to the target path.
+[[nodiscard]] LaunchResult openFileLocationWithin(
+    const FileLocationRequest& request,
+    const LaunchDeadline& deadline
+);
+[[nodiscard]] LaunchResult openFileLocationWithin(
+    const QString& shortcutPath,
+    const QString& targetPath,
+    const LaunchDeadline& deadline
+);
+
+// Internal early-entry mode for launch helpers. An ordinary invocation returns
 // nullopt so it can continue through the normal CLI.
 [[nodiscard]] std::optional<DWORD> runShellOpenHelper(int argc, char** argv);
 
@@ -96,13 +145,65 @@ struct LaunchCommand {
     const QString& workingDirectory = QString(),
     HWND owner = nullptr
 );
+[[nodiscard]] LaunchResult launchCommandWithin(
+    const QString& command,
+    const QString& workingDirectory,
+    HWND owner,
+    const LaunchDeadline& deadline
+);
 [[nodiscard]] LaunchResult launchElevatedCommand(
     const QString& command,
     const QString& workingDirectory = QString(),
     HWND owner = nullptr
 );
+[[nodiscard]] LaunchResult launchElevatedCommandWithin(
+    const QString& command,
+    const QString& workingDirectory,
+    HWND owner,
+    const LaunchDeadline& deadline
+);
 
 namespace detail {
+
+#ifdef QS_TEST
+void setValidateElevatedTargetHookForTest(const std::function<void()>& hook);
+void setShellExecuteExSetupHookForTest(const std::function<void()>& hook);
+#endif
+
+enum class IsolatedProcessOutcome : quint8 {
+	Exited,
+	TimedOut,
+	Failed,
+	NotStarted,
+};
+
+struct IsolatedProcessResult {
+	IsolatedProcessOutcome outcome = IsolatedProcessOutcome::Failed;
+	DWORD error = ERROR_GEN_FAILURE;
+	DWORD exitCode = ERROR_GEN_FAILURE;
+	DWORD processId = 0;
+	bool terminationSucceeded = false;
+	DWORD terminationError = ERROR_SUCCESS;
+	bool reapSucceeded = false;
+	DWORD reapError = ERROR_SUCCESS;
+};
+
+// Small process boundary shared by production launch helpers and the launch
+// regression fixtures. It never inherits handles and never waits without a
+// deadline; a timed-out child is terminated and reaped with a bounded wait.
+[[nodiscard]] IsolatedProcessResult runIsolatedLaunchProcess(
+    const QString& executable,
+    const QStringList& arguments,
+    std::wstring& environment,
+    const LaunchDeadline& deadline,
+    const QString& processWorkingDirectory = QString()
+);
+
+// Production helpers answer with a tagged status word. Anything missing or
+// malformed after process creation is indeterminate and must not be retried.
+[[nodiscard]] DWORD encodeHelperLaunchReply(LaunchStatus status, DWORD error);
+[[nodiscard]] bool decodeHelperLaunchReply(DWORD exitCode, LaunchResult& result);
+[[nodiscard]] LaunchResult isolatedHelperLaunchResult(const IsolatedProcessResult& isolated);
 
 [[nodiscard]] inline LaunchResult launchResultForError(DWORD error) {
 	return {

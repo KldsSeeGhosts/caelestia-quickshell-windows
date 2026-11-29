@@ -31,6 +31,10 @@ using ShellExecuteInvoker = std::function<qs::windows::process::LaunchResult(
     bool,
     bool
 )>;
+using OpenFileLocationInvoker = std::function<qs::windows::process::LaunchResult(
+    const qs::windows::process::FileLocationRequest&,
+    const qs::windows::LaunchDeadline&
+)>;
 using KnownFolderPathInvoker = std::function<HRESULT(const GUID&, DWORD, QString*)>;
 using ReparsePointInvoker = std::function<bool(const QString&, DWORD*, QString*, bool*)>;
 
@@ -47,6 +51,7 @@ void setKnownFolderPathInvokerForTest(const KnownFolderPathInvoker& invoker);
 void setReparsePointInvokerForTest(const ReparsePointInvoker& invoker);
 void setDirectoryScanObserverForTest(const std::function<void(const QString&)>& observer);
 void setShellExecuteTargetInvokerForTest(const ShellExecuteInvoker& invoker);
+void setOpenFileLocationInvokerForTest(const OpenFileLocationInvoker& invoker);
 void resetPropertiesTestHooks();
 } // namespace qs::windows::sys::test
 
@@ -133,6 +138,7 @@ private slots:
 		qs::windows::sys::test::resetPropertiesTestHooks();
 		qs::windows::sys::test::clearParsingNames();
 		qs::windows::sys::test::setShellExecuteTargetInvokerForTest({});
+		qs::windows::sys::test::setOpenFileLocationInvokerForTest({});
 		qs::windows::sys::test::setShortcutRootsForTest({});
 	}
 
@@ -140,6 +146,7 @@ private slots:
 		qs::windows::sys::test::resetPropertiesTestHooks();
 		qs::windows::sys::test::clearParsingNames();
 		qs::windows::sys::test::setShellExecuteTargetInvokerForTest({});
+		qs::windows::sys::test::setOpenFileLocationInvokerForTest({});
 	}
 
 	void unknownEntryRejectsProperties() {
@@ -199,6 +206,50 @@ private slots:
 		QCOMPARE(invoke.path, target);
 		verifySynchronousFlags(invoke.flags);
 		QCOMPARE(actions.lastError(), QString());
+	}
+
+	void fileLocationDiscoveryIsDelegatedToTheIsolatedHelper() {
+		QTemporaryDir directory;
+		QVERIFY(directory.isValid());
+		const auto target = writeFile(directory, QStringLiteral("fixture.exe"));
+		QVERIFY(!target.isEmpty());
+		const auto scanRoot = QDir::toNativeSeparators(directory.path());
+		const auto discovered = QDir::toNativeSeparators(
+		    directory.filePath(QStringLiteral("Fixture.lnk"))
+		);
+		QVERIFY(createShortcut(discovered, target));
+
+		QStringList scannedPatterns;
+		qs::windows::sys::test::setDirectoryScanObserverForTest([&](const QString& pattern) {
+			scannedPatterns.append(pattern);
+		});
+		qs::windows::sys::test::setShortcutRootsForTest({scanRoot});
+		qs::windows::sys::test::setParsingNameForId(QStringLiteral("fixture-location"), target);
+		qs::windows::sys::test::setLinkTargetForId(QStringLiteral("fixture-location"), target);
+
+		auto calls = 0;
+		auto request = qs::windows::process::FileLocationRequest();
+		qs::windows::sys::test::setOpenFileLocationInvokerForTest(
+		    [&](const qs::windows::process::FileLocationRequest& value, const qs::windows::LaunchDeadline&) {
+			    calls++;
+			    request = value;
+			    return qs::windows::process::LaunchResult {
+			        .status = qs::windows::process::LaunchStatus::Started, .error = ERROR_SUCCESS
+			    };
+		    }
+		);
+
+		AppActions actions;
+		QVERIFY(actions.openFileLocation(QStringLiteral("fixture-location")));
+		QCOMPARE(calls, 1);
+		QCOMPARE(scannedPatterns.size(), 0);
+		QVERIFY(request.discoverShortcut);
+		QVERIFY(!request.useDefaultShortcutRoots);
+		QCOMPARE(request.shortcutRoots, QStringList({scanRoot}));
+		QCOMPARE(request.targetPath, target);
+		QCOMPARE(request.linkTarget, target);
+		QVERIFY(request.shortcutPath.isEmpty());
+		QVERIFY(request.cachedShortcutPath.isEmpty());
 	}
 
 	void deletionAndRecreationAreResolvedLiveOnTheSameInstance() {

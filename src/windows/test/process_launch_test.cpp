@@ -1,4 +1,4 @@
-#include <array>
+﻿#include <array>
 #include <tuple>
 
 #include <qbuffer.h>
@@ -6,10 +6,16 @@
 #include <qdir.h>
 #include <qfile.h>
 #include <qprocess.h>
+#include <qscopeguard.h>
 #include <qstringlist.h>
 #include <qtemporarydir.h>
 #include <qtest.h>
 #include <qtenvironmentvariables.h>
+
+#include <objbase.h>
+#include <shlobj.h>
+#include <shobjidl.h>
+#include <wrl/client.h>
 
 #include "../core/common.hpp"
 #include "../process_launch.hpp"
@@ -44,6 +50,32 @@ QByteArray appExecPayload(
 	appendUtf16Le(data, target);
 	appendUtf16Le(data, QStringLiteral("0"));
 	return data;
+}
+
+bool createShortcut(const QString& shortcutPath, const QString& target) {
+	const auto com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+	if (FAILED(com)) return false;
+
+	auto ok = false;
+	Microsoft::WRL::ComPtr<IShellLinkW> link;
+	if (SUCCEEDED(CoCreateInstance(
+	        CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&link)
+	    )))
+	{
+		const auto wideTarget = QDir::toNativeSeparators(target).toStdWString();
+		if (SUCCEEDED(link->SetPath(wideTarget.c_str()))) {
+			Microsoft::WRL::ComPtr<IPersistFile> persist;
+			const auto query = link->QueryInterface(IID_PPV_ARGS(&persist));
+			if (SUCCEEDED(query)) {
+				const auto wideShortcut = QDir::toNativeSeparators(shortcutPath).toStdWString();
+				ok = SUCCEEDED(persist->Save(wideShortcut.c_str(), TRUE));
+			}
+		}
+	}
+
+	link.Reset();
+	CoUninitialize();
+	return ok;
 }
 
 } // namespace
@@ -643,6 +675,209 @@ private slots:
 		QVERIFY(!canonicalPackageTargetInsideRoot(junctionInput, packageRoot, resolver).has_value());
 	}
 
+	void helperReplyProtocolSeparatesFailureFromUncertainty() {
+		using namespace qs::windows::process;
+		const auto isolated = [](detail::IsolatedProcessOutcome outcome, DWORD error, DWORD exitCode, DWORD pid) {
+			auto result = detail::IsolatedProcessResult();
+			result.outcome = outcome;
+			result.error = error;
+			result.exitCode = exitCode;
+			result.processId = pid;
+			return result;
+		};
+
+		const auto preCreateFailure = detail::isolatedHelperLaunchResult(
+		    isolated(detail::IsolatedProcessOutcome::Failed, ERROR_ACCESS_DENIED, 0, 0)
+		);
+		QCOMPARE(preCreateFailure.status, LaunchStatus::Failed);
+		QCOMPARE(preCreateFailure.error, DWORD(ERROR_ACCESS_DENIED));
+
+		for (const auto& uncertain: {
+		         isolated(detail::IsolatedProcessOutcome::Failed, ERROR_GEN_FAILURE, 0, 123),
+		         isolated(detail::IsolatedProcessOutcome::TimedOut, ERROR_TIMEOUT, 0, 123),
+		         isolated(detail::IsolatedProcessOutcome::Exited, ERROR_SUCCESS, 42, 123),
+		         isolated(detail::IsolatedProcessOutcome::Exited, ERROR_SUCCESS, DWORD(0xc0000005), 123),
+		     }) {
+			QCOMPARE(detail::isolatedHelperLaunchResult(uncertain).status, LaunchStatus::Indeterminate);
+		}
+
+		const auto failed = detail::isolatedHelperLaunchResult(isolated(
+		    detail::IsolatedProcessOutcome::Exited,
+		    ERROR_SUCCESS,
+		    detail::encodeHelperLaunchReply(LaunchStatus::Failed, ERROR_FILE_NOT_FOUND),
+		    123
+		));
+		QCOMPARE(failed.status, LaunchStatus::Failed);
+		QCOMPARE(failed.error, DWORD(ERROR_FILE_NOT_FOUND));
+
+		const auto started = detail::isolatedHelperLaunchResult(isolated(
+		    detail::IsolatedProcessOutcome::Exited,
+		    ERROR_SUCCESS,
+		    detail::encodeHelperLaunchReply(LaunchStatus::Started, ERROR_SUCCESS),
+		    123
+		));
+		QCOMPARE(started.status, LaunchStatus::Started);
+
+		const auto cancelled = detail::isolatedHelperLaunchResult(isolated(
+		    detail::IsolatedProcessOutcome::Exited,
+		    ERROR_SUCCESS,
+		    detail::encodeHelperLaunchReply(LaunchStatus::Cancelled, ERROR_CANCELLED),
+		    123
+		));
+		QCOMPARE(cancelled.status, LaunchStatus::Cancelled);
+	}
+
+	void generalWorkerRunasRequestsElevationHandoff() {
+		using namespace qs::windows::process;
+		QTemporaryDir root;
+		QVERIFY(root.isValid());
+		const auto missingExe = QDir::toNativeSeparators(root.filePath(QStringLiteral("missing-fixture.exe")));
+
+		const auto generalDeadline = qs::windows::LaunchDeadline::afterMilliseconds(1000)
+		    .forExecutionContext(qs::windows::LaunchExecutionContext::GeneralWorker);
+		const auto handoff = shellExecuteTargetWithin(
+		    missingExe,
+		    {},
+		    {},
+		    QStringLiteral("runas"),
+		    nullptr,
+		    false,
+		    false,
+		    generalDeadline
+		);
+		QCOMPARE(handoff.status, LaunchStatus::ElevationRequired);
+		QCOMPARE(handoff.error, DWORD(ERROR_ELEVATION_REQUIRED));
+
+		const auto callerDeadline = qs::windows::LaunchDeadline::afterMilliseconds(1000);
+		const auto caller = shellExecuteTargetWithin(
+		    missingExe,
+		    {},
+		    {},
+		    QStringLiteral("runas"),
+		    nullptr,
+		    false,
+		    false,
+		    callerDeadline
+		);
+		QCOMPARE(caller.status, LaunchStatus::Failed);
+		QCOMPARE(caller.error, DWORD(ERROR_FILE_NOT_FOUND));
+	}
+
+	void runasDeadlineIsRecheckedAfterTargetValidation() {
+		using namespace qs::windows::process;
+		QTemporaryDir root;
+		QVERIFY(root.isValid());
+		const auto missingExe = QDir::toNativeSeparators(root.filePath(QStringLiteral("missing-fixture.exe")));
+		const auto deadline = qs::windows::LaunchDeadline::afterMilliseconds(100)
+		    .forExecutionContext(qs::windows::LaunchExecutionContext::ElevationWorker);
+
+		detail::setValidateElevatedTargetHookForTest([deadline] {
+			while (!deadline.expired()) Sleep(1);
+		});
+		const auto resetHook = qScopeGuard([] { detail::setValidateElevatedTargetHookForTest({}); });
+		const auto result = shellExecuteTargetWithin(
+		    missingExe,
+		    {},
+		    {},
+		    QStringLiteral("runas"),
+		    nullptr,
+		    false,
+		    false,
+		    deadline
+		);
+		QCOMPARE(result.status, LaunchStatus::TimedOut);
+		QCOMPARE(result.error, DWORD(ERROR_TIMEOUT));
+	}
+
+	void runasDeadlineIsRecheckedInsideShellExecuteEx() {
+		using namespace qs::windows::process;
+		QTemporaryDir root;
+		QVERIFY(root.isValid());
+		const auto missingExe = QDir::toNativeSeparators(root.filePath(QStringLiteral("missing-fixture.exe")));
+		const auto deadline = qs::windows::LaunchDeadline::afterMilliseconds(100)
+		    .forExecutionContext(qs::windows::LaunchExecutionContext::ElevationWorker);
+
+		auto setupReached = false;
+		detail::setShellExecuteExSetupHookForTest([deadline, &setupReached] {
+			setupReached = true;
+			while (!deadline.expired()) Sleep(1);
+		});
+		const auto resetHook = qScopeGuard([] { detail::setShellExecuteExSetupHookForTest({}); });
+		const auto result = shellExecuteTargetWithin(
+		    missingExe,
+		    {},
+		    {},
+		    QStringLiteral("runas"),
+		    nullptr,
+		    false,
+		    false,
+		    deadline
+		);
+		QVERIFY(setupReached);
+		QCOMPARE(result.status, LaunchStatus::TimedOut);
+		QCOMPARE(result.error, DWORD(ERROR_TIMEOUT));
+	}
+
+	void fileLocationSelectionHonorsAnExpiredDeadline() {
+		using namespace qs::windows::process;
+		const auto expired = qs::windows::LaunchDeadline::afterMilliseconds(0);
+		const auto result = openFileLocationWithin(
+		    QStringLiteral("C:\\missing-fixture.lnk"), QStringLiteral("C:\\missing-fixture.exe"), expired
+		);
+		QCOMPARE(result.status, LaunchStatus::TimedOut);
+		QCOMPARE(result.error, DWORD(ERROR_TIMEOUT));
+	}
+
+	void fileLocationShortcutScanRunsInsideRealHelper() {
+		using namespace qs::windows::process;
+		QTemporaryDir root;
+		QVERIFY(root.isValid());
+		QVERIFY(QDir(root.path()).mkpath(QStringLiteral("scan")));
+		const auto scanRoot = QDir::toNativeSeparators(root.filePath(QStringLiteral("scan")));
+		const auto target = QDir::toNativeSeparators(root.filePath(QStringLiteral("fixture target.exe")));
+		QFile targetFile(target);
+		QVERIFY(targetFile.open(QIODevice::WriteOnly));
+		targetFile.write("fixture");
+		targetFile.close();
+
+		const auto discovered = QDir::toNativeSeparators(
+		    QDir(scanRoot).filePath(QStringLiteral("Fixture.lnk"))
+		);
+		QVERIFY(createShortcut(discovered, target));
+		const auto missingPreferred = QDir::toNativeSeparators(
+		    root.filePath(QStringLiteral("missing-preferred.lnk"))
+		);
+		const auto tracePath = QDir::toNativeSeparators(
+		    root.filePath(QStringLiteral("location-trace.txt"))
+		);
+
+		const auto savedEnvironment = qs::Common::INITIAL_ENVIRONMENT;
+		const auto restoreEnvironment = qScopeGuard([&] {
+			qs::Common::INITIAL_ENVIRONMENT = savedEnvironment;
+		});
+		qs::Common::INITIAL_ENVIRONMENT = QProcessEnvironment::systemEnvironment();
+		qs::Common::INITIAL_ENVIRONMENT.insert(QStringLiteral("QS_PORTABLE_SUITE"), QStringLiteral("process_launch"));
+		qs::Common::INITIAL_ENVIRONMENT.insert(QStringLiteral("QS_TEST_OPEN_LOCATION_TRACE"), tracePath);
+		qs::Common::INITIAL_ENVIRONMENT.insert(QStringLiteral("QS_TEST_OPEN_LOCATION_MODE"), QStringLiteral("success"));
+
+		auto request = FileLocationRequest();
+		request.shortcutPath = missingPreferred;
+		request.targetPath = target;
+		request.name = QStringLiteral("Fixture");
+		request.discoverShortcut = true;
+		request.useDefaultShortcutRoots = false;
+		request.shortcutRoots = {scanRoot};
+
+		const auto result = openFileLocationWithin(request, qs::windows::LaunchDeadline::afterMilliseconds(5000));
+		QCOMPARE(result.status, LaunchStatus::Started);
+		QCOMPARE(result.error, DWORD(ERROR_SUCCESS));
+
+		QFile trace(tracePath);
+		QVERIFY(trace.open(QIODevice::ReadOnly));
+		const auto attempts = QString::fromUtf8(trace.readAll()).split(u'\n', Qt::SkipEmptyParts);
+		QCOMPARE(attempts, QStringList({discovered}));
+	}
+
 	void shellActionRequestIdsAreMonotonic() {
 		const auto first = qs::windows::sys::detail::nextShellActionRequestId();
 		const auto second = qs::windows::sys::detail::nextShellActionRequestId();
@@ -778,6 +1013,10 @@ private slots:
 };
 
 int main(int argc, char** argv) {
+	if (const auto result = qs::windows::process::runShellOpenHelper(argc, argv)) {
+		return static_cast<int>(*result);
+	}
+
 	QCoreApplication app(argc, argv);
 	ProcessLaunchTest test;
 	return QTest::qExec(&test, argc, argv);

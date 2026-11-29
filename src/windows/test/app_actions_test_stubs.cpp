@@ -26,6 +26,12 @@ using ShellExecuteInvoker = std::function<qs::windows::process::LaunchResult(
 )>;
 ShellExecuteInvoker gShellExecuteInvoker;
 
+using OpenFileLocationInvoker = std::function<qs::windows::process::LaunchResult(
+    const qs::windows::process::FileLocationRequest&,
+    const qs::windows::LaunchDeadline&
+)>;
+OpenFileLocationInvoker gOpenFileLocationInvoker;
+
 } // namespace
 
 namespace qs::windows::sys::test {
@@ -50,6 +56,10 @@ void clearParsingNames() {
 
 void setShellExecuteTargetInvokerForTest(const ShellExecuteInvoker& invoker) {
 	gShellExecuteInvoker = invoker;
+}
+
+void setOpenFileLocationInvokerForTest(const OpenFileLocationInvoker& invoker) {
+	gOpenFileLocationInvoker = invoker;
 }
 
 } // namespace qs::windows::sys::test
@@ -102,9 +112,98 @@ unsigned long WindowsDesktopEntryBackend::launchSync(
 
 HWND hwndOf(const QWindow*) { return nullptr; }
 
-void runLauncher(std::function<void()>) {}
+void runLauncher(qs::windows::LauncherTask, const QString&) {}
+
+quint64 nextLaunchRequestId() {
+	static quint64 next = 1;
+	return next++;
+}
+
+QString launchOutcomeName(LaunchOutcome outcome) {
+	switch (outcome) {
+	case LaunchOutcome::Started: return QStringLiteral("started");
+	case LaunchOutcome::Refused: return QStringLiteral("refused");
+	case LaunchOutcome::Cancelled: return QStringLiteral("cancelled");
+	case LaunchOutcome::TimedOut: return QStringLiteral("timed_out");
+	case LaunchOutcome::OutcomeUnknown: return QStringLiteral("outcome_unknown");
+	}
+	return QStringLiteral("refused");
+}
+
+QString launchRequestKey(
+    const QString& kind,
+    const QString& target,
+    const QString& arguments,
+    const QString& workingDirectory
+) {
+	return kind + u'\x1f' + target + u'\x1f' + arguments + u'\x1f' + workingDirectory;
+}
+
+LaunchAdmission submitLaunchRequest(
+    const QString&,
+    LaunchOperation operation,
+    LaunchCompletionCallback completion,
+    qint64 timeoutMs
+) {
+	if (!operation) {
+		return {
+		    .accepted = false,
+		    .requestId = nextLaunchRequestId(),
+		    .refusal = LaunchAdmissionRefusal::Invalid,
+		    .error = ERROR_INVALID_PARAMETER,
+		};
+	}
+
+	const auto requestId = nextLaunchRequestId();
+	const auto result = operation(LaunchDeadline::afterMilliseconds(timeoutMs));
+	if (completion) {
+		auto outcome = LaunchOutcome::Refused;
+		if (result.status == process::LaunchStatus::Started) outcome = LaunchOutcome::Started;
+		else if (result.status == process::LaunchStatus::Cancelled) outcome = LaunchOutcome::Cancelled;
+		else if (result.status == process::LaunchStatus::TimedOut) outcome = LaunchOutcome::TimedOut;
+		else if (result.status == process::LaunchStatus::Indeterminate) outcome = LaunchOutcome::OutcomeUnknown;
+		completion({requestId, outcome, result.error});
+	}
+	return {
+	    .accepted = true,
+	    .requestId = requestId,
+	    .refusal = LaunchAdmissionRefusal::None,
+	    .error = ERROR_SUCCESS,
+	};
+}
+
+process::LaunchResult WindowsDesktopEntryBackend::launchSyncWithin(
+    const QString&,
+    const QString&,
+    const QString&,
+    const LaunchDeadline&
+) {
+	return process::detail::launchResultForError(ERROR_NOT_SUPPORTED);
+}
 
 namespace process {
+
+LaunchResult shellExecuteTargetWithin(
+    const QString& target,
+    const QString& arguments,
+    const QString& workingDirectory,
+    const QString& verb,
+    HWND owner,
+    bool invokeIdList,
+    bool useExplorer,
+    const LaunchDeadline&
+) {
+	return shellExecuteTarget(target, arguments, workingDirectory, verb, owner, invokeIdList, useExplorer);
+}
+
+LaunchResult openFileLocationWithin(const FileLocationRequest& request, const LaunchDeadline& deadline) {
+	if (gOpenFileLocationInvoker) return gOpenFileLocationInvoker(request, deadline);
+	return detail::launchResultForError(ERROR_NOT_SUPPORTED);
+}
+
+LaunchResult openFileLocationWithin(const QString&, const QString&, const LaunchDeadline&) {
+	return detail::launchResultForError(ERROR_NOT_SUPPORTED);
+}
 
 LaunchResult shellExecuteTarget(
     const QString& target,

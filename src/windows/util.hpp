@@ -10,6 +10,7 @@
 #include <qwindow.h>
 
 #include "activation_policy.hpp"
+#include "launch_request.hpp"
 #include "screen_identity.hpp"
 
 namespace qs::windows {
@@ -75,7 +76,8 @@ private:
 // key delivered to a shell surface leaves this process with the foreground, so
 // it is Click; otherwise the request has no input permission and is Ipc.
 [[nodiscard]] ActivationSource activationSourceForCurrentState();
-void runLauncher(std::function<void()> task);
+using LauncherTask = std::function<void(const LaunchDeadline&)>;
+void runLauncher(LauncherTask task, const QString& dedupeKey = QString());
 
 DWORD windowsBuild();
 

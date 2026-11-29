@@ -98,12 +98,18 @@ WORD arrowKey(const QString& direction) {
 	return 0;
 }
 
-void launchCommandLine(const QString& line) {
-	const auto result = qs::windows::process::launchCommand(line);
-	if (!result.started() && result.status != qs::windows::process::LaunchStatus::Cancelled) {
+qs::windows::process::LaunchResult launchCommandLine(
+    const QString& line,
+    const qs::windows::LaunchDeadline& deadline
+) {
+	const auto result = qs::windows::process::launchCommandWithin(line, {}, nullptr, deadline);
+	if (!result.started() && result.status != qs::windows::process::LaunchStatus::Cancelled
+	    && result.status != qs::windows::process::LaunchStatus::ElevationRequired)
+	{
 		qCWarning(logDispatch) << "exec failed for" << qs::windows::logId(line) << "error"
 		                       << result.error;
 	}
+	return result;
 }
 
 bool isNullDesktopGuid(const GUID& id) { return IsEqualGUID(id, GUID {}) != FALSE; }
@@ -1191,7 +1197,10 @@ void Dispatcher::exec(const QString& command) {
 		line.replace("%focused_window%", QString::number(active == nullptr ? 0 : active->pid()));
 	}
 
-	qs::windows::runLauncher([line]() { launchCommandLine(line); });
+	qs::windows::submitLaunchRequest(
+	    qs::windows::launchRequestKey(QStringLiteral("command"), line),
+	    [line](const qs::windows::LaunchDeadline& deadline) { return launchCommandLine(line, deadline); }
+	);
 }
 
 void Dispatcher::unknown(const QString& what) {

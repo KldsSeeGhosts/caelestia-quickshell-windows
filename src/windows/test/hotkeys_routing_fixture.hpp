@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 
 #include <memory>
 
@@ -56,7 +56,7 @@ void IpcFunction::invoke(QObject*, IpcCallStorage&) const {}
 QString IpcFunction::toString() const { return {}; }
 }
 namespace qs::windows {
-void runLauncher(std::function<void()>) {}
+void runLauncher(qs::windows::LauncherTask, const QString&) {}
 // Inert services keep their real Qt signals but have no platform observers.
 InputMaskTracker::InputMaskTracker(QObject* parent): QObject(parent) {}
 InputMaskTracker::~InputMaskTracker() = default;
