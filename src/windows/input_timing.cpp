@@ -29,6 +29,7 @@ constexpr std::array WIN_DECISIONS {
 	std::pair {FlagWinOwnershipLost, "ownershipLost"},
 	std::pair {FlagWinUnknownForeground, "unknownForeground"},
 	std::pair {FlagWinIntegrityRefusal, "integrityRefusal"},
+	std::pair {FlagWinUnhookedReleaseMasked, "unhookedReleaseMasked"},
 };
 
 bool readEnvEnabled() noexcept {

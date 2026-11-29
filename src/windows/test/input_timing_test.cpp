@@ -591,6 +591,14 @@ private slots:
 		    {.window = identifyForeground(gFake.foreground), .integrity = ForegroundIntegrity::KnownBlocked}
 		);
 		QCOMPARE(hookProc(HC_ACTION, WM_KEYUP, data), LRESULT(0)); // Untracked release, refused foreground.
+
+		auto snapshot = std::make_shared<HookSnapshot>();
+		snapshot->triggers.push_back({.kind = HookTrigger::Tap, .combo = {.lone = ModSuper}});
+		KeyboardHook::setSnapshot(snapshot);
+		gFake.foregroundPid = gFake.ownPid;
+		gFake.keyDown[VK_LWIN] = true;
+		QCOMPARE(hookProc(HC_ACTION, WM_KEYUP, data), LRESULT(1)); // Untracked release, masked on own window.
+
 		const auto now = timing::nowNs();
 		timing::record(
 		    timing::TimingKind::HookWatchdog, now, now, 0, 1, 0,
@@ -605,9 +613,10 @@ private slots:
 		QVERIFY(summary.recentStalls.empty());
 		const auto wins = timing::summaryToJson(summary).value(QStringLiteral("winDecisions")).toObject();
 		QCOMPARE(wins.value(QStringLiteral("passThrough")).toInt(), 3);
-		QCOMPARE(wins.value(QStringLiteral("ownershipLost")).toInt(), 1);
+		QCOMPARE(wins.value(QStringLiteral("ownershipLost")).toInt(), 2);
 		QCOMPARE(wins.value(QStringLiteral("unknownForeground")).toInt(), 2);
 		QCOMPARE(wins.value(QStringLiteral("integrityRefusal")).toInt(), 1);
+		QCOMPARE(wins.value(QStringLiteral("unhookedReleaseMasked")).toInt(), 1);
 		QCOMPARE(wins.value(QStringLiteral("keyboardWatchdogRearm")).toInt(), 1);
 	}
 

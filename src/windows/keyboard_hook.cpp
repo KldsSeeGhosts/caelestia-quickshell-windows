@@ -234,7 +234,7 @@ void restartKeyboardHookThread();
 bool inputDesktopIsForeign();
 bool isHiddenFromUs(HWND hwnd);
 ForegroundIntegrity foregroundIntegrity(ForegroundIdentity window, uint64_t epoch);
-bool foregroundAllowsReplay();
+bool foregroundAllowsReplay(HWND ownForeground = nullptr);
 
 constexpr int HOOK_WATCHDOG_INTERVAL_MS = 2000;
 constexpr uint64_t HOOK_STALE_INPUT_MS = 1500;
@@ -254,7 +254,15 @@ constexpr auto HOOK_MONITOR_CLASS = L"QuickshellLowLevelHookMonitor";
 	return static_cast<uint64_t>(static_cast<int64_t>(now) + delta);
 }
 
-enum class WinHistoryEvent : uint64_t { LeftDown = 1, LeftUp, RightDown, RightUp, ChordDown };
+enum class WinHistoryEvent : uint64_t {
+	LeftDown = 1,
+	LeftUp,
+	RightDown,
+	RightUp,
+	ChordDown,
+	LeftMaskedUp,
+	RightMaskedUp,
+};
 
 // KBDLLHOOKSTRUCT::time and GetMessageTime use the same input tick. Keep
 // recent edges rather than just the last one: the GUI may dequeue an older
@@ -268,6 +276,10 @@ WinHistoryEvent winEdge(WPARAM vk, bool up) {
 	return up ? WinHistoryEvent::RightUp : WinHistoryEvent::RightDown;
 }
 
+WinHistoryEvent maskedWinUp(WPARAM vk) {
+	return vk == VK_LWIN ? WinHistoryEvent::LeftMaskedUp : WinHistoryEvent::RightMaskedUp;
+}
+
 uint64_t winHistoryStamp(uint64_t tick, WinHistoryEvent event) {
 	return (tick << WIN_HISTORY_EVENT_BITS) | static_cast<uint64_t>(event);
 }
@@ -278,8 +290,8 @@ void recordWinHistory(DWORD time, WinHistoryEvent event) {
 	gWinHistory[next++ % gWinHistory.size()].store(winHistoryStamp(tick, event), std::memory_order_release);
 }
 
-bool hookSawWinEdge(WPARAM vk, bool up, uint64_t tick) {
-	const auto stamp = winHistoryStamp(tick, winEdge(vk, up));
+bool hookSawWinEvent(WinHistoryEvent event, uint64_t tick) {
+	const auto stamp = winHistoryStamp(tick, event);
 	return std::ranges::any_of(gWinHistory, [stamp](const auto& entry) {
 		return entry.load(std::memory_order_acquire) == stamp;
 	});
@@ -843,8 +855,10 @@ ForegroundIntegrity foregroundIntegrity() {
 	return foregroundIntegrity(identifyForeground(GetForegroundWindow()), epoch);
 }
 
-bool foregroundAllowsReplay() {
-	return foregroundIntegrity() == ForegroundIntegrity::KnownAllowed;
+bool foregroundAllowsReplay(HWND ownForeground) {
+	if (ownForeground == nullptr) return foregroundIntegrity() == ForegroundIntegrity::KnownAllowed;
+	const auto foreground = identifyForeground(GetForegroundWindow());
+	return foreground.hwnd == ownForeground && foregroundOwner(foreground) == ForegroundOwner::OwnWindow;
 }
 
 // Signalled once the hook is installed (or failed), and once the thread has
@@ -952,8 +966,8 @@ INPUT replayInput(const KBDLLHOOKSTRUCT* info) {
 	);
 }
 
-void injectMask() {
-	if (!foregroundAllowsReplay()) return;
+void injectMask(HWND ownForeground = nullptr) {
+	if (!foregroundAllowsReplay(ownForeground)) return;
 	std::array<INPUT, 2> inputs {
 	    keyInput(KeyboardHook::MASK_KEY, false),
 	    keyInput(KeyboardHook::MASK_KEY, true),
@@ -961,7 +975,7 @@ void injectMask() {
 	SendInput(static_cast<UINT>(inputs.size()), inputs.data(), sizeof(INPUT));
 }
 
-bool injectMaskedRelease(const KBDLLHOOKSTRUCT* original) {
+bool injectMaskedRelease(const KBDLLHOOKSTRUCT* original, HWND ownForeground = nullptr) {
 	std::array<INPUT, 3> inputs {
 	    keyInput(KeyboardHook::MASK_KEY, false),
 	    keyInput(KeyboardHook::MASK_KEY, true),
@@ -972,9 +986,11 @@ bool injectMaskedRelease(const KBDLLHOOKSTRUCT* original) {
 	        (original->flags & LLKHF_EXTENDED) != 0
 	    ),
 	};
+	// The panel matches this replay against the original release in Win history.
+	if (ownForeground != nullptr) inputs.back().ki.time = original->time;
 	// A swallowed release whose replay did not make it in would leave the
 	// modifier logically down, so the caller has to know.
-	return foregroundAllowsReplay()
+	return foregroundAllowsReplay(ownForeground)
 	    && SendInput(static_cast<UINT>(inputs.size()), inputs.data(), sizeof(INPUT)) == inputs.size();
 }
 
@@ -1321,7 +1337,19 @@ WinDecision onWin(
 		}
 		return {.reasons = reasons};
 	}
-	if (!key.down) return {.reasons = reasons | input_timing::FlagWinOwnershipLost};
+	if (!key.down) {
+		reasons |= input_timing::FlagWinOwnershipLost;
+		// The down bypassed our hook, but Windows still sees it. A bare up
+		// can open Start before the foreground panel sees any key message.
+		if (allowed && defersSuper(snapshot) && isDown(static_cast<int>(info->vkCode))) {
+			auto* foreground = GetForegroundWindow();
+			if (foreground != nullptr && injectMaskedRelease(info, foreground)) {
+				recordWinHistory(info->time, maskedWinUp(info->vkCode));
+				return {.swallow = true, .reasons = reasons | input_timing::FlagWinUnhookedReleaseMasked};
+			}
+		}
+		return {.reasons = reasons};
+	}
 	auto forwarded = key.forwarded;
 	auto consumed = key.consumed;
 	auto bypassed = key.bypassed;
@@ -2149,9 +2177,11 @@ bool ForegroundWinGuard::handleMessage(const MSG& msg) {
 
 	const auto down = msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN;
 	const auto up = msg.message == WM_KEYUP || msg.message == WM_SYSKEYUP;
-	const auto taskList = msg.message == WM_SYSCOMMAND && (msg.wParam & 0xFFF0) == SC_TASKLIST;
-	if (!down && !up && !taskList) return false;
-	if ((down || up) && msg.wParam != VK_LWIN && msg.wParam != VK_RWIN) {
+	if (!down && !up) return false;
+	const auto ownInjection = static_cast<ULONG_PTR>(GetMessageExtraInfo()) == KeyboardHook::INJECTION_MARKER;
+	// Our own mask key is not a physical chord and must not cancel the tap.
+	if (ownInjection && msg.wParam == KeyboardHook::MASK_KEY) return false;
+	if (msg.wParam != VK_LWIN && msg.wParam != VK_RWIN) {
 		if (down) this->reset();
 		return false;
 	}
@@ -2164,20 +2194,17 @@ bool ForegroundWinGuard::handleMessage(const MSG& msg) {
 		this->reset();
 		return false;
 	}
-	if (taskList) return true;
-
 	const auto tick = tick64FromMessageTime(static_cast<DWORD>(GetMessageTime()), GetTickCount64());
-	if (static_cast<ULONG_PTR>(GetMessageExtraInfo()) == KeyboardHook::INJECTION_MARKER
-	    || hookSawWinEdge(msg.wParam, up, tick))
-	{
-		// Leave hook-observed edges and replays alone. A partial bypass must
-		// not turn either half of a hook-owned gesture into a second tap.
+	const auto maskedUp = up && ownInjection && hookSawWinEvent(maskedWinUp(msg.wParam), tick);
+	if (!maskedUp && (ownInjection || hookSawWinEvent(winEdge(msg.wParam, up), tick))) {
+		// Only the masked release for a missed down may complete a panel tap.
+		// Ordinary hook-owned edges and replays must never produce a second tap.
 		this->reset();
 		return false;
 	}
 
 	const auto repeat = down && (HIWORD(msg.lParam) & KF_REPEAT) != 0;
-	if (!repeat) {
+	if (!repeat && !maskedUp) {
 		qCWarning(logKeyboardHook)
 		    << "Own-foreground panel received Win" << (up ? "up" : "down")
 		    << "without a matching low-level hook arrival";
@@ -2194,6 +2221,10 @@ bool ForegroundWinGuard::handleMessage(const MSG& msg) {
 	} else if (repeat) {
 		if (this->tapKey != msg.wParam) this->reset();
 	} else {
+		// Back up the release hook if it also misses this key-up. If the
+		// message is stale and Win is already up, a mask cannot help it.
+		if (isDown(static_cast<int>(msg.wParam))) injectMask(msg.hwnd);
+
 		const auto otherWin = msg.wParam == VK_LWIN ? VK_RWIN : VK_LWIN;
 		const auto keyDown = [](int vk) { return (GetKeyState(vk) & 0x8000) != 0; };
 		if ((this->tapKey != 0 && this->tapKey != msg.wParam) || gWinDown.load()
