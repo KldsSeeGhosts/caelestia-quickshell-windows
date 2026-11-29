@@ -1,4 +1,5 @@
 #include "keyboard_hook.hpp"
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstdint>
@@ -920,7 +921,7 @@ void cancelWin(const HookSnapshot* snapshot, bool releaseReplayed = true) {
 	for (size_t i = 0; i < gWin.size(); i++) {
 		const auto vk = i == 0 ? VK_LWIN : VK_RWIN;
 		auto& key = gWin[i];
-		if (releaseReplayed && key.forwarded) {
+		if (releaseReplayed && key.consumed && key.forwarded) {
 			auto input = chordInput(vk, true);
 			if (foregroundAllowsReplay()) SendInput(1, &input, sizeof(INPUT));
 		}
@@ -1179,7 +1180,8 @@ WinDecision onWin(
 		// Physical Super state is tracked even when routing owns no Super
 		// chord: the mouse hook asks superDown() and a later routing start
 		// must see the key that is really held. Only binding work is gated.
-		if (ownsSuper) {
+		const auto deferDown = ownsSuper && !snapshot.nativeSuperTap;
+		if (deferDown) {
 			if (!other.down) {
 				gSuppressLoneSuperTap.store(false);
 				gSuperChordConsumed = false;
@@ -1190,12 +1192,12 @@ WinDecision onWin(
 				gTapStart = info->time;
 			}
 		}
-		key = {.down = true, .forwarded = false, .consumed = ownsSuper, .lastTime = info->time};
+		key = {.down = true, .forwarded = !deferDown, .consumed = deferDown, .lastTime = info->time};
 		gWinDown.store(true);
 		if (!other.down) {
 			if (auto* callback = gSuperPressed.load(std::memory_order_acquire)) callback();
 		}
-		if (ownsSuper) {
+		if (deferDown) {
 			if (!other.down) {
 				gHoldActive |= ModSuper;
 				postAll(snapshot, HookTrigger::Hold, ModSuper, HookPressed);
@@ -1219,7 +1221,7 @@ WinDecision onWin(
 		swallow = injectMaskedRelease(info);
 	} else if (allowed && forwarded && chordConsumed && !other.down) {
 		swallow = injectMaskedRelease(info);
-	} else if (allowed && forwarded) {
+	} else if (allowed && consumed && forwarded) {
 		// Queue after any pending replay of the Win-down.
 		auto input = replayInput(info);
 		swallow = foregroundAllowsReplay() && SendInput(1, &input, sizeof(INPUT)) == 1;
@@ -1541,6 +1543,8 @@ LRESULT onKey(
 	for (const auto& trigger: snapshot.triggers) {
 		if (trigger.kind != HookTrigger::Combo) continue;
 		if (trigger.combo.vk != vk || trigger.combo.mods != mods) continue;
+		// A newly installed route cannot take over a native down or repeat.
+		if (isDown(vk)) continue;
 
 		held = HeldKey {.id = trigger.id, .serial = snapshot.serial, .lastTime = info->time, .active = true};
 		post(HookPressed, trigger.id, snapshot.serial);
@@ -2078,6 +2082,11 @@ void KeyboardHook::release() {
 
 bool KeyboardHook::isRunning() {
 	return keyboardHookState.active && gThreadId.load() != 0 && !gStopRequested.load();
+}
+bool KeyboardHook::anyTrackedKeyDown() {
+	return std::ranges::any_of(gPhysicalDown, [](const std::atomic<bool>& down) {
+		return down.load(std::memory_order_acquire);
+	});
 }
 bool KeyboardHook::foregroundBlocked() { return !foregroundAllowsReplay(); }
 uint64_t KeyboardHook::activeHookGeneration() { return gHookGeneration.load(); }

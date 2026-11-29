@@ -46,6 +46,8 @@ struct HookSnapshot {
 	std::vector<KeyCombo> masks;
 	uint32_t serial = 0;
 	uint32_t tapTimeoutMs = 1000;
+	// Let Windows see Win-down when policy leaves Start native.
+	bool nativeSuperTap = false;
 };
 
 /// What one trigger becomes once RegisterHotKey has been offered its chord.
@@ -362,6 +364,7 @@ public:
 	static bool start(HWND target, UINT messageBase);
 	static void stop();
 	[[nodiscard]] static bool isRunning();
+	[[nodiscard]] static bool anyTrackedKeyDown();
 	[[nodiscard]] static bool foregroundBlocked();
 	[[nodiscard]] static uint64_t activeHookGeneration();
 	// Physical Win state also includes downs deferred by the keyboard hook.
