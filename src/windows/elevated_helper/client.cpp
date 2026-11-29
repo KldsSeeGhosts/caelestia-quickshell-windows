@@ -17,7 +17,7 @@
 namespace qs::windows::elevated_helper {
 namespace {
 
-std::atomic<bool> authenticated = false;
+std::atomic<bool> relayReady = false;
 constexpr DWORD RetryMs = 500;
 
 struct Event {
@@ -27,7 +27,7 @@ struct Event {
 
 } // namespace
 
-bool relayConnected() { return authenticated.load(std::memory_order_acquire); }
+bool relayConnected() { return relayReady.load(std::memory_order_acquire); }
 
 struct Client::Worker {
 	explicit Worker(Client& owner): owner(owner) {
@@ -54,9 +54,8 @@ struct Client::Worker {
 			auto pipe = openPipe(user);
 			auto peer = pipe ? verifyPeer(pipe.get(), user, Peer::Helper) : Handle {};
 			if (peer) {
-				authenticated.store(true, std::memory_order_release);
 				session(pipe.get(), peer.get());
-				authenticated.store(false, std::memory_order_release);
+				relayReady.store(false, std::memory_order_release);
 				const std::lock_guard lock(mutex);
 				gate.disconnect();
 				placements.clear(); // Never replay a placement to a restarted helper.
@@ -114,6 +113,7 @@ struct Client::Worker {
 					if (!gate.receive(*message)) return;
 					if (!ready) {
 						ready = true;
+						relayReady.store(true, std::memory_order_release);
 						post({gate.generation(), {}});
 					} else {
 						if (incoming.size() >= MaxPending) return;

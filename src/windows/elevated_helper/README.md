@@ -58,3 +58,5 @@ windows. Only measured frame borders may extend past the virtual screen.
 - The connected relay only takes over Hold presses for a known blocked
   foreground. The Medium hook still posts holds when foreground integrity is
   unknown or a bypassed Super press blocks normal chord handling.
+- The Medium hook sees the relay as connected only after the client accepts
+  a `Ready` message for the initial snapshot.

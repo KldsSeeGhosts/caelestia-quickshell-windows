@@ -1,15 +1,89 @@
-#include <QtTest>
+#include <atomic>
 
+#include <QtTest>
+#include <qscopeguard.h>
+
+#include "elevated_helper/client.hpp"
 #include "elevated_helper/pipe_io.hpp"
 
 #include <sddl.h>
 
+namespace qs::windows::elevated_helper {
+namespace {
+Handle openFixturePipe(const Identity&);
+Handle verifyFixturePeer(HANDLE, const Identity&, Peer);
+}
+} // namespace qs::windows::elevated_helper
+
+// Run the actual Worker over a private pipe. Only its discovery and peer
+// authentication are replaced, so the fixture never connects to a live helper.
+#define openPipe openFixturePipe
+#define verifyPeer verifyFixturePeer
+#include "../elevated_helper/client.cpp"
+#undef openPipe
+#undef verifyPeer
+
 using namespace qs::windows::elevated_helper;
+
+namespace qs::windows::elevated_helper {
+namespace {
+
+DWORD complete(PipeOperation& operation) {
+	return WaitForSingleObject(operation.event(), HandshakeMs) == WAIT_OBJECT_0
+	    ? operation.finish() : ERROR_TIMEOUT;
+}
+
+struct FixturePipe {
+	Handle server;
+	Handle client;
+	Handle peer {CreateEventW(nullptr, TRUE, FALSE, nullptr)};
+
+	bool open() {
+		static unsigned sequence = 0;
+		const auto name = L"\\\\.\\pipe\\caelestia-worker-fixture-" + std::to_wstring(GetCurrentProcessId())
+		    + L"-" + std::to_wstring(++sequence);
+		server = fileHandle(CreateNamedPipeW(name.c_str(),
+		    PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
+		    PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+		    1, MaxFrame * 2, MaxFrame * 2, 0, nullptr));
+		if (!server || !peer) return false;
+		PipeOperation accept(server.get());
+		if (!accept.event()) return false;
+		accept.accept();
+		client = fileHandle(CreateFileW(name.c_str(), PipeAccess, 0, nullptr, OPEN_EXISTING,
+		    FILE_FLAG_OVERLAPPED, nullptr));
+		DWORD mode = PIPE_READMODE_MESSAGE;
+		return client && SetNamedPipeHandleState(client.get(), &mode, nullptr, nullptr)
+		    && complete(accept) == ERROR_SUCCESS;
+	}
+};
+
+std::atomic<FixturePipe*> offeredPipe = nullptr;
+thread_local FixturePipe* workerPipe = nullptr;
+
+Handle openFixturePipe(const Identity&) {
+	workerPipe = offeredPipe.exchange(nullptr);
+	return workerPipe ? std::move(workerPipe->client) : Handle {};
+}
+
+Handle verifyFixturePeer(HANDLE, const Identity&, Peer role) {
+	HANDLE duplicate = nullptr;
+	if (role != Peer::Helper || !workerPipe
+	    || !DuplicateHandle(GetCurrentProcess(), workerPipe->peer.get(), GetCurrentProcess(),
+	        &duplicate, SYNCHRONIZE, FALSE, 0))
+		return {};
+	return Handle(duplicate);
+}
+
+} // namespace
+} // namespace qs::windows::elevated_helper
 
 class ElevatedHelperPipeTest: public QObject {
 	Q_OBJECT;
 private slots:
 	void localOverlappedTransport();
+	void workerWaitsForMatchingReady_data();
+	void workerWaitsForMatchingReady();
 };
 
 void ElevatedHelperPipeTest::localOverlappedTransport() {
@@ -67,5 +141,46 @@ void ElevatedHelperPipeTest::localOverlappedTransport() {
 	QCOMPARE(receive.finish(), DWORD(ERROR_BROKEN_PIPE));
 }
 
-QTEST_APPLESS_MAIN(ElevatedHelperPipeTest)
+void ElevatedHelperPipeTest::workerWaitsForMatchingReady_data() {
+	QTest::addColumn<bool>("matching");
+	QTest::newRow("matching") << true;
+	QTest::newRow("wrong-serial") << false;
+}
+
+void ElevatedHelperPipeTest::workerWaitsForMatchingReady() {
+	QFETCH(bool, matching);
+	const auto user = processIdentity(GetCurrentProcess());
+	if (!allowedPeer(user, user, Peer::Shell)) QSKIP("This fixture needs a Medium-integrity shell token");
+	FixturePipe fixture;
+	QVERIFY(fixture.open());
+	const std::unique_ptr<Client> client(Client::instance());
+	const auto reset = qScopeGuard([] { offeredPipe.store(nullptr); });
+	constexpr uint32_t serial = 17;
+	client->publish(Snapshot {.serial = serial, .bindings = {}});
+	offeredPipe.store(&fixture);
+
+	PipeOperation receive(fixture.server.get()), send(fixture.server.get());
+	QVERIFY(receive.event() && send.event());
+	receive.read();
+	QCOMPARE(complete(receive), DWORD(ERROR_SUCCESS));
+	const auto initial = receive.message();
+	QVERIFY(initial && std::holds_alternative<Snapshot>(*initial));
+	QCOMPARE(std::get<Snapshot>(*initial).serial, serial);
+	QVERIFY(!relayConnected());
+	QVERIFY(!client->connected());
+
+	send.write(encode(Ready {matching ? serial : serial + 1}));
+	QCOMPARE(complete(send), DWORD(ERROR_SUCCESS));
+	if (matching) {
+		QTRY_VERIFY(client->connected());
+		QVERIFY(relayConnected());
+	} else {
+		receive.read();
+		QCOMPARE(complete(receive), DWORD(ERROR_BROKEN_PIPE));
+		QVERIFY(!relayConnected());
+		QVERIFY(!client->connected());
+	}
+}
+
+QTEST_GUILESS_MAIN(ElevatedHelperPipeTest)
 #include "elevated_helper_pipe_test.moc"

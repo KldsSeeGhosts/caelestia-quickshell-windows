@@ -1383,6 +1383,7 @@ target_link_libraries(qs_suite_elevated_helper PRIVATE Qt6::Core Qt6::Test user3
 
 qs_add_test_executable(elevated_helper_pipe_test
 	elevated_helper_pipe_test.cpp
+	${QS_WINDOWS_SRC}/elevated_helper/client.hpp
 	${QS_WINDOWS_SRC}/elevated_helper/native.cpp
 	${QS_WINDOWS_SRC}/elevated_helper/protocol.cpp
 )
