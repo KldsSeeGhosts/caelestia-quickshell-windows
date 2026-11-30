@@ -73,14 +73,10 @@ if (NOT CMAKE_BUILD_TYPE)
 	set(CMAKE_BUILD_TYPE Debug)
 endif()
 
-set(QT_FPDEPS Gui Qml Quick QuickControls2 Widgets ShaderTools)
+set(QT_FPDEPS Gui Qml Quick QuickControls2 Widgets ShaderTools Network)
 set(QT_PRIVDEPS QuickPrivate)
 
 include(cmake/pch.cmake)
-
-if (SOCKETS OR WINDOWS_BACKEND)
-	list(APPEND QT_FPDEPS Network)
-endif()
 
 find_package(Qt6 REQUIRED COMPONENTS ${QT_FPDEPS})
 

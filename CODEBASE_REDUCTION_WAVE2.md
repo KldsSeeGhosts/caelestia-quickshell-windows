@@ -27,5 +27,10 @@ The removed types had no production callers outside their own implementations.
 | `WebApps` | `WebApps` | 0 |
 
 Kept `DesktopDrop`, which `input_mask.cpp` calls, and `ShellSurfaces`, which
-the downstream `windows/shell/shell.qml` uses. Kept Media Foundation links for
-video wallpaper, and the Material Color license for downstream packaging.
+the downstream `windows/shell/shell.qml` uses. Kept `mfplat` and `mfuuid`
+for video wallpaper, and the Material Color license for downstream packaging.
+
+The Windows module no longer links Qt Network directly after `CalendarEvents`
+was removed, and no remaining production module uses `mfreadwrite`. The shared
+IPC target still links Qt Network. The CTest inventory fell from 89 to 88;
+only the `equalizer_apo` registration was removed.

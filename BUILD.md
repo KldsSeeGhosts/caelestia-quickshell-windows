@@ -9,8 +9,8 @@ Non-Windows builds contain only the shared modules.
 
 Use a Visual Studio developer PowerShell with the Windows SDK, LLVM's `clang-cl`,
 Ninja, CMake, CLI11 headers and a matching Qt installation with private headers.
-Windows does not require libdrm or pkg-config. Qt Network is required by the
-Windows backend.
+Windows does not require libdrm or pkg-config. The shared IPC code requires
+Qt Network even when `SOCKETS` is off.
 
 For a complete Caelestia build, use `windows/scripts/Build-Prototype.ps1` from the
 parent shell repository. For a standalone build, run from this repository with

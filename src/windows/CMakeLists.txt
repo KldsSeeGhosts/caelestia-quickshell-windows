@@ -137,7 +137,6 @@ add_library(quickshell-windows-init OBJECT init.cpp animation_timing.cpp)
 target_link_libraries(quickshell-windows PRIVATE
 	Qt::Quick
 	Qt::QuickPrivate
-	Qt::Network
 	quickshell-windows-services
 	user32
 	shell32
@@ -162,7 +161,6 @@ target_link_libraries(quickshell-windows PRIVATE
 	iphlpapi
 	CoreMessaging
 	mfplat
-	mfreadwrite
 	mfuuid
 	delayimp
 )
@@ -175,7 +173,6 @@ target_link_libraries(quickshell PRIVATE quickshell-windowsplugin quickshell-win
 
 set(QS_WINDOWS_DELAYLOAD
 	mfplat
-	mfreadwrite
 	dxva2
 	pdh
 	winhttp
