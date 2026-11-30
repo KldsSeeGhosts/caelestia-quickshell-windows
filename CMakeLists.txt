@@ -9,32 +9,10 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 set(QS_BUILD_OPTIONS "")
 
-# should be changed for forks
-set(CRASHREPORT_URL "https://github.com/outfoxxed/quickshell/issues/new?template=crash2.yml" CACHE STRING "Bugreport URL")
-
 function(boption VAR NAME DEFAULT)
-	cmake_parse_arguments(PARSE_ARGV 3 arg "" "REQUIRES" "")
-
 	option(${VAR} ${NAME} ${DEFAULT})
-
-	set(STATUS "${VAR}_status")
-	set(EFFECTIVE "${VAR}_effective")
-	set(${STATUS} ${${VAR}})
-	set(${EFFECTIVE} ${${VAR}})
-
-	if (${${VAR}} AND DEFINED arg_REQUIRES)
-		set(REQUIRED_EFFECTIVE "${arg_REQUIRES}_effective")
-		if (NOT ${${REQUIRED_EFFECTIVE}})
-			set(${STATUS} "OFF (Requires ${arg_REQUIRES})")
-			set(${EFFECTIVE} OFF)
-		endif()
-	endif()
-
-	set(${EFFECTIVE} "${${EFFECTIVE}}" PARENT_SCOPE)
-
-	message(STATUS "  ${NAME}: ${${STATUS}}")
-
-	string(APPEND QS_BUILD_OPTIONS "\\n  ${NAME}: ${${STATUS}}")
+	message(STATUS "  ${NAME}: ${${VAR}}")
+	string(APPEND QS_BUILD_OPTIONS "\\n  ${NAME}: ${${VAR}}")
 	set(QS_BUILD_OPTIONS "${QS_BUILD_OPTIONS}" PARENT_SCOPE)
 endfunction()
 
@@ -43,7 +21,7 @@ string(APPEND QS_BUILD_OPTIONS "  Distributor: ${DISTRIBUTOR}")
 
 message(STATUS "Quickshell configuration")
 message(STATUS "  Distributor: ${DISTRIBUTOR}")
-boption(NO_PCH "Disable precompild headers (dev)" OFF)
+boption(NO_PCH "Disable precompiled headers (dev)" OFF)
 boption(BUILD_TESTING "Build tests (dev)" OFF)
 if (BUILD_TESTING AND NOT WIN32)
 	message(FATAL_ERROR
@@ -53,69 +31,15 @@ endif()
 boption(ASAN "ASAN (dev)" OFF) # note: better output with gcc than clang
 boption(FRAME_POINTERS "Keep Frame Pointers (dev)" ${ASAN})
 
-if (WIN32)
-	set(QS_POSIX_DEFAULT OFF)
-	set(QS_WINDOWS_DEFAULT ON)
-else()
-	set(QS_POSIX_DEFAULT ON)
-	set(QS_WINDOWS_DEFAULT OFF)
-endif()
-
-if (CMAKE_SYSTEM_NAME STREQUAL "FreeBSD")
-	boption(USE_JEMALLOC "Use jemalloc" OFF)
-else()
-	boption(USE_JEMALLOC "Use jemalloc" ${QS_POSIX_DEFAULT})
-endif()
-boption(CRASH_HANDLER "Crash Handling" ON)
 boption(SOCKETS "Unix Sockets" ON)
-boption(WAYLAND "Wayland" ${QS_POSIX_DEFAULT})
-boption(WAYLAND_WLR_LAYERSHELL "  Wlroots Layer-Shell" ON REQUIRES WAYLAND)
-boption(WAYLAND_SESSION_LOCK "  Session Lock" ON REQUIRES WAYLAND)
-boption(WAYLAND_TOPLEVEL_MANAGEMENT "  Foreign Toplevel Management" ON REQUIRES WAYLAND)
-boption(HYPRLAND "  Hyprland" ON REQUIRES WAYLAND)
-boption(HYPRLAND_IPC "    Hyprland IPC" ON REQUIRES HYPRLAND)
-boption(HYPRLAND_GLOBAL_SHORTCUTS "    Hyprland Global Shortcuts" ON REQUIRES HYPRLAND)
-boption(HYPRLAND_FOCUS_GRAB "    Hyprland Focus Grabbing" ON REQUIRES HYPRLAND)
-boption(HYPRLAND_SURFACE_EXTENSIONS "    Hyprland Surface Extensions" ON REQUIRES HYPRLAND)
-boption(SCREENCOPY "  Screencopy" ON REQUIRES WAYLAND)
-boption(SCREENCOPY_ICC "    Image Copy Capture" ON REQUIRES WAYLAND)
-boption(SCREENCOPY_WLR "    Wlroots Screencopy" ON REQUIRES WAYLAND)
-boption(SCREENCOPY_HYPRLAND_TOPLEVEL "    Hyprland Toplevel Export" ON REQUIRES WAYLAND)
-boption(X11 "X11" ${QS_POSIX_DEFAULT})
-boption(I3 "I3/Sway" ${QS_POSIX_DEFAULT})
-boption(I3_IPC "  I3/Sway IPC" ON REQUIRES I3)
-boption(SERVICE_STATUS_NOTIFIER "System Tray" ${QS_POSIX_DEFAULT})
-boption(SERVICE_PIPEWIRE "PipeWire" ${QS_POSIX_DEFAULT})
-boption(SERVICE_MPRIS "Mpris" ${QS_POSIX_DEFAULT})
-boption(SERVICE_PAM "Pam" ${QS_POSIX_DEFAULT})
-boption(SERVICE_POLKIT "Polkit" ${QS_POSIX_DEFAULT})
-boption(SERVICE_GREETD "Greetd" ${QS_POSIX_DEFAULT})
-boption(SERVICE_UPOWER "UPower" ${QS_POSIX_DEFAULT})
-boption(SERVICE_NOTIFICATIONS "Notifications" ${QS_POSIX_DEFAULT})
-boption(BLUETOOTH "Bluetooth" ${QS_POSIX_DEFAULT})
-boption(NETWORK "Network" ${QS_POSIX_DEFAULT})
-boption(WINDOWS_BACKEND "Windows backend" ${QS_WINDOWS_DEFAULT})
-
-if (WIN32)
-	set(QS_POSIX_ONLY_OPTIONS
-		USE_JEMALLOC WAYLAND X11 I3
-		SERVICE_STATUS_NOTIFIER SERVICE_PIPEWIRE SERVICE_MPRIS SERVICE_PAM SERVICE_POLKIT
-		SERVICE_GREETD SERVICE_UPOWER SERVICE_NOTIFICATIONS BLUETOOTH NETWORK
-	)
-
-	set(QS_UNSUPPORTED_OPTIONS "")
-	foreach (opt IN LISTS QS_POSIX_ONLY_OPTIONS)
-		if (${opt})
-			list(APPEND QS_UNSUPPORTED_OPTIONS ${opt})
-		endif()
-	endforeach()
-
-	if (QS_UNSUPPORTED_OPTIONS)
-		list(JOIN QS_UNSUPPORTED_OPTIONS ", " QS_UNSUPPORTED_OPTIONS)
-		message(FATAL_ERROR "The following options are not supported when building for Windows: ${QS_UNSUPPORTED_OPTIONS}")
-	endif()
-elseif (WINDOWS_BACKEND)
+boption(WINDOWS_BACKEND "Windows backend" "${WIN32}")
+if (WINDOWS_BACKEND AND NOT WIN32)
 	message(FATAL_ERROR "WINDOWS_BACKEND can only be enabled when building for Windows.")
+endif()
+if (WINDOWS_BACKEND)
+	boption(CRASH_HANDLER "Crash Handling" ON)
+else()
+	set(CRASH_HANDLER OFF)
 endif()
 
 include(cmake/install-qml-module.cmake)
@@ -128,8 +52,6 @@ else()
 	add_compile_options(-Wall -Wextra -Wno-vla-cxx-extension)
 endif()
 
-# pipewire defines these, breaking PCH
-add_compile_definitions(_REENTRANT)
 add_compile_options(-fno-strict-overflow)
 
 if (FRAME_POINTERS)
@@ -156,21 +78,8 @@ set(QT_PRIVDEPS QuickPrivate)
 
 include(cmake/pch.cmake)
 
-if (SOCKETS)
+if (SOCKETS OR WINDOWS_BACKEND)
 	list(APPEND QT_FPDEPS Network)
-endif()
-
-if (WAYLAND)
-	list(APPEND QT_FPDEPS WaylandClient)
-	list(APPEND QT_PRIVDEPS WaylandClientPrivate)
-endif()
-
-if (SERVICE_STATUS_NOTIFIER OR SERVICE_MPRIS OR SERVICE_UPOWER OR SERVICE_NOTIFICATIONS OR BLUETOOTH OR NETWORK)
-	set(DBUS ON)
-endif()
-
-if (DBUS)
-	list(APPEND QT_FPDEPS DBus)
 endif()
 
 find_package(Qt6 REQUIRED COMPONENTS ${QT_FPDEPS})
@@ -194,13 +103,6 @@ if (BUILD_TESTING)
 	# remain private to fixture targets; production targets are unchanged.
 	enable_testing()
 	add_subdirectory(src/windows/test windows-tests)
-endif()
-
-if (USE_JEMALLOC)
-	find_package(PkgConfig REQUIRED)
-	# IMPORTED_TARGET not working for some reason
-	pkg_check_modules(JEMALLOC REQUIRED jemalloc)
-	target_link_libraries(quickshell PRIVATE ${JEMALLOC_LIBRARIES})
 endif()
 
 if (NOT WIN32)
