@@ -12,7 +12,7 @@ the new retention helper is named.
    links `dbghelp`, the Windows SDK import library for the inbox `dbghelp.dll`.
    It adds no executable, shipped DLL, Qt module or third-party dependency
    (`src/windows/CMakeLists.txt:144`, `src/windows/crash/CMakeLists.txt:1`).
-   The `cpptrace` dependency and Qt Widgets crash reporter under `src/crash`
+   The upstream `cpptrace` dependency and Qt Widgets crash reporter
    are non-Windows only (`src/CMakeLists.txt:83`,
    `src/crash/CMakeLists.txt:8,60`). The existing Windows executables remain
    `qs.exe` and `qsw.exe` (`src/CMakeLists.txt:3`).
@@ -103,9 +103,7 @@ the new retention helper is named.
    `windows/scripts/Build-Prototype.ps1:436` and
    `windows/NATIVE-BUILD.md:133`. CI invokes that builder through
    `windows/ci/Invoke-PairIntegration.ps1:210`; there is no separate production
-   CRASH_HANDLER option in the workflow template. No workflow gate needs to
-   change. Keep `.github/workflows/windows-build.yml` byte-identical to
-   `windows/ci/windows-build.yml.template`.
+   CRASH_HANDLER option in the workflow. No workflow gate needs to change.
 
    No payload filename changes are implied by this static library. Check
    `windows/scripts/Install-Caelestia.ps1:150,168,287`, which stages the
