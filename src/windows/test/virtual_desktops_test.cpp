@@ -12,6 +12,7 @@
 #include "erm625_desktop_fakes.hpp"
 #include "hyprland/pin_support.hpp"
 #include "native_desktop_accessor.hpp"
+#include "native_desktop_facade_test_hook.hpp"
 #include "virtual_desktops.hpp"
 
 using namespace qs::windows;
@@ -24,11 +25,6 @@ void afterFirstFrame(QObject*, std::function<void()>) {}
 
 namespace qs::windows {
 DWORD windowsBuild() { return 22631; }
-struct NativeDesktopFacadeTestHook {
-	static void observe(VirtualDesktops& desktops) {
-		initializeNativeDesktopQueries(&desktops, [&desktops] { desktops.applyNativeSnapshot(); });
-	}
-};
 } // namespace qs::windows
 
 namespace {
@@ -155,7 +151,7 @@ private slots:
 		seed.desktops[0].id = REAL_DESKTOP_ONE;
 		seed.desktops[1].id = REAL_DESKTOP_TWO;
 		auto* desktops = this->make(seed);
-		NativeDesktopFacadeTestHook::observe(*desktops);
+		NativeDesktopFacadeTestHook::observeDirect(*desktops);
 		setNativeDesktopWindowValidatorForTest([](HWND) { return true; });
 		QSignalSpy membership(desktops, &VirtualDesktops::windowDesktopsChanged);
 		const auto window = reinterpret_cast<HWND>(ULONG_PTR(0xb2));

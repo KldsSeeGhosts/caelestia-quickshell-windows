@@ -5,6 +5,7 @@
 
 #include <qcoreapplication.h>
 #include <qelapsedtimer.h>
+#include <qscopeguard.h>
 #include <qsignalspy.h>
 #include <qtest.h>
 #include <qthread.h>
@@ -12,6 +13,7 @@
 
 #include "erm625_desktop_fakes.hpp"
 #include "native_desktop_accessor.hpp"
+#include "native_desktop_facade_test_hook.hpp"
 #include "panel_pin_state.hpp"
 
 using namespace qs::windows;
@@ -20,39 +22,6 @@ using namespace erm625;
 
 namespace qs::windows {
 DWORD windowsBuild() { return 26100; }
-
-// QS_TEST-only friend. Select the native branch while the public test
-// constructor keeps registry, real COM activation and window creation absent.
-struct NativeDesktopFacadeTestHook {
-	static void selectNative(VirtualDesktops& desktops) {
-		desktops.nativeAccessor = true;
-		desktops.testAvailability = DesktopAvailability::Disconnected;
-	}
-	static void observeSnapshots(VirtualDesktops& desktops) {
-		desktops.bindNativeDesktopQueries();
-	}
-	static QVariantMap nativeCapability(VirtualDesktops& desktops) {
-		const auto testMode = desktops.testMode;
-		desktops.testMode = false;
-		const auto capability = desktops.capability();
-		desktops.testMode = testMode;
-		return capability;
-	}
-	static bool pendingIsEmpty(const VirtualDesktops& desktops) {
-		return !desktops.pendingSwitch && desktops.creationWaiters.isEmpty()
-		    && !desktops.switchDeadline.isActive() && !desktops.creationTimer.isActive();
-	}
-	// Shortens the post-command observation budgets (1500 ms switch, 1000 ms
-	// creation) for test runs. The budgets still gate "timed-out" outcomes the
-	// same way; tests just do not pay the production grace period.
-	static void setObservationBudget(VirtualDesktops& desktops, int milliseconds) {
-		desktops.switchDeadline.setInterval(milliseconds);
-		desktops.creationTimer.setInterval(milliseconds);
-	}
-	static int call(VirtualDesktops& desktops, int (*operation)()) {
-		return desktops.call(-1, operation);
-	}
-};
 } // namespace qs::windows
 namespace qs::windows::startup {
 void afterFirstFrame(QObject*, std::function<void()>) {}
@@ -71,29 +40,6 @@ int localReleaseOutsideNativeGuard() {
 void restoreEnvironment(const char* name, const QByteArray& previous) {
 	if (previous.isNull()) qunsetenv(name);
 	else qputenv(name, previous);
-}
-
-// QTest's QTRY_* re-polls a satisfied predicate in ~60 ms quanta. These waits
-// poll at 1 ms instead; each keeps its original timeout budget and the
-// QCOMPARE/verify immediately after keeps the assertion identical.
-bool waitUntil(const std::function<bool()>& predicate, int timeoutMs) {
-	QElapsedTimer elapsed;
-	elapsed.start();
-	for (;;) {
-		if (predicate()) return true;
-		if (elapsed.elapsed() >= timeoutMs) return predicate();
-		QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
-		QThread::msleep(1);
-	}
-}
-
-// The production recovery window is 30 s with a 250 ms first retry. Anchoring
-// the injected age 40 ms before the deadline leaves every retry a real
-// timer-driven attempt, just scheduled 40 ms out instead of 250+ ms.
-constexpr qint64 RECOVERY_TEST_AGE = 30000 - 40;
-
-void fastRecovery() {
-	setNativeDesktopRecoveryAgeForTest([] { return RECOVERY_TEST_AGE; });
 }
 } // namespace
 
@@ -199,12 +145,7 @@ private slots:
 		    0, L"STATIC", L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, nullptr, nullptr
 		);
 		QVERIFY(own != nullptr);
-		struct WindowGuard {
-			HWND hwnd;
-			~WindowGuard() {
-				if (this->hwnd) DestroyWindow(this->hwnd);
-			}
-		} ownGuard {own};
+		const auto ownGuard = qScopeGuard([own] { DestroyWindow(own); });
 		setNativeDesktopWindowValidatorForTest([](HWND) { return true; });
 		auto& pinned = this->pinnedApps;
 		setNativeDesktopPinnedAppsForTest(&pinned);
@@ -3369,22 +3310,14 @@ private slots:
 		HWND msgHwnd =
 		    CreateWindowExW(0, className, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, wc.hInstance, nullptr);
 		QVERIFY(msgHwnd != nullptr);
-		struct WindowGuard {
-			HWND hwnd;
-			~WindowGuard() {
-				if (this->hwnd) DestroyWindow(this->hwnd);
-			}
-		} windowGuard {msgHwnd};
+		const auto windowGuard = qScopeGuard([msgHwnd] { DestroyWindow(msgHwnd); });
 
 		auto blocked = std::make_shared<BlockingCall>();
 		Unblock unblock {blocked};
 		HANDLE refreshStarted = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-		struct EventGuard {
-			HANDLE handle;
-			~EventGuard() {
-				if (this->handle) CloseHandle(this->handle);
-			}
-		} eventGuard {refreshStarted};
+		const auto eventGuard = qScopeGuard([refreshStarted] {
+			if (refreshStarted) CloseHandle(refreshStarted);
+		});
 		std::atomic<int> enumCalls {0};
 		this->old.manager.beforeEnumeration = [blocked, msgHwnd, refreshStarted, &enumCalls] {
 			const auto call = ++enumCalls;

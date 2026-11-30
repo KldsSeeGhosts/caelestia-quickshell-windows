@@ -30,6 +30,7 @@
 #include "../services/message_window.hpp"
 #include "../util.hpp"
 #include "../virtual_desktops.hpp"
+#include "registry_util.hpp"
 #include "wallpaper_target.hpp"
 #include "wallpaper_worker.hpp"
 
@@ -181,34 +182,6 @@ void broadcastSettingChange(const wchar_t* setting) {
 		    &result
 		);
 	}).detach();
-}
-
-bool readDword(HKEY root, const wchar_t* subkey, const wchar_t* name, DWORD& out) {
-	HKEY key = nullptr;
-	if (RegOpenKeyExW(root, subkey, 0, KEY_READ, &key) != ERROR_SUCCESS) return false;
-	DWORD value = 0;
-	DWORD size = sizeof(value);
-	DWORD type = 0;
-	auto ok = RegQueryValueExW(key, name, nullptr, &type, reinterpret_cast<BYTE*>(&value), &size);
-	RegCloseKey(key);
-	if (ok != ERROR_SUCCESS || type != REG_DWORD) return false;
-	out = value;
-	return true;
-}
-
-bool writeDword(HKEY root, const wchar_t* subkey, const wchar_t* name, DWORD value) {
-	HKEY key = nullptr;
-	if (RegCreateKeyExW(root, subkey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &key, nullptr)
-	    != ERROR_SUCCESS)
-	{
-		return false;
-	}
-
-	auto ok =
-	    RegSetValueExW(key, name, 0, REG_DWORD, reinterpret_cast<const BYTE*>(&value), sizeof(value));
-
-	RegCloseKey(key);
-	return ok == ERROR_SUCCESS;
 }
 
 bool writeString(HKEY root, const wchar_t* subkey, const wchar_t* name, const wchar_t* value) {
@@ -668,14 +641,14 @@ QVariantList Wallpaper::desktops() {
 
 bool Wallpaper::isDarkMode() {
 	DWORD value = 1;
-	if (!readDword(HKEY_CURRENT_USER, kPersonalizeKey, L"AppsUseLightTheme", value)) return false;
+	if (!readRegistryDword(HKEY_CURRENT_USER, kPersonalizeKey, L"AppsUseLightTheme", value)) return false;
 	return value == 0;
 }
 
 void Wallpaper::setDarkMode(bool dark) {
 	DWORD value = dark ? 0 : 1;
-	auto ok1 = writeDword(HKEY_CURRENT_USER, kPersonalizeKey, L"AppsUseLightTheme", value);
-	auto ok2 = writeDword(HKEY_CURRENT_USER, kPersonalizeKey, L"SystemUsesLightTheme", value);
+	auto ok1 = writeRegistryDword(HKEY_CURRENT_USER, kPersonalizeKey, L"AppsUseLightTheme", value);
+	auto ok2 = writeRegistryDword(HKEY_CURRENT_USER, kPersonalizeKey, L"SystemUsesLightTheme", value);
 
 	if (!ok1 || !ok2) qCWarning(logWallpaper) << "failed writing theme registry values";
 
@@ -697,17 +670,17 @@ bool Wallpaper::setAccentColor(const QString& hex) {
 	                        | static_cast<DWORD>(color.blue());
 
 	DWORD current = 0;
-	auto unchanged = readDword(HKEY_CURRENT_USER, kDwmKey, L"AccentColor", current)
+	auto unchanged = readRegistryDword(HKEY_CURRENT_USER, kDwmKey, L"AccentColor", current)
 	              && current == accentColor
-	              && readDword(HKEY_CURRENT_USER, kDwmKey, L"ColorizationColor", current)
+	              && readRegistryDword(HKEY_CURRENT_USER, kDwmKey, L"ColorizationColor", current)
 	              && current == colorizationColor
-	              && readDword(HKEY_CURRENT_USER, kDwmKey, L"ColorizationAfterglow", current)
+	              && readRegistryDword(HKEY_CURRENT_USER, kDwmKey, L"ColorizationAfterglow", current)
 	              && current == colorizationColor;
 	if (unchanged) return true;
 
-	auto ok1 = writeDword(HKEY_CURRENT_USER, kDwmKey, L"AccentColor", accentColor);
-	auto ok2 = writeDword(HKEY_CURRENT_USER, kDwmKey, L"ColorizationColor", colorizationColor);
-	auto ok3 = writeDword(HKEY_CURRENT_USER, kDwmKey, L"ColorizationAfterglow", colorizationColor);
+	auto ok1 = writeRegistryDword(HKEY_CURRENT_USER, kDwmKey, L"AccentColor", accentColor);
+	auto ok2 = writeRegistryDword(HKEY_CURRENT_USER, kDwmKey, L"ColorizationColor", colorizationColor);
+	auto ok3 = writeRegistryDword(HKEY_CURRENT_USER, kDwmKey, L"ColorizationAfterglow", colorizationColor);
 
 	if (!ok1 || !ok2 || !ok3) {
 		qCWarning(logWallpaper) << "failed writing accent color registry values";
@@ -818,14 +791,14 @@ void Wallpaper::applyLockScreenResult(bool ok, const QString& errorMessage) {
 
 QString Wallpaper::lockScreenMode() {
 	DWORD value = 0;
-	if (readDword(HKEY_CURRENT_USER, kContentDeliveryKey, L"RotatingLockScreenEnabled", value)
+	if (readRegistryDword(HKEY_CURRENT_USER, kContentDeliveryKey, L"RotatingLockScreenEnabled", value)
 	    && value != 0)
 	{
 		return QStringLiteral("spotlight");
 	}
 
 	value = 0;
-	if (readDword(HKEY_CURRENT_USER, kLockScreenKey, L"SlideshowEnabled", value) && value != 0) {
+	if (readRegistryDword(HKEY_CURRENT_USER, kLockScreenKey, L"SlideshowEnabled", value) && value != 0) {
 		return QStringLiteral("slideshow");
 	}
 

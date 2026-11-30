@@ -16,6 +16,7 @@
 #include "../services/message_window.hpp"
 #include "../system_surface.hpp"
 #include "../util.hpp"
+#include "registry_util.hpp"
 
 #ifndef SPI_GETTOUCHPADPARAMETERS
 #define SPI_GETTOUCHPADPARAMETERS 0x00AE
@@ -180,34 +181,6 @@ const QStringList CURSOR_ROLES_15 = {
     "UpArrow",
     "Hand",
 };
-
-bool readDword(HKEY root, const wchar_t* subkey, const wchar_t* name, DWORD& out) {
-	HKEY key = nullptr;
-	if (RegOpenKeyExW(root, subkey, 0, KEY_READ, &key) != ERROR_SUCCESS) return false;
-	DWORD value = 0;
-	DWORD size = sizeof(value);
-	DWORD type = 0;
-	auto ok = RegQueryValueExW(key, name, nullptr, &type, reinterpret_cast<BYTE*>(&value), &size);
-	RegCloseKey(key);
-	if (ok != ERROR_SUCCESS || type != REG_DWORD) return false;
-	out = value;
-	return true;
-}
-
-bool writeDword(HKEY root, const wchar_t* subkey, const wchar_t* name, DWORD value) {
-	HKEY key = nullptr;
-	if (RegCreateKeyExW(root, subkey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &key, nullptr)
-	    != ERROR_SUCCESS)
-	{
-		return false;
-	}
-
-	auto ok =
-	    RegSetValueExW(key, name, 0, REG_DWORD, reinterpret_cast<const BYTE*>(&value), sizeof(value));
-
-	RegCloseKey(key);
-	return ok == ERROR_SUCCESS;
-}
 
 bool readString(HKEY root, const wchar_t* subkey, const wchar_t* name, QString& out) {
 	HKEY key = nullptr;
@@ -794,7 +767,7 @@ void InputSettings::refreshTouchpad() {
 	}
 
 	DWORD touchpadOn = 1;
-	auto enabled = !readDword(HKEY_CURRENT_USER, PRECISION_TOUCHPAD_KEY, L"TouchpadOn", touchpadOn)
+	auto enabled = !readRegistryDword(HKEY_CURRENT_USER, PRECISION_TOUCHPAD_KEY, L"TouchpadOn", touchpadOn)
 	            || touchpadOn != 0;
 	if (enabled != this->mTouchpadEnabled) {
 		this->mTouchpadEnabled = enabled;
@@ -805,7 +778,7 @@ void InputSettings::refreshTouchpad() {
 void InputSettings::setTouchpadEnabled(bool value) {
 	if (value == this->mTouchpadEnabled) return;
 
-	if (!writeDword(HKEY_CURRENT_USER, PRECISION_TOUCHPAD_KEY, L"TouchpadOn", value ? 1 : 0)) {
+	if (!writeRegistryDword(HKEY_CURRENT_USER, PRECISION_TOUCHPAD_KEY, L"TouchpadOn", value ? 1 : 0)) {
 		qCWarning(logInputSettings) << "failed writing PrecisionTouchPad\\TouchpadOn";
 		return;
 	}
@@ -959,12 +932,12 @@ void InputSettings::refreshCursor() {
 
 	DWORD baseSize = 0;
 	int sliderFromBaseSize = 1;
-	if (readDword(HKEY_CURRENT_USER, CURSORS_KEY, L"CursorBaseSize", baseSize) && baseSize >= 32) {
+	if (readRegistryDword(HKEY_CURRENT_USER, CURSORS_KEY, L"CursorBaseSize", baseSize) && baseSize >= 32) {
 		sliderFromBaseSize = std::clamp(static_cast<int>((baseSize - 32) / 16) + 1, 1, 15);
 	}
 
 	DWORD accessibilitySize = 0;
-	auto value = readDword(HKEY_CURRENT_USER, ACCESSIBILITY_KEY, L"CursorSize", accessibilitySize)
+	auto value = readRegistryDword(HKEY_CURRENT_USER, ACCESSIBILITY_KEY, L"CursorSize", accessibilitySize)
 	    ? std::clamp(static_cast<int>(accessibilitySize), 1, 15)
 	    : sliderFromBaseSize;
 
@@ -1008,7 +981,7 @@ bool InputSettings::setCursorScheme(const QString& name) {
 	}
 
 	writeString(HKEY_CURRENT_USER, CURSORS_KEY, L"", source == 2 ? cursorSchemeLabel(name) : name);
-	writeDword(HKEY_CURRENT_USER, CURSORS_KEY, L"Scheme Source", source);
+	writeRegistryDword(HKEY_CURRENT_USER, CURSORS_KEY, L"Scheme Source", source);
 
 	SystemParametersInfoW(SPI_SETCURSORS, 0, nullptr, SPIF_SENDCHANGE);
 
@@ -1025,8 +998,8 @@ void InputSettings::setCursorSize(int value) {
 	if (clamped == this->mCursorSize) return;
 
 	auto baseSize = static_cast<DWORD>(32 + (clamped - 1) * 16);
-	auto ok1 = writeDword(HKEY_CURRENT_USER, CURSORS_KEY, L"CursorBaseSize", baseSize);
-	auto ok2 = writeDword(
+	auto ok1 = writeRegistryDword(HKEY_CURRENT_USER, CURSORS_KEY, L"CursorBaseSize", baseSize);
+	auto ok2 = writeRegistryDword(
 	    HKEY_CURRENT_USER,
 	    ACCESSIBILITY_KEY,
 	    L"CursorSize",

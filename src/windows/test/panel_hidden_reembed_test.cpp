@@ -24,23 +24,12 @@
 #include "desktop_host.hpp"
 #include "erm625_desktop_fakes.hpp"
 #include "native_desktop_accessor.hpp"
+#include "native_desktop_facade_test_hook.hpp"
 #include "panel_geometry.hpp"
 #include "panel_window.hpp"
 #include "startup.hpp"
 #include "util.hpp"
 #include "virtual_desktops.hpp"
-
-namespace qs::windows {
-struct NativeDesktopFacadeTestHook {
-	static void selectNative(VirtualDesktops& desktops) {
-		desktops.nativeAccessor = true;
-		desktops.testAvailability = DesktopAvailability::Disconnected;
-	}
-	static void observeSnapshots(VirtualDesktops& desktops) {
-		desktops.bindNativeDesktopQueries();
-	}
-};
-} // namespace qs::windows
 
 namespace {
 
@@ -61,6 +50,29 @@ int fakeUnpinWindow(HWND hwnd) {
 	if (g_fakePinnedHwnd == hwnd) g_fakePinnedHwnd = nullptr;
 	return 0;
 }
+
+class RefusingPinAccessor {
+public:
+	explicit RefusingPinAccessor(qs::windows::VirtualDesktops* desktops): desktops(desktops) {
+		g_fakePinnedHwnd = nullptr;
+		g_allowUnpin = false;
+		g_pinCalls = 0;
+		g_unpinCalls = 0;
+		qs::windows::VirtualDesktops::Accessor fakeAccessor {};
+		fakeAccessor.isPinnedWindow = &fakeIsPinnedWindow;
+		fakeAccessor.pinWindow = &fakePinWindow;
+		fakeAccessor.unPinWindow = &fakeUnpinWindow;
+		this->desktops->installAccessorForTest(fakeAccessor);
+	}
+	~RefusingPinAccessor() {
+		g_fakePinnedHwnd = nullptr;
+		g_allowUnpin = true;
+		this->desktops->loseAccessorForTest();
+	}
+
+private:
+	qs::windows::VirtualDesktops* desktops;
+};
 
 constexpr const wchar_t* HOST_CLASS = L"CaelestiaPanelHiddenReembedTestHost";
 
@@ -943,23 +955,7 @@ private slots:
 		QuickshellScreenInfo screenInfo(nullptr, primary);
 
 		auto* desktops = qs::windows::VirtualDesktops::instance();
-		g_fakePinnedHwnd = nullptr;
-		g_allowUnpin = false;
-		g_pinCalls = 0;
-		g_unpinCalls = 0;
-		qs::windows::VirtualDesktops::Accessor fakeAccessor {};
-		fakeAccessor.isPinnedWindow = &fakeIsPinnedWindow;
-		fakeAccessor.pinWindow = &fakePinWindow;
-		fakeAccessor.unPinWindow = &fakeUnpinWindow;
-		desktops->installAccessorForTest(fakeAccessor);
-		struct AccessorCleanup {
-			qs::windows::VirtualDesktops* desktops;
-			~AccessorCleanup() {
-				g_fakePinnedHwnd = nullptr;
-				g_allowUnpin = true;
-				this->desktops->loseAccessorForTest();
-			}
-		} accessorCleanup {desktops};
+		const RefusingPinAccessor accessorCleanup {desktops};
 
 		// Start with DesktopHost disabled so the Background panel stays top-level and pins.
 		auto* host = qs::windows::DesktopHost::instance();
@@ -1023,23 +1019,7 @@ private slots:
 		QuickshellScreenInfo screenInfo(nullptr, primary);
 
 		auto* desktops = qs::windows::VirtualDesktops::instance();
-		g_fakePinnedHwnd = nullptr;
-		g_allowUnpin = false;
-		g_pinCalls = 0;
-		g_unpinCalls = 0;
-		qs::windows::VirtualDesktops::Accessor fakeAccessor {};
-		fakeAccessor.isPinnedWindow = &fakeIsPinnedWindow;
-		fakeAccessor.pinWindow = &fakePinWindow;
-		fakeAccessor.unPinWindow = &fakeUnpinWindow;
-		desktops->installAccessorForTest(fakeAccessor);
-		struct AccessorCleanup {
-			qs::windows::VirtualDesktops* desktops;
-			~AccessorCleanup() {
-				g_fakePinnedHwnd = nullptr;
-				g_allowUnpin = true;
-				this->desktops->loseAccessorForTest();
-			}
-		} accessorCleanup {desktops};
+		const RefusingPinAccessor accessorCleanup {desktops};
 
 		// Keep DesktopHost enabled (m_hostA from init()), and start with a Top-layer
 		// panel that pins as a top-level window.
