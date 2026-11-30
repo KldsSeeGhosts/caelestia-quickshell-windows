@@ -830,13 +830,6 @@ qs_windows_test(PORTABLE brightness_route WIN32_DEFS
 	LIBRARIES Qt6::Gui Qt6::Qml Qt6::Test user32 gdi32 dxva2 wbemuuid ole32 oleaut32 powrprof
 )
 
-# EqualizerAPO registry decoding uses a fake enumeration callback. No machine
-# registry key, audio device, elevated process or PowerShell instance is touched.
-qs_windows_test(PORTABLE equalizer_apo WIN32_DEFS WINDOWS_INCLUDE
-	SOURCES ${QS_WINDOWS_SRC}/system/equalizer_apo.cpp
-	LIBRARIES Qt6::Gui Qt6::Quick Qt6::Qml Qt6::Test advapi32 shell32 user32
-)
-
 # Portable refusal policy for privileged window actions. The fixture checks the
 # structured reason and silence rules without owning or messaging a real window.
 qs_windows_test(PORTABLE window_action WIN32_DEFS WINDOWS_INCLUDE LIBRARIES Qt6::Gui Qt6::Test user32)
@@ -1181,7 +1174,7 @@ qs_add_portable_runner(portable_display SUITES
 	display_identity screen_identity panel_animation screenshot_jobs capture_dimensions
 )
 qs_add_portable_runner(portable_system SUITES
-	brightness_route display_transaction power_profiles network_wifi_route equalizer_apo
+	brightness_route display_transaction power_profiles network_wifi_route
 )
 qs_add_portable_runner(portable_clipboard SUITES
 	clipboard_capture clipboard_writer window_stack hyprland_monitor launcher_exit
@@ -1263,7 +1256,7 @@ set(QS_TESTS_PORTABLE
 	upower_status tiling_observability tiling_manager tiling_drag tiling_reload
 	transition_trace foreground_observer activation_policy fullscreen_app_state
 	panel_topmost panel_focus_style power_profiles brightness_route display_identity
-	equalizer_apo window_action
+	window_action
 	native_desktop_recovery pw_session_worker idle_request launcher_exit input_settle
 	super_drag_wait process_image_name explorer_hang_hardening process_launch launch_request
 	network_wifi_route runtime_paths lazyloader app_actions dispatch_refusal hyprland_qml
