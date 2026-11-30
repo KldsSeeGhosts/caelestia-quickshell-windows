@@ -1,11 +1,16 @@
 #pragma once
 
+#include <functional>
 #include <memory>
 
 #include <objectarray.h>
+#include <qcoreapplication.h>
+#include <qelapsedtimer.h>
 #include <qlist.h>
+#include <qthread.h>
 #include <servprov.h>
 
+#include "native_desktop_accessor.hpp"
 #include "native_desktop_interfaces.hpp"
 
 // Synthetic, stack-owned COM fixtures. Release counts ownership without
@@ -14,6 +19,25 @@ namespace erm625 {
 using namespace qs::windows::native_desktop;
 
 inline void fault() { RaiseException(EXCEPTION_ACCESS_VIOLATION, 0, 0, nullptr); }
+
+// Poll faster than QTest's QTRY_* while keeping each call site's timeout.
+inline bool waitUntil(const std::function<bool()>& predicate, int timeoutMs) {
+	QElapsedTimer elapsed;
+	elapsed.start();
+	for (;;) {
+		if (predicate()) return true;
+		if (elapsed.elapsed() >= timeoutMs) return predicate();
+		QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
+		QThread::msleep(1);
+	}
+}
+
+// Keep retries timer-driven, with only 40 ms left in the 30 s recovery window.
+inline constexpr qint64 RECOVERY_TEST_AGE = 30000 - 40;
+
+inline void fastRecovery() {
+	qs::windows::setNativeDesktopRecoveryAgeForTest([] { return RECOVERY_TEST_AGE; });
+}
 
 // A fake COM call blocks only its worker. Tests release it before destroying
 // stack-owned fake interfaces. No Explorer object or window is involved.
