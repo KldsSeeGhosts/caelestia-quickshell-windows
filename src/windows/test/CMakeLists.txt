@@ -335,6 +335,12 @@ qs_windows_test(EXECUTABLE capture_device WIN32_DEFS WINDOWS_INCLUDE
 	ENVIRONMENT QT_QPA_PLATFORM=offscreen
 )
 
+# Synthetic FP16 frames through the production shader on D3D11 WARP.
+qs_windows_test(EXECUTABLE capture_color WIN32_DEFS WINDOWS_INCLUDE
+	SOURCES ${QS_WINDOWS_SRC}/capture_color.cpp
+	LIBRARIES Qt6::Gui Qt6::Test d3d11 dxgi user32
+)
+
 # The real VideoNode from video_wallpaper.cpp, compiled in as one unit because
 # the node lives in an unnamed namespace. A never-shown render-control window
 # supplies the Direct3D 11 scene graph; synthetic shared frames replace the
@@ -343,6 +349,7 @@ qs_windows_test(EXECUTABLE video_node WIN32_DEFS WINDOWS_INCLUDE
 	SOURCES
 		${QS_WINDOWS_SRC}/video_wallpaper.hpp
 		${QS_WINDOWS_SRC}/capture.cpp
+		${QS_WINDOWS_SRC}/capture_color.cpp
 		${QS_WINDOWS_SRC}/capture_device.cpp
 		${QS_WINDOWS_SRC}/capture_format.cpp
 		${QS_WINDOWS_SRC}/capture_texture.cpp
@@ -350,7 +357,7 @@ qs_windows_test(EXECUTABLE video_node WIN32_DEFS WINDOWS_INCLUDE
 	INCLUDES ${CMAKE_CURRENT_BINARY_DIR}
 	LIBRARIES
 		Qt6::Gui Qt6::GuiPrivate Qt6::Quick Qt6::QuickPrivate Qt6::Qml Qt6::Test d3d11 windowsapp ole32
-		mfplat mf mfuuid oleaut32
+		dxgi user32 mfplat mf mfuuid oleaut32
 	ENVIRONMENT QT_QPA_PLATFORM=offscreen QT_QUICK_BACKEND=rhi
 )
 qt_generate_moc(${QS_WINDOWS_SRC}/video_wallpaper.cpp
@@ -1276,7 +1283,7 @@ set(QS_TESTS_HOSTED_NATIVE
 	notification_mirror_consent desktop_underlay daemon_handshake
 )
 set(QS_TESTS_DESKTOP system_surface desktop_zorder panel_hidden_reembed)
-set(QS_TESTS_GPU capture_format capture_device video_node)
+set(QS_TESTS_GPU capture_format capture_device capture_color video_node)
 set(QS_TESTS_MACHINE mpris_app_identity)
 
 get_property(QS_REGISTERED_TESTS DIRECTORY PROPERTY TESTS)

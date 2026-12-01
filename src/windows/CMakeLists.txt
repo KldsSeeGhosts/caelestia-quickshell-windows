@@ -48,6 +48,7 @@ qt_add_library(quickshell-windows STATIC
 	window_manager.cpp
 	super_drag.cpp
 	capture.cpp
+	capture_color.cpp
 	capture_device.cpp
 	capture_format.cpp
 	capture_texture.cpp

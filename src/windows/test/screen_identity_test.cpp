@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <memory>
 #include <utility>
 
 #include <qdatetime.h>
@@ -142,9 +143,9 @@ private slots:
 		auto* replacement = new FakeScreen;
 		QWindowSystemInterface::handleScreenAdded(replacement);
 		guard.setTarget(replacement->screen());
-		QVERIFY(!guard.isBlocked());
+		QVERIFY(guard.isBlocked());
 		window.setScreen(replacement->screen());
-		window.show();
+		QTRY_VERIFY(!guard.isBlocked());
 		QVERIFY(window.isVisible());
 		QWindowSystemInterface::handleScreenRemoved(replacement);
 		QVERIFY(guard.isBlocked());
@@ -187,6 +188,118 @@ private slots:
 		QVERIFY(guard.isBlocked());
 		QVERIFY(!window.isVisible());
 		QCOMPARE(hides, 1);
+	}
+
+	void nativeMonitorReturnRestoresWithoutQtScreenChange() {
+		auto* platform = new FakeScreen;
+		QWindowSystemInterface::handleScreenAdded(platform);
+		auto* screen = platform->screen();
+		auto targetPath = QStringLiteral("target");
+		ScreenIdentityRegistry registry(
+		    [&] {
+			    DisplayIdentity display;
+			    display.deviceName = QStringLiteral("DISPLAY1");
+			    display.devicePath = targetPath;
+			    display.friendlyName = QStringLiteral("Target");
+			    return QList {display};
+		    },
+		    [screen](QScreen* candidate) {
+			    return candidate == screen ? QStringLiteral("DISPLAY1") : QString();
+		    }
+		);
+		auto window = std::make_unique<QWindow>();
+		QObject context;
+		bool connected = true;
+		bool onTargetMonitor = true;
+		bool requested = true;
+		int shows = 0;
+		ScreenSurfaceGuard guard(
+		    &context,
+		    [&] { window->hide(); },
+		    [&](QScreen* target) { return target == screen && connected && onTargetMonitor; },
+		    [&] {
+			    if (requested) {
+				    ++shows;
+				    window->show();
+			    }
+		    },
+		    &registry
+		);
+		guard.setTarget(screen);
+		window->setScreen(screen);
+		guard.setWindow(window.get());
+		window->show();
+		QCoreApplication::processEvents();
+		QSignalSpy windowScreenChanges(window.get(), &QWindow::screenChanged);
+		QSignalSpy registryScreenChanges(&registry, &ScreenIdentityRegistry::screenChanged);
+
+		// Model WM_DISPLAYCHANGE finding no native monitor. Hiding removes
+		// the panel from the visible stack, but Qt keeps the window's screen.
+		connected = false;
+		guard.screenDetached();
+		guard.setTarget(screen); // A repeated binding cannot bypass the guard.
+		registry.refresh();
+		QCoreApplication::processEvents();
+		QVERIFY(guard.isBlocked());
+		QVERIFY(!window->isVisible());
+
+		// The native target returns, but the window is not on it yet.
+		connected = true;
+		onTargetMonitor = false;
+		registry.refresh();
+		QCoreApplication::processEvents();
+		QVERIFY(guard.isBlocked());
+		QVERIFY(!window->isVisible());
+
+		// The display settles with unchanged Qt state and no window move
+		// message. A refresh of the topology is the only recovery input.
+		onTargetMonitor = true;
+		MSG displayChange {};
+		displayChange.message = WM_DISPLAYCHANGE;
+		QVERIFY(!registry.nativeEventFilter("windows_generic_MSG", &displayChange, nullptr));
+		QTRY_VERIFY(!guard.isBlocked());
+		QCOMPARE(windowScreenChanges.count(), 0);
+		QCOMPARE(registryScreenChanges.count(), 0);
+		QCOMPARE(window->screen(), screen);
+		QCOMPARE(guard.targetScreen(), screen);
+		QVERIFY(window->isVisible());
+
+		registry.refresh();
+		QCoreApplication::processEvents();
+		QCOMPARE(shows, 1);
+
+		// The same Qt screen and a valid native placement are insufficient
+		// if the old display identity retired and another target took its place.
+		guard.screenDetached();
+		targetPath = QStringLiteral("replacement");
+		QVERIFY(!registry.nativeEventFilter("windows_generic_MSG", &displayChange, nullptr));
+		guard.scheduleRestore(); // Mimic a native position callback before the refresh.
+		QCoreApplication::processEvents();
+		QVERIFY(guard.isBlocked());
+		QVERIFY(!window->isVisible());
+		QTRY_COMPARE(registry.identity(screen).devicePath, targetPath);
+		QCoreApplication::processEvents();
+		QVERIFY(guard.isBlocked());
+		QVERIFY(!window->isVisible());
+
+		// A hide request after the recovery check was queued wins.
+		targetPath = QStringLiteral("target");
+		registry.refresh();
+		requested = false;
+		QTRY_VERIFY(!guard.isBlocked());
+		QVERIFY(!window->isVisible());
+		QCOMPARE(shows, 1);
+
+		// A backer destroyed after a return notification is never recreated.
+		requested = true;
+		window->show();
+		guard.screenDetached();
+		registry.refresh();
+		window.reset();
+		QCoreApplication::processEvents();
+		QVERIFY(guard.isBlocked());
+		QCOMPARE(shows, 1);
+		QWindowSystemInterface::handleScreenRemoved(platform);
 	}
 
 	void survivingPanelFollowsNativeTopologyBeforeQScreenUpdate() {

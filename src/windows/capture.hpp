@@ -33,6 +33,7 @@ struct CaptureOptions {
 	bool cursor = false;
 	bool live = false;
 	int maxFps = 30;
+	bool toneMapHdr = false;
 };
 
 struct SharedFrame {
