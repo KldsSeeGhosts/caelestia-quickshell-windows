@@ -194,12 +194,25 @@ void ScreencopyView::setLive(bool live) {
 	this->mLive = live;
 
 	if (this->mHandle) {
-		this->mHandle->setLive(live);
-		if (live) this->wantFrame = true;
-		this->syncSession();
+		if (this->mToneMapHdr && qobject_cast<QuickshellScreenInfo*>(this->mCaptureSource)) {
+			this->createContext();
+		} else {
+			this->mHandle->setLive(live);
+			if (live) this->wantFrame = true;
+			this->syncSession();
+		}
 	}
 
 	emit this->liveChanged();
+}
+
+void ScreencopyView::setToneMapHdr(bool enabled) {
+	if (enabled == this->mToneMapHdr) return;
+	this->mToneMapHdr = enabled;
+	if (this->completed && !this->mLive
+	    && qobject_cast<QuickshellScreenInfo*>(this->mCaptureSource))
+		this->createContext();
+	emit this->toneMapHdrChanged();
 }
 
 void ScreencopyView::createContext() {
@@ -224,6 +237,7 @@ void ScreencopyView::createContext() {
 	options.cursor = this->mPaintCursors;
 	options.live = this->mLive;
 	options.maxFps = LIVE_FPS;
+	options.toneMapHdr = this->mToneMapHdr;
 
 	this->mHandle = new CaptureHandle(target, options, this);
 
