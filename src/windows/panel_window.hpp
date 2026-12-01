@@ -300,6 +300,7 @@ private:
 	[[nodiscard]] QRect embeddedRect() const;
 	void onWindowScreenChanged();
 	void hideForScreenLoss();
+	void restoreAfterScreenLoss();
 	void recreateDestroyedWindow();
 	[[nodiscard]] bool animationsAllowed() const;
 	[[nodiscard]] std::optional<PanelAnimationChoice> animationChoice() const;
@@ -375,6 +376,7 @@ private:
 	bool scaleRecreatePending = false;
 	bool focusFlagPending = false;
 	bool focusOnExpose = false;
+	bool restoringAfterScreenLoss = false;
 	hotkeys::ForegroundWinGuard foregroundWinGuard;
 	ActivationSource focusSource = ActivationSource::Ipc;
 	// The dispatch that created the panel, for a first show Reloadable defers.

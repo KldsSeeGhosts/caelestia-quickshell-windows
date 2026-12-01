@@ -54,6 +54,7 @@
 #include "panel_effects.hpp"
 #include "panel_geometry.hpp"
 #include "panel_topmost.hpp"
+#include "screen_identity.hpp"
 #include "supervisor_bridge.hpp"
 #include "redact.hpp"
 #include "startup.hpp"
@@ -1049,14 +1050,12 @@ WinPanelWindow::WinPanelWindow(QObject* parent)
           [this] { this->hideForScreenLoss(); },
           [this](QScreen* target) {
 	          auto* handle = this->hwnd();
-	          return handle == nullptr
-	              || (monitorForScreen(target) != nullptr
-	                  && MonitorFromWindow(handle, MONITOR_DEFAULTTONULL)
-	                         == monitorForScreen(target));
+	          auto* monitor = monitorForScreen(target);
+	          return handle != nullptr && monitorRects(monitor).valid
+	              && MonitorFromWindow(handle, MONITOR_DEFAULTTONULL) == monitor;
           },
-          [this] {
-	          if (this->mVisible) this->setVisibleDirect(true);
-          }
+          [this] { this->restoreAfterScreenLoss(); },
+          ScreenIdentityRegistry::instance()
       )
     , blur(new PanelBlur(this)) {
 	// A panel created from QML during a key dispatch is that dispatch's open
@@ -1325,11 +1324,11 @@ void WinPanelWindow::connectWindow() {
 
 ProxiedWindow* WinPanelWindow::disownWindow(bool keepItemOwnership) {
 	this->releaseNativeState();
-	this->screenGuard.setWindow(nullptr);
 	return this->ProxyWindowBase::disownWindow(keepItemOwnership);
 }
 
 void WinPanelWindow::releaseNativeState() {
+	this->screenGuard.setWindow(nullptr);
 	this->foregroundWinGuard.reset();
 	this->cancelDeferredClose();
 
@@ -1414,14 +1413,11 @@ void WinPanelWindow::onReload(QObject* oldInstance) {
 }
 
 void WinPanelWindow::setScreen(QuickshellScreenInfo* screen) {
-	auto wasBlocked = this->screenGuard.setTarget(screen != nullptr ? screen->screen : nullptr);
+	this->screenGuard.setTarget(screen != nullptr ? screen->screen : nullptr);
 	auto instant = std::exchange(this->mInstantVisibility, true);
 	this->ProxyWindowBase::setScreen(screen);
 	this->mInstantVisibility = instant;
 	this->updateScreen();
-	if (wasBlocked && !this->screenGuard.isBlocked() && this->mVisible) {
-		this->setVisibleDirect(true);
-	}
 }
 
 bool WinPanelWindow::aboveWindows() const { return this->bLayer.value() > PanelLayer::Bottom; }
@@ -1494,6 +1490,22 @@ void WinPanelWindow::hideForScreenLoss() {
 	this->bBackerVisibility = false;
 	this->mClosing = false;
 	this->resetAnimation();
+}
+
+void WinPanelWindow::restoreAfterScreenLoss() {
+	if (!this->mVisible || this->window == nullptr) return;
+
+	// Recover the existing surface without treating it as a new user open.
+	// Qt's Windows QPA honors this property when showing a native window.
+	constexpr auto noActivate = "_q_showWithoutActivating";
+	QPointer<WinPanelWindow> panel(this);
+	QPointer<ProxiedWindow> backer(this->window);
+	auto previous = backer->property(noActivate);
+	backer->setProperty(noActivate, true);
+	this->restoringAfterScreenLoss = true;
+	this->ProxyWindowBase::setVisibleDirect(true);
+	if (panel != nullptr) panel->restoringAfterScreenLoss = false;
+	if (backer != nullptr) backer->setProperty(noActivate, previous);
 }
 
 void WinPanelWindow::followFocusedScreen() {
@@ -3099,7 +3111,7 @@ void WinPanelWindow::applyFocusFlag() {
 }
 
 void WinPanelWindow::focusWhenExposed() {
-	if (this->focusOnExpose) return;
+	if (this->focusOnExpose || this->restoringAfterScreenLoss) return;
 
 	// Capture the dispatch that asked for focus before the expose event or its
 	// fallback runs. Only a swallowed hook key may later use the escalation; a

@@ -66,6 +66,7 @@ public:
 	// display labels.
 	[[nodiscard]] QScreen* screenByName(const QString& name) const;
 	[[nodiscard]] QScreen* screenById(const QString& id) const;
+	[[nodiscard]] bool topologyRefreshPending() const { return this->settleTimer.isActive(); }
 	void refresh();
 	bool nativeEventFilter(const QByteArray& type, void* message, qintptr* result) override;
 
@@ -73,6 +74,9 @@ signals:
 	void identityChanged(QScreen* screen);
 	// Identity, geometry or scale changed, including a reused QScreen.
 	void screenChanged(QScreen* screen);
+	// A native topology notification can leave the Qt and identity snapshots
+	// identical. Suspended surfaces still need to recheck their native monitor.
+	void topologyRefreshed();
 	// A screen left the topology. Session-local state keyed by its id must not
 	// carry over to a replacement behind the same GDI source.
 	void screenRemoved(QScreen* screen);

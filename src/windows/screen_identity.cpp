@@ -493,6 +493,7 @@ void ScreenIdentityRegistry::refresh() {
 	// Publish the complete topology before any consumer queries another screen.
 	for (auto* screen: renamed) emit this->identityChanged(screen);
 	for (auto* screen: changed) emit this->screenChanged(screen);
+	emit this->topologyRefreshed();
 }
 
 QString ScreenIdentityRegistry::reservationKey(const QString& persistentId) {
