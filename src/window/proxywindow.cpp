@@ -278,14 +278,7 @@ void ProxyWindowBase::onVisibleChanged() {
 #ifdef _WIN32
 	// Windows: native popup dismissal can disown the backer above. A closed
 	// handler can also replace it, so never dereference the old signal sender.
-	if (this->window == nullptr || this->window->isVisible()) {
-		this->mReleaseTimer.stop();
-	} else {
-		static const int delay = qEnvironmentVariableIsSet("QS_RELEASE_HIDDEN_MS")
-		                           ? qEnvironmentVariableIntValue("QS_RELEASE_HIDDEN_MS")
-		                           : 10000;
-		if (delay >= 0) this->mReleaseTimer.start(delay);
-	}
+	this->scheduleHiddenGraphicsRelease();
 #endif
 
 	if (!this->quietVisibilityChange) emit this->visibleChanged();
@@ -294,8 +287,26 @@ void ProxyWindowBase::onVisibleChanged() {
 bool ProxyWindowBase::deleteOnInvisible() const { return false; }
 
 #ifdef _WIN32
+void ProxyWindowBase::scheduleHiddenGraphicsRelease() {
+	if (this->window == nullptr) return;
+	const auto minimized = (this->window->windowStates() & Qt::WindowMinimized) != 0;
+	if (this->window->isVisible() && !minimized) {
+		this->mReleaseTimer.stop();
+		return;
+	}
+
+	static const int delay = qEnvironmentVariableIsSet("QS_RELEASE_HIDDEN_MS")
+	                           ? qEnvironmentVariableIntValue("QS_RELEASE_HIDDEN_MS")
+	                           : 10000;
+	if (delay >= 0) this->mReleaseTimer.start(delay);
+}
+
+void ProxyWindowBase::onWindowStateChanged() { this->scheduleHiddenGraphicsRelease(); }
+
 void ProxyWindowBase::releaseHiddenGraphics() {
-	if (this->window == nullptr || this->window->isVisible()) return;
+	if (this->window == nullptr) return;
+	const auto minimized = (this->window->windowStates() & Qt::WindowMinimized) != 0;
+	if (this->window->isVisible() && !minimized) return;
 
 	this->window->setPersistentSceneGraph(false);
 	this->window->setPersistentGraphics(false);

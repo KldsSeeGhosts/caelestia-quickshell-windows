@@ -87,6 +87,11 @@ public:
 	void setLive(bool live);
 
 	[[nodiscard]] std::shared_ptr<SharedFrame> latestFrame(quint64* serial = nullptr) const;
+	void releaseLatestFrame();
+
+#ifdef QS_TEST
+	void setLatestFrameForTesting(const std::shared_ptr<SharedFrame>& frame, quint64 serial);
+#endif
 
 signals:
 	void frameReady();

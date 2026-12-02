@@ -27,6 +27,7 @@
 #include <qobject.h>
 #include <qthread.h>
 #include <qtimer.h>
+#include <qtenvironmentvariables.h>
 
 #include <winrt/base.h>
 #include <winrt/Windows.Foundation.Metadata.h>
@@ -136,7 +137,14 @@ class CaptureWorker: public QObject {
 	Q_OBJECT;
 
 public:
-	CaptureWorker() = default;
+	explicit CaptureWorker(const CaptureDevice::Source& deviceSource = {})
+	    : idleReleaseTimer(new QTimer(this))
+	    , mDevice(deviceSource) {
+		this->idleReleaseTimer->setSingleShot(true);
+		QObject::connect(this->idleReleaseTimer, &QTimer::timeout, this, [this] {
+			if (this->activeSessions == 0 && this->activeMonitorGrabs == 0) this->mDevice.release();
+		});
+	}
 	~CaptureWorker() override = default;
 	Q_DISABLE_COPY_MOVE(CaptureWorker);
 
@@ -168,12 +176,27 @@ public:
 	void registerSession(CaptureSession* session) { this->sessions.append(session); }
 	void unregisterSession(CaptureSession* session) { this->sessions.removeOne(session); }
 
+	void noteSessionStarted();
+	void noteSessionStopped();
+	void noteMonitorGrabStarted();
+	void noteMonitorGrabFinished();
+	void scheduleIdleRelease();
+	[[nodiscard]] int idleReleaseDelayMs() const;
+
+#ifdef QS_TEST
+	void setIdleReleaseDelayMsForTesting(int ms);
+	[[nodiscard]] bool idleReleaseTimerActiveForTesting() const { return this->idleReleaseTimer->isActive(); }
+#endif
+
 public slots:
 	void start();
 	void shutdown();
 
 private:
 	bool mReady = false;
+	QTimer* idleReleaseTimer = nullptr;
+	int activeSessions = 0;
+	int activeMonitorGrabs = 0;
 	bool apartment = false;
 	bool borderless = false;
 	bool hasBorderProperty = false;
@@ -182,6 +205,56 @@ private:
 	CaptureDevice mDevice;
 	QList<CaptureSession*> sessions;
 };
+
+namespace {
+#ifdef QS_TEST
+int& idleReleaseDelayOverride() {
+	static int value = -1;
+	return value;
+}
+#endif
+} // namespace
+
+int CaptureWorker::idleReleaseDelayMs() const {
+#ifdef QS_TEST
+	if (idleReleaseDelayOverride() >= 0) return idleReleaseDelayOverride();
+#endif
+	if (qEnvironmentVariableIsSet("QS_CAPTURE_IDLE_RELEASE_MS")) {
+		return qEnvironmentVariableIntValue("QS_CAPTURE_IDLE_RELEASE_MS");
+	}
+	return 20000;
+}
+
+#ifdef QS_TEST
+void CaptureWorker::setIdleReleaseDelayMsForTesting(int ms) { idleReleaseDelayOverride() = ms; }
+#endif
+
+void CaptureWorker::scheduleIdleRelease() {
+	if (this->activeSessions != 0 || this->activeMonitorGrabs != 0) return;
+	const auto delay = this->idleReleaseDelayMs();
+	if (delay < 0 || !this->mDevice.present()) return;
+	this->idleReleaseTimer->start(delay);
+}
+
+void CaptureWorker::noteSessionStarted() {
+	++this->activeSessions;
+	this->idleReleaseTimer->stop();
+}
+
+void CaptureWorker::noteSessionStopped() {
+	if (this->activeSessions > 0) --this->activeSessions;
+	this->scheduleIdleRelease();
+}
+
+void CaptureWorker::noteMonitorGrabStarted() {
+	++this->activeMonitorGrabs;
+	this->idleReleaseTimer->stop();
+}
+
+void CaptureWorker::noteMonitorGrabFinished() {
+	if (this->activeMonitorGrabs > 0) --this->activeMonitorGrabs;
+	this->scheduleIdleRelease();
+}
 
 bool CaptureWorker::prepareDevice() {
 	if (auto reason = this->mDevice.removedReason(); reason != S_OK) {
@@ -255,6 +328,7 @@ void CaptureWorker::start() {
 	qCInfo(logCapture) << "Capture worker ready; MinUpdateInterval" << this->hasMinUpdateInterval
 	                   << "cursor" << this->hasCursorProperty;
 	this->mReady = true;
+	this->scheduleIdleRelease();
 }
 
 GraphicsCaptureItem CaptureWorker::createItem(const CaptureTarget& target) {
@@ -309,6 +383,13 @@ bool CaptureWorker::configure(const GraphicsCaptureSession& session, const Captu
 
 QImage CaptureWorker::grabMonitor(HMONITOR monitor, int timeoutMs) {
 	if (!this->mReady || timeoutMs <= 0) return {};
+
+	struct GrabActivity {
+		CaptureWorker& worker;
+		explicit GrabActivity(CaptureWorker& worker): worker(worker) { this->worker.noteMonitorGrabStarted(); }
+		~GrabActivity() { this->worker.noteMonitorGrabFinished(); }
+	} activity(*this);
+
 	if (!this->prepareDevice()) return {};
 
 	struct Grab {
@@ -468,6 +549,7 @@ struct SessionCore {
 	CaptureSession* session = nullptr;
 
 	bool running = false;
+	bool countsAsActive = false;
 	bool throttleFallback = false;
 	bool hasLastTime = false;
 	TimeSpan lastTime {};
@@ -573,6 +655,16 @@ void CaptureSession::startAttempt(bool allowHdr) {
 		return;
 	}
 
+	struct SessionActivity {
+		CaptureWorker& worker;
+		bool owned = true;
+		explicit SessionActivity(CaptureWorker& worker): worker(worker) { this->worker.noteSessionStarted(); }
+		~SessionActivity() {
+			if (this->owned) this->worker.noteSessionStopped();
+		}
+		void release() { this->owned = false; }
+	} activity(*worker);
+
 	// After a GPU removal the worker has no device; this request creates the new
 	// device, frame pool and session once.
 	if (!worker->prepareDevice()) {
@@ -651,6 +743,11 @@ void CaptureSession::startAttempt(bool allowHdr) {
 			});
 		}
 
+		{
+			std::lock_guard lock(c.mutex);
+			c.countsAsActive = true;
+		}
+		activity.release();
 		session.StartCapture();
 		if (trySdr || !allowHdr) {
 			const auto timeout = trySdr ? HDR_STILL_TIMEOUT : HDR_FALLBACK_TIMEOUT;
@@ -692,10 +789,13 @@ void CaptureSession::stop() {
 	GraphicsCaptureSession session {nullptr};
 	winrt::event_token frameToken {};
 	winrt::event_token closedToken {};
+	bool countedActive = false;
 
 	{
 		std::lock_guard lock(c.mutex);
 		c.running = false;
+		countedActive = c.countsAsActive;
+		c.countsAsActive = false;
 		item = std::move(c.item);
 		pool = std::move(c.pool);
 		session = std::move(c.captureSession);
@@ -719,6 +819,8 @@ void CaptureSession::stop() {
 	} catch (const winrt::hresult_error& e) {
 		qCWarning(logCapture) << "Stopping capture failed:" << hresultString(e);
 	}
+
+	if (countedActive) CaptureThread::instance()->worker()->noteSessionStopped();
 }
 
 void CaptureSession::setCursor(bool cursor) {
@@ -927,6 +1029,9 @@ void CaptureWorker::shutdown() {
 	}
 
 	this->mReady = false;
+	this->idleReleaseTimer->stop();
+	this->activeSessions = 0;
+	this->activeMonitorGrabs = 0;
 	this->mDevice.release();
 
 	if (this->apartment) {
@@ -988,6 +1093,19 @@ std::shared_ptr<SharedFrame> CaptureHandle::latestFrame(quint64* serial) const {
 	if (serial != nullptr) *serial = this->core->serial;
 	return this->core->latest;
 }
+
+void CaptureHandle::releaseLatestFrame() {
+	std::lock_guard lock(this->core->mutex);
+	this->core->latest.reset();
+}
+
+#ifdef QS_TEST
+void CaptureHandle::setLatestFrameForTesting(const std::shared_ptr<SharedFrame>& frame, quint64 serial) {
+	std::lock_guard lock(this->core->mutex);
+	this->core->latest = frame;
+	this->core->serial = serial;
+}
+#endif
 
 void CaptureHandle::onFrame(bool live) {
 	if (!live) this->mRunning = false;

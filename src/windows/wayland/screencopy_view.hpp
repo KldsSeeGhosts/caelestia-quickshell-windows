@@ -1,5 +1,6 @@
 #pragma once
 #include <atomic>
+#include <memory>
 
 #include <qobject.h>
 #include <qproperty.h>
@@ -84,6 +85,16 @@ private:
 	void updateImplicitSize();
 	void watchWindow(QQuickWindow* window);
 	void queueSceneUpdate();
+	void releaseHiddenCapture();
+
+#ifdef QS_TEST
+public:
+	void syncSessionForTesting() { this->syncSession(); }
+	void installHandleForTesting(qs::windows::capture::CaptureHandle* handle);
+	[[nodiscard]] bool wantsFrameForTesting() const { return this->wantFrame; }
+	[[nodiscard]] static int activeRenderImportCountForTesting();
+private:
+#endif
 
 	// clang-format off
 	Q_OBJECT_BINDABLE_PROPERTY(ScreencopyView, bool, bHasContent, &ScreencopyView::hasContentChanged);
