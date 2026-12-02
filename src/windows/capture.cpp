@@ -185,6 +185,7 @@ public:
 
 #ifdef QS_TEST
 	void setIdleReleaseDelayMsForTesting(int ms);
+	[[nodiscard]] bool idleReleaseTimerActiveForTesting() const { return this->idleReleaseTimer->isActive(); }
 #endif
 
 public slots:
@@ -382,13 +383,14 @@ bool CaptureWorker::configure(const GraphicsCaptureSession& session, const Captu
 
 QImage CaptureWorker::grabMonitor(HMONITOR monitor, int timeoutMs) {
 	if (!this->mReady || timeoutMs <= 0) return {};
-	if (!this->prepareDevice()) return {};
 
 	struct GrabActivity {
 		CaptureWorker& worker;
 		explicit GrabActivity(CaptureWorker& worker): worker(worker) { this->worker.noteMonitorGrabStarted(); }
 		~GrabActivity() { this->worker.noteMonitorGrabFinished(); }
 	} activity(*this);
+
+	if (!this->prepareDevice()) return {};
 
 	struct Grab {
 		std::mutex mutex;
@@ -653,6 +655,16 @@ void CaptureSession::startAttempt(bool allowHdr) {
 		return;
 	}
 
+	struct SessionActivity {
+		CaptureWorker& worker;
+		bool owned = true;
+		explicit SessionActivity(CaptureWorker& worker): worker(worker) { this->worker.noteSessionStarted(); }
+		~SessionActivity() {
+			if (this->owned) this->worker.noteSessionStopped();
+		}
+		void release() { this->owned = false; }
+	} activity(*worker);
+
 	// After a GPU removal the worker has no device; this request creates the new
 	// device, frame pool and session once.
 	if (!worker->prepareDevice()) {
@@ -731,11 +743,11 @@ void CaptureSession::startAttempt(bool allowHdr) {
 			});
 		}
 
-		worker->noteSessionStarted();
 		{
 			std::lock_guard lock(c.mutex);
 			c.countsAsActive = true;
 		}
+		activity.release();
 		session.StartCapture();
 		if (trySdr || !allowHdr) {
 			const auto timeout = trySdr ? HDR_STILL_TIMEOUT : HDR_FALLBACK_TIMEOUT;
