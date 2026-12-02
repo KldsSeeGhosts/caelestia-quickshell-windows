@@ -98,6 +98,7 @@ public:
 	[[nodiscard]] std::shared_ptr<CaptureRenderResources> renderResourcesForTesting() const {
 		return this->mRenderResources;
 	}
+	[[nodiscard]] bool renderTexturePresentForTesting() const;
 private:
 #endif
 

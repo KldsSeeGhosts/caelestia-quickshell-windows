@@ -20,6 +20,7 @@
 #include <qsgtexture.h>
 #include <qsgtexture_platform.h>
 #include <qsize.h>
+#include <qtimer.h>
 #include <qtmetamacros.h>
 
 #include "../../core/qmlscreen.hpp"
@@ -51,7 +52,6 @@ public:
 	}
 
 	void release() {
-		if (this->node != nullptr) this->node->setTexture(nullptr);
 		this->imported.release();
 		if (this->texture != nullptr) {
 			this->texture->Release();
@@ -190,6 +190,29 @@ private:
 	std::shared_ptr<CaptureRenderResources> resources;
 	quint64 generation;
 };
+
+void scheduleCaptureRelease(
+    const std::shared_ptr<CaptureRenderResources>& resources,
+    QQuickWindow* window,
+    quint64 generation
+) {
+	if (window == nullptr) {
+		if (resources->releaseApplies(generation)) resources->release();
+		return;
+	}
+
+	window->scheduleRenderJob(
+	    new ReleaseRenderResourcesJob(resources, generation),
+	    QQuickWindow::BeforeSynchronizingStage
+	);
+	window->update();
+
+	if (!window->isVisible() || (window->windowStates() & Qt::WindowMinimized) != 0) {
+		QTimer::singleShot(50, [resources, generation] {
+			if (resources->releaseApplies(generation)) resources->release();
+		});
+	}
+}
 
 } // namespace
 
@@ -355,12 +378,7 @@ void ScreencopyView::releaseHiddenCapture() {
 
 	auto resources = this->mRenderResources;
 	const auto generation = resources->beginRelease();
-	if (auto* window = this->window()) {
-		window->scheduleRenderJob(
-		    new ReleaseRenderResourcesJob(resources, generation),
-		    QQuickWindow::BeforeSynchronizingStage
-		);
-	}
+	scheduleCaptureRelease(resources, this->window(), generation);
 }
 
 #ifdef QS_TEST
@@ -369,10 +387,18 @@ void ScreencopyView::installHandleForTesting(qs::windows::capture::CaptureHandle
 	if (handle != nullptr && handle->parent() == nullptr) handle->setParent(this);
 	this->completed = true;
 }
+
+bool ScreencopyView::renderTexturePresentForTesting() const {
+	return this->mRenderResources != nullptr
+	    && (this->mRenderResources->texture != nullptr || this->mRenderResources->imported.hasTexture());
+}
 #endif
 
 void ScreencopyView::releaseResources() {
-	if (this->mRenderResources) this->mRenderResources->release();
+	if (this->mRenderResources) {
+		const auto generation = this->mRenderResources->beginRelease();
+		scheduleCaptureRelease(this->mRenderResources, this->window(), generation);
+	}
 	QQuickItem::releaseResources();
 }
 
@@ -392,7 +418,8 @@ void ScreencopyView::syncSession() {
 
 	auto minimized = this->toplevel != nullptr && this->toplevel->minimized();
 	auto* window = this->window();
-	auto shown = this->isVisible() && window != nullptr && window->isVisible();
+	const auto hostMinimized = window != nullptr && (window->windowStates() & Qt::WindowMinimized) != 0;
+	auto shown = this->isVisible() && window != nullptr && window->isVisible() && !hostMinimized;
 	auto active = this->completed && shown && !minimized && (this->mLive || this->wantFrame);
 
 	if (active) this->mHandle->start();
@@ -441,6 +468,7 @@ void ScreencopyView::watchWindow(QQuickWindow* window) {
 
 	if (window) {
 		QObject::connect(window, &QWindow::visibleChanged, this, &ScreencopyView::syncSession);
+		QObject::connect(window, &QWindow::windowStateChanged, this, &ScreencopyView::syncSession);
 	}
 }
 
