@@ -176,8 +176,10 @@ private slots:
 
 		QCOMPARE(maxDepth, 1);
 		QVERIFY(notified);
+		const auto queriesBeforeCallback = calls.messages.count(ABM_QUERYPOS);
 		QCoreApplication::processEvents();
 		QCOMPARE(maxDepth, 1);
+		QVERIFY(calls.messages.count(ABM_QUERYPOS) > queriesBeforeCallback);
 		QVERIFY(IsWindow(callbackHwnd));
 	}
 
@@ -234,6 +236,37 @@ private slots:
 		QTRY_VERIFY_WITH_TIMEOUT(!exclusion.registeredForTesting(), 2500);
 		QCOMPARE(calls.messages.count(ABM_REMOVE), 2);
 	}
+	void timedOutRemoveReenableReconcilesRegistration() {
+		ShellCalls calls;
+		shellCalls = &calls;
+		auto failRemove = true;
+		WinAppBar::setBoundedMessageHookForTesting([&](DWORD message, APPBARDATA& data) -> std::optional<UINT_PTR> {
+			if (message == ABM_REMOVE && failRemove) {
+				calls.messages.append(message);
+				return std::nullopt;
+			}
+			return fakeShell(message, data);
+		});
+		AppBarExclusion::setMonitorProviderForTesting([](QScreen*) { return testMonitor(); });
+		QuickshellScreenInfo screenInfo(nullptr, QGuiApplication::primaryScreen());
+		AppBarExclusion exclusion;
+		exclusion.setScreen(&screenInfo);
+		exclusion.setEdge(Qt::TopEdge);
+		exclusion.setExclusiveZone(20);
+		QVERIFY(exclusion.registeredForTesting());
+		QCOMPARE(calls.messages.count(ABM_NEW), 1);
+
+		exclusion.setEnabled(false);
+		QVERIFY(exclusion.registeredForTesting());
+		QCOMPARE(calls.messages.count(ABM_REMOVE), 1);
+
+		failRemove = false;
+		exclusion.setEnabled(true);
+		QVERIFY(exclusion.registeredForTesting());
+		QCOMPARE(calls.messages.count(ABM_REMOVE), 2);
+		QCOMPARE(calls.messages.count(ABM_NEW), 2);
+	}
+
 };
 
 int main(int argc, char** argv) {

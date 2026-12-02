@@ -244,6 +244,7 @@ void AppBarExclusion::queueReservationUpdate() {
 	this->mUpdateQueued = true;
 	QMetaObject::invokeMethod(this, [this] {
 		this->mUpdateQueued = false;
+		if (std::exchange(this->mPendingRefresh, false)) this->mAppBar.invalidatePosition();
 		this->updateReservation();
 	}, Qt::QueuedConnection);
 }
@@ -321,7 +322,7 @@ LRESULT AppBarExclusion::handleMessage(UINT message, WPARAM wparam, LPARAM lpara
 		switch (wparam) {
 		case ABN_STATECHANGE:
 		case ABN_POSCHANGED:
-			this->mAppBar.invalidatePosition();
+			this->mPendingRefresh = true;
 			this->queueReservationUpdate();
 			break;
 		case ABN_FULLSCREENAPP: this->setFullscreenActive(lparam != 0); break;
@@ -343,11 +344,11 @@ LRESULT AppBarExclusion::handleMessage(UINT message, WPARAM wparam, LPARAM lpara
 
 	switch (message) {
 	case WM_DISPLAYCHANGE:
-		this->mAppBar.invalidatePosition();
+		this->mPendingRefresh = true;
 		this->queueReservationUpdate();
 		return 0;
 	case WM_DPICHANGED:
-		this->mAppBar.invalidatePosition();
+		this->mPendingRefresh = true;
 		this->queueReservationUpdate();
 		return 0;
 	case WM_NCDESTROY: this->mHwnd = nullptr; break;

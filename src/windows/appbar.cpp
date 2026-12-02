@@ -254,7 +254,7 @@ bool WinAppBar::ensureRegistered(HWND hwnd) {
 QRect WinAppBar::reserve(HWND hwnd, UINT edge, const QRect& monitor, qint32 size) {
 	if (hwnd == nullptr || size <= 0 || !monitor.isValid()) return {};
 
-	if (this->mPositionValid && this->mRegistered && this->mHwnd == hwnd && this->mEdge == edge
+	if (this->mPositionValid && this->mRegistered && !this->mRemovePending && this->mHwnd == hwnd && this->mEdge == edge
 	    && this->mMonitor == monitor && this->mSize == size)
 	{
 		return this->mReserved;
@@ -326,6 +326,7 @@ void WinAppBar::remove() {
 	traceWorkArea(this->mHwnd, "after_remove");
 	if (!result) {
 		this->mRemovePending = true;
+		this->invalidatePosition();
 		return;
 	}
 	forgetRegistration(this->mHwnd);

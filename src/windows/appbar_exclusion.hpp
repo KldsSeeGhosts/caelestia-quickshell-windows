@@ -115,6 +115,7 @@ private:
 	bool mEnabled = true;
 	bool mFullscreenActive = false;
 	bool mUpdateQueued = false;
+	bool mPendingRefresh = false;
 	AppBarOwner mExplorerOwner;
 	HWND mHwnd = nullptr;
 	WinAppBar mAppBar;
