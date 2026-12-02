@@ -16,8 +16,6 @@
 
 namespace qs::wayland::screencopy {
 
-class CaptureRenderResources;
-
 class ScreencopyView: public QQuickItem {
 	Q_OBJECT;
 	QML_ELEMENT;
@@ -74,7 +72,6 @@ signals:
 protected:
 	QSGNode* updatePaintNode(QSGNode* oldNode, UpdatePaintNodeData* data) override;
 	void itemChange(ItemChange change, const ItemChangeData& value) override;
-	void releaseResources() override;
 
 private slots:
 	void onCaptureSourceDestroyed();
@@ -95,10 +92,7 @@ public:
 	void syncSessionForTesting() { this->syncSession(); }
 	void installHandleForTesting(qs::windows::capture::CaptureHandle* handle);
 	[[nodiscard]] bool wantsFrameForTesting() const { return this->wantFrame; }
-	[[nodiscard]] std::shared_ptr<CaptureRenderResources> renderResourcesForTesting() const {
-		return this->mRenderResources;
-	}
-	[[nodiscard]] bool renderTexturePresentForTesting() const;
+	[[nodiscard]] static int activeRenderImportCountForTesting();
 private:
 #endif
 
@@ -120,7 +114,6 @@ private:
 	std::atomic<bool> sceneUpdatePending = false;
 	qs::windows::capture::CaptureHandle* mHandle = nullptr;
 	QQuickWindow* watchedWindow = nullptr;
-	std::shared_ptr<CaptureRenderResources> mRenderResources;
 };
 
 } // namespace qs::wayland::screencopy

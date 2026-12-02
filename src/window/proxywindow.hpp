@@ -238,6 +238,8 @@ protected:
 private:
 	void polishItems();
 #ifdef _WIN32
+	void scheduleHiddenGraphicsRelease();
+	void onWindowStateChanged();
 	void releaseHiddenGraphics();
 	QTimer mReleaseTimer;
 #endif

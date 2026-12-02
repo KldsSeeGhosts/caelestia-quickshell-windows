@@ -77,7 +77,7 @@ private slots:
 		QVERIFY(view.wantsFrameForTesting());
 	}
 
-	void sharedTextureSurvivesShowAndReleasesThroughHideAndDetach() {
+	void nodeTextureSurvivesShowAndReleasesThroughHideAndDetach() {
 		CaptureDevice device;
 		if (!device.ensure()) QSKIP("No Direct3D 11 capture device is available");
 		auto first = createSharedFrame(device.d3d().get(), {32, 18}, SDR_FRAME_FORMAT);
@@ -102,10 +102,11 @@ private slots:
 		view.update();
 		window.update();
 		window.grabWindow();
-		QTRY_VERIFY_WITH_TIMEOUT(view.renderTexturePresentForTesting(), 1500);
+		QTRY_VERIFY_WITH_TIMEOUT(ScreencopyView::activeRenderImportCountForTesting() == 1, 1500);
 
 		view.setVisible(false);
-		QTRY_VERIFY_WITH_TIMEOUT(!view.renderTexturePresentForTesting(), 1500);
+		window.grabWindow();
+		QTRY_VERIFY_WITH_TIMEOUT(ScreencopyView::activeRenderImportCountForTesting() == 0, 1500);
 		QVERIFY(view.wantsFrameForTesting());
 
 		view.setVisible(true);
@@ -116,10 +117,46 @@ private slots:
 		view.update();
 		window.update();
 		window.grabWindow();
-		QTRY_VERIFY_WITH_TIMEOUT(view.renderTexturePresentForTesting(), 1500);
+		QTRY_VERIFY_WITH_TIMEOUT(ScreencopyView::activeRenderImportCountForTesting() == 1, 1500);
 
 		view.setParentItem(nullptr);
-		QTRY_VERIFY_WITH_TIMEOUT(!view.renderTexturePresentForTesting(), 1500);
+		window.grabWindow();
+		QTRY_VERIFY_WITH_TIMEOUT(ScreencopyView::activeRenderImportCountForTesting() == 0, 1500);
+		device.release();
+	}
+
+	void hostWindowHideReleaseDestroysNode() {
+		CaptureDevice device;
+		if (!device.ensure()) QSKIP("No Direct3D 11 capture device is available");
+		auto frame = createSharedFrame(device.d3d().get(), {32, 18}, SDR_FRAME_FORMAT);
+		if (!frame) QSKIP("Unable to create a shared Direct3D 11 frame");
+
+		QQuickWindow window;
+		window.resize(320, 200);
+		window.setPersistentSceneGraph(false);
+		window.setPersistentGraphics(false);
+		window.show();
+		QVERIFY(QTest::qWaitForWindowExposed(&window, 1000));
+		ScreencopyView view;
+		view.setParentItem(window.contentItem());
+		view.setSize(QSizeF(160, 90));
+		CaptureTarget target;
+		target.monitor = reinterpret_cast<HMONITOR>(0x3001);
+		CaptureOptions options;
+		options.live = false;
+		auto* handle = new CaptureHandle(target, options);
+		handle->setLatestFrameForTesting(frame, 1);
+		view.installHandleForTesting(handle);
+		QVERIFY(QMetaObject::invokeMethod(&view, "onFrameReady", Qt::DirectConnection));
+
+		view.update();
+		window.update();
+		window.grabWindow();
+		QTRY_VERIFY_WITH_TIMEOUT(ScreencopyView::activeRenderImportCountForTesting() == 1, 1500);
+
+		window.hide();
+		window.releaseResources();
+		QTRY_VERIFY_WITH_TIMEOUT(ScreencopyView::activeRenderImportCountForTesting() == 0, 1500);
 		device.release();
 	}
 };
