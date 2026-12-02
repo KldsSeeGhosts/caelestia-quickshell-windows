@@ -143,6 +143,13 @@ class WindowInterface: public Reloadable {
 	///
 	/// > [!NOTE] The surface format cannot be changed after the window is created.
 	Q_PROPERTY(QsSurfaceFormat surfaceFormat READ surfaceFormat WRITE setSurfaceFormat NOTIFY surfaceFormatChanged);
+	/// Request depth and stencil buffers for the window. Defaults to true.
+	///
+	/// Flat windows that do not use depth or stencil testing can set this to false
+	/// before window creation to avoid allocating those buffers.
+	///
+	/// > [!NOTE] This property cannot be changed after the window is created.
+	Q_PROPERTY(bool depthStencilEnabled READ depthStencilEnabled WRITE setDepthStencilEnabled NOTIFY depthStencilEnabledChanged);
 	/// If the window should receive render updates. Defaults to true.
 	///
 	/// When set to false, the window will not re-render in response to animations
@@ -240,6 +247,9 @@ public:
 	[[nodiscard]] QsSurfaceFormat surfaceFormat() const;
 	void setSurfaceFormat(QsSurfaceFormat format) const;
 
+	[[nodiscard]] bool depthStencilEnabled() const;
+	void setDepthStencilEnabled(bool enabled) const;
+
 	[[nodiscard]] bool updatesEnabled() const;
 	void setUpdatesEnabled(bool updatesEnabled) const;
 
@@ -270,6 +280,7 @@ signals:
 	void colorChanged();
 	void maskChanged();
 	void surfaceFormatChanged();
+	void depthStencilEnabledChanged();
 	void updatesEnabledChanged();
 
 protected:

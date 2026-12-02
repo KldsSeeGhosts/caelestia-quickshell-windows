@@ -349,6 +349,7 @@ qs_windows_test(EXECUTABLE video_node WIN32_DEFS WINDOWS_INCLUDE
 	SOURCES
 		${QS_WINDOWS_SRC}/video_wallpaper.hpp
 		${QS_WINDOWS_SRC}/capture.cpp
+		${QS_WINDOWS_SRC}/capture.hpp
 		${QS_WINDOWS_SRC}/capture_color.cpp
 		${QS_WINDOWS_SRC}/capture_device.cpp
 		${QS_WINDOWS_SRC}/capture_format.cpp
@@ -362,7 +363,13 @@ qs_windows_test(EXECUTABLE video_node WIN32_DEFS WINDOWS_INCLUDE
 )
 qt_generate_moc(${QS_WINDOWS_SRC}/video_wallpaper.cpp
 	${CMAKE_CURRENT_BINARY_DIR}/video_wallpaper.moc TARGET video_node_test)
-target_sources(video_node_test PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/video_wallpaper.moc)
+file(MAKE_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/video_node_moc)
+qt_generate_moc(${QS_WINDOWS_SRC}/capture.hpp
+	${CMAKE_CURRENT_BINARY_DIR}/video_node_moc/moc_capture.cpp TARGET video_node_test)
+target_sources(video_node_test PRIVATE
+	${CMAKE_CURRENT_BINARY_DIR}/video_wallpaper.moc
+	${CMAKE_CURRENT_BINARY_DIR}/video_node_moc/moc_capture.cpp
+)
 
 # The redaction helper itself: salted, per-process and opaque.
 qs_windows_test(PORTABLE redaction WIN32_DEFS WINDOWS_INCLUDE
@@ -1243,6 +1250,134 @@ set_tests_properties(clipboard_capture clipboard_writer PROPERTIES ENVIRONMENT
 	"QS_CLIPBOARD_FIXTURE_ROOT=${CMAKE_CURRENT_BINARY_DIR}/clipboard-fixture-data;QT_QPA_PLATFORM=offscreen"
 )
 
+set(QS_PERF_WINDOW_FIXTURE_SOURCES
+		panel_hidden_reembed_test_stubs.cpp
+		${QS_WINDOWS_SRC}/panel_window.cpp
+		${QS_WINDOWS_SRC}/panel_window.hpp
+		${QS_WINDOWS_SRC}/appbar.cpp
+		${QS_WINDOWS_SRC}/supervisor_bridge.cpp
+		${QS_WINDOWS_SRC}/appbar.hpp
+		${QS_WINDOWS_SRC}/blur.cpp
+		${QS_WINDOWS_SRC}/blur.hpp
+		${QS_WINDOWS_SRC}/blur_shapes.cpp
+		${QS_WINDOWS_SRC}/input_mask.cpp
+		${QS_WINDOWS_SRC}/input_mask.hpp
+		${QS_WINDOWS_SRC}/panel_animation.cpp
+		${QS_WINDOWS_SRC}/panel_animation.hpp
+		${QS_WINDOWS_SRC}/panel_effects.cpp
+		${QS_WINDOWS_SRC}/panel_effects.hpp
+		${QS_WINDOWS_SRC}/panel_pin_state.hpp
+		${QS_WINDOWS_SRC}/panel_topmost.hpp
+		${QS_WINDOWS_SRC}/layer_rules.cpp
+		${QS_WINDOWS_SRC}/fullscreen_occluders.cpp
+		${QS_WINDOWS_SRC}/screen_identity.cpp
+		${QS_WINDOWS_SRC}/screen_identity.hpp
+		${QS_WINDOWS_SRC}/startup.cpp
+		${QS_WINDOWS_SRC}/system_surface.cpp
+		${QS_WINDOWS_SRC}/system_surface.hpp
+		${QS_WINDOWS_SRC}/transition_trace.cpp
+		${QS_WINDOWS_SRC}/virtual_desktops.cpp
+		${QS_WINDOWS_SRC}/virtual_desktops.hpp
+		${QS_WINDOWS_SRC}/window_tracker.cpp
+		${QS_WINDOWS_SRC}/window_action_refusal.cpp
+		${QS_WINDOWS_SRC}/window_tracker.hpp
+		${QS_WINDOWS_SRC}/window_selectors.cpp
+		${QS_WINDOWS_SRC}/window_selectors.hpp
+		${QS_WINDOWS_SRC}/native_desktop_accessor.cpp
+		${QS_WINDOWS_SRC}/native_desktop_accessor.hpp
+		${QS_WINDOWS_SRC}/accessor_state.hpp
+		${QS_WINDOWS_SRC}/services/message_window.cpp
+		${QS_WINDOWS_SRC}/services/message_window.hpp
+		${QS_WINDOWS_SRC}/desktop_host.cpp
+		${QS_WINDOWS_SRC}/desktop_host.hpp
+		${QS_WINDOWS_SRC}/activation_policy.cpp
+		${QS_WINDOWS_SRC}/util.cpp
+		${QS_WINDOWS_SRC}/../core/reload.hpp
+		${QS_WINDOWS_SRC}/../core/qmlscreen.cpp
+		${QS_WINDOWS_SRC}/../core/qmlscreen.hpp
+		${QS_WINDOWS_SRC}/../core/region.cpp
+		${QS_WINDOWS_SRC}/../core/types.cpp
+		${QS_WINDOWS_SRC}/../core/redact.cpp
+		${QS_WINDOWS_SRC}/../window/proxywindow.cpp
+		${QS_WINDOWS_SRC}/../window/proxywindow.hpp
+		${QS_WINDOWS_SRC}/../window/windowinterface.cpp
+		${QS_WINDOWS_SRC}/../window/windowinterface.hpp
+		${QS_WINDOWS_SRC}/../window/panelinterface.cpp
+		${QS_WINDOWS_SRC}/../window/panelinterface.hpp
+)
+set(QS_PERF_WINDOW_FIXTURE_INCLUDES ${QS_WINDOWS_SRC}/.. ${QS_WINDOWS_SRC}/../core ${QS_WINDOWS_SRC}/../window)
+set(QS_PERF_WINDOW_FIXTURE_LIBRARIES
+		Qt6::Gui Qt6::GuiPrivate Qt6::Qml Qt6::Quick Qt6::QuickPrivate Qt6::Test user32 advapi32 dwmapi
+		ole32 oleaut32 shell32 shlwapi gdi32 windowsapp runtimeobject CoreMessaging
+)
+
+qs_windows_test(EXECUTABLE appbar_exclusion WIN32_DEFS WINDOWS_INCLUDE
+	SOURCES ${QS_PERF_WINDOW_FIXTURE_SOURCES} ${QS_WINDOWS_SRC}/appbar_exclusion.cpp ${QS_WINDOWS_SRC}/appbar_exclusion.hpp
+	DEFINITIONS QS_TEST
+	INCLUDES ${QS_PERF_WINDOW_FIXTURE_INCLUDES}
+	LIBRARIES ${QS_PERF_WINDOW_FIXTURE_LIBRARIES}
+	ENVIRONMENT QT_QPA_PLATFORM=offscreen
+)
+
+qs_windows_test(EXECUTABLE depth_stencil_format WIN32_DEFS WINDOWS_INCLUDE
+	SOURCES ${QS_PERF_WINDOW_FIXTURE_SOURCES}
+	DEFINITIONS QS_TEST
+	INCLUDES ${QS_PERF_WINDOW_FIXTURE_INCLUDES}
+	LIBRARIES ${QS_PERF_WINDOW_FIXTURE_LIBRARIES}
+	ENVIRONMENT QT_QPA_PLATFORM=offscreen
+)
+
+qs_windows_test(EXECUTABLE screencopy_hidden_release WIN32_DEFS WINDOWS_INCLUDE
+	SOURCES
+		${QS_PERF_WINDOW_FIXTURE_SOURCES}
+		${QS_WINDOWS_SRC}/capture.cpp
+		${QS_WINDOWS_SRC}/capture.hpp
+		${QS_WINDOWS_SRC}/capture_color.cpp
+		${QS_WINDOWS_SRC}/capture_device.cpp
+		${QS_WINDOWS_SRC}/capture_format.cpp
+		${QS_WINDOWS_SRC}/capture_texture.cpp
+		${QS_WINDOWS_SRC}/wayland/screencopy_view.cpp
+		${QS_WINDOWS_SRC}/wayland/screencopy_view.hpp
+		${QS_WINDOWS_SRC}/wayland/toplevel.cpp
+		${QS_WINDOWS_SRC}/wayland/toplevel.hpp
+		${QS_WINDOWS_SRC}/../core/model.cpp
+	DEFINITIONS QS_TEST
+	INCLUDES ${QS_PERF_WINDOW_FIXTURE_INCLUDES} ${CMAKE_CURRENT_BINARY_DIR}/screencopy_moc
+	LIBRARIES ${QS_PERF_WINDOW_FIXTURE_LIBRARIES} d3d11 dxgi mfplat mf mfuuid
+	ENVIRONMENT QT_QPA_PLATFORM=offscreen
+)
+file(MAKE_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/screencopy_moc)
+qt_generate_moc(${QS_WINDOWS_SRC}/capture.cpp
+	${CMAKE_CURRENT_BINARY_DIR}/screencopy_moc/capture.moc TARGET screencopy_hidden_release_test)
+qt_generate_moc(${QS_WINDOWS_SRC}/capture.hpp
+	${CMAKE_CURRENT_BINARY_DIR}/screencopy_moc/moc_capture.cpp TARGET screencopy_hidden_release_test)
+target_sources(screencopy_hidden_release_test PRIVATE
+	${CMAKE_CURRENT_BINARY_DIR}/screencopy_moc/capture.moc
+	${CMAKE_CURRENT_BINARY_DIR}/screencopy_moc/moc_capture.cpp
+)
+
+qs_windows_test(EXECUTABLE capture_idle_release WIN32_DEFS WINDOWS_INCLUDE
+	SOURCES
+		${QS_WINDOWS_SRC}/capture_device.cpp
+		${QS_WINDOWS_SRC}/capture_format.cpp
+		${QS_WINDOWS_SRC}/capture_texture.cpp
+		${QS_WINDOWS_SRC}/capture_color.cpp
+		${QS_WINDOWS_SRC}/../core/redact.cpp
+	DEFINITIONS QS_TEST
+	INCLUDES ${QS_WINDOWS_SRC} ${CMAKE_CURRENT_BINARY_DIR}/capture_idle_moc
+	LIBRARIES Qt6::Gui Qt6::Qml Qt6::Quick Qt6::Test d3d11 windowsapp ole32 dxgi user32 runtimeobject
+	ENVIRONMENT QT_QPA_PLATFORM=offscreen
+)
+file(MAKE_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/capture_idle_moc)
+qt_generate_moc(${QS_WINDOWS_SRC}/capture.cpp
+	${CMAKE_CURRENT_BINARY_DIR}/capture_idle_moc/capture.moc TARGET capture_idle_release_test)
+qt_generate_moc(${QS_WINDOWS_SRC}/capture.hpp
+	${CMAKE_CURRENT_BINARY_DIR}/capture_idle_moc/moc_capture.cpp TARGET capture_idle_release_test)
+target_sources(capture_idle_release_test PRIVATE
+	${CMAKE_CURRENT_BINARY_DIR}/capture_idle_moc/capture.moc
+	${CMAKE_CURRENT_BINARY_DIR}/capture_idle_moc/moc_capture.cpp
+)
+
 # Runtime tiers. Every registered fixture belongs to exactly one tier, and
 # configuration fails on an unclassified or doubly classified fixture.
 #   portable: fakes and offscreen Qt only; required in hosted CI.
@@ -1269,21 +1404,21 @@ set(QS_TESTS_PORTABLE
 	network_wifi_route runtime_paths lazyloader app_actions dispatch_refusal hyprland_qml
 	fullscreen_ownership display_transaction clipboard_capture clipboard_writer capture_dimensions
 	erm625_native_desktop_facade network_wifi_identity capture_affinity window_stack
-	fileview_transaction desktop_embedding elevated_helper
+	fileview_transaction desktop_embedding elevated_helper depth_stencil_format
 )
 set(QS_TESTS_NATIVE
-	appbar_call tray_hook tray_host tray_notify keyboard_layout native_lifetime
+	appbar_call appbar_exclusion tray_hook tray_host tray_notify keyboard_layout native_lifetime
 	notification_mirror_consent desktop_underlay capture_native daemon_handshake elevated_helper_pipe
 )
 # Additional hosted selection, not a replacement runtime tier. These fixtures
 # supply their own windows/services and need neither Explorer nor D3D hardware.
 # capture_native requires DWM composition for display-affinity round trips.
 set(QS_TESTS_HOSTED_NATIVE
-	appbar_call tray_hook tray_host tray_notify keyboard_layout native_lifetime
+	appbar_call appbar_exclusion tray_hook tray_host tray_notify keyboard_layout native_lifetime
 	notification_mirror_consent desktop_underlay daemon_handshake
 )
 set(QS_TESTS_DESKTOP system_surface desktop_zorder panel_hidden_reembed)
-set(QS_TESTS_GPU capture_format capture_device capture_color video_node)
+set(QS_TESTS_GPU capture_format capture_device capture_color video_node capture_idle_release screencopy_hidden_release)
 set(QS_TESTS_MACHINE mpris_app_identity)
 
 get_property(QS_REGISTERED_TESTS DIRECTORY PROPERTY TESTS)

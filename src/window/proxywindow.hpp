@@ -60,6 +60,7 @@ class ProxyWindowBase: public Reloadable {
 	Q_PROPERTY(QObject* windowTransform READ windowTransform NOTIFY windowTransformChanged);
 	Q_PROPERTY(bool backingWindowVisible READ isVisibleDirect NOTIFY backerVisibilityChanged);
 	Q_PROPERTY(QsSurfaceFormat surfaceFormat READ surfaceFormat WRITE setSurfaceFormat NOTIFY surfaceFormatChanged);
+	Q_PROPERTY(bool depthStencilEnabled READ depthStencilEnabled WRITE setDepthStencilEnabled NOTIFY depthStencilEnabledChanged);
 	Q_PROPERTY(bool updatesEnabled READ updatesEnabled WRITE setUpdatesEnabled NOTIFY updatesEnabledChanged);
 	Q_PROPERTY(QQmlListProperty<QObject> data READ data);
 	// clang-format on
@@ -146,6 +147,9 @@ public:
 	[[nodiscard]] QsSurfaceFormat surfaceFormat() const { return this->qsSurfaceFormat; }
 	void setSurfaceFormat(QsSurfaceFormat format);
 
+	[[nodiscard]] bool depthStencilEnabled() const { return this->mDepthStencilEnabled; }
+	void setDepthStencilEnabled(bool enabled);
+
 	[[nodiscard]] bool updatesEnabled() const;
 	void setUpdatesEnabled(bool updatesEnabled);
 
@@ -172,6 +176,7 @@ signals:
 	void colorChanged();
 	void maskChanged();
 	void surfaceFormatChanged();
+	void depthStencilEnabledChanged();
 	void updatesEnabledChanged();
 	void polished();
 
@@ -204,6 +209,7 @@ protected:
 	bool reloadComplete = false;
 	bool ranLints = false;
 	bool mUpdatesEnabled = true;
+	bool mDepthStencilEnabled = true;
 	bool quietVisibilityChange = false;
 	QsSurfaceFormat qsSurfaceFormat;
 	QSurfaceFormat mSurfaceFormat;

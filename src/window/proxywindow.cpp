@@ -128,6 +128,11 @@ void ProxyWindowBase::ensureQWindow() {
 		if (useStencil && format.stencilBufferSize() == -1) format.setStencilBufferSize(8);
 		else if (!useStencil) format.setStencilBufferSize(0);
 
+		if (!this->mDepthStencilEnabled) {
+			format.setDepthBufferSize(0);
+			format.setStencilBufferSize(0);
+		}
+
 		auto opaque = this->qsSurfaceFormat.opaqueModified ? this->qsSurfaceFormat.opaque
 		                                                   : this->mColor.alpha() >= 255;
 
@@ -515,6 +520,17 @@ void ProxyWindowBase::setSurfaceFormat(QsSurfaceFormat format) {
 
 	this->qsSurfaceFormat = format;
 	emit this->surfaceFormatChanged();
+}
+
+void ProxyWindowBase::setDepthStencilEnabled(bool enabled) {
+	if (enabled == this->mDepthStencilEnabled) return;
+	if (this->window != nullptr) {
+		qmlWarning(this) << "Cannot change depthStencilEnabled after the window is created.";
+		return;
+	}
+
+	this->mDepthStencilEnabled = enabled;
+	emit this->depthStencilEnabledChanged();
 }
 
 bool ProxyWindowBase::updatesEnabled() const { return this->mUpdatesEnabled; }

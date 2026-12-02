@@ -42,6 +42,9 @@ std::wstring registeredName(HWND hwnd) {
 }
 
 void rememberRegistration(HWND hwnd) {
+#ifdef QS_TEST
+	if (WinAppBar::boundedMessageHookForTesting()) return;
+#endif
 	DWORD pid = GetCurrentProcessId();
 	RegSetKeyValueW(
 	    HKEY_CURRENT_USER,
@@ -54,7 +57,17 @@ void rememberRegistration(HWND hwnd) {
 }
 
 void forgetRegistration(HWND hwnd) {
+#ifdef QS_TEST
+	if (WinAppBar::boundedMessageHookForTesting()) return;
+#endif
 	RegDeleteKeyValueW(HKEY_CURRENT_USER, REGISTERED_KEY, registeredName(hwnd).c_str());
+}
+
+std::optional<UINT_PTR> boundedAppBarMessageWithTestHook(DWORD message, APPBARDATA& data) {
+#ifdef QS_TEST
+	if (const auto& hook = WinAppBar::boundedMessageHookForTesting()) return hook(message, data);
+#endif
+	return boundedAppBarMessage(message, data);
 }
 
 void traceWorkArea(HWND hwnd, const char* phase) {
@@ -102,7 +115,7 @@ void WinAppBar::removeStale() {
 			if (owner == pid) continue;
 		} else if (hwnd != nullptr) {
 			auto data = appBarData(hwnd);
-			if (!boundedAppBarMessage(ABM_REMOVE, data)) continue;
+			if (!boundedAppBarMessageWithTestHook(ABM_REMOVE, data)) continue;
 			removed++;
 		}
 
@@ -125,6 +138,23 @@ UINT WinAppBar::taskbarCreatedMessage() {
 	static const UINT message = RegisterWindowMessageW(L"TaskbarCreated"); // NOLINT
 	return message;
 }
+
+#ifdef QS_TEST
+namespace {
+WinAppBar::BoundedMessageHook& boundedMessageHookStorage() {
+	static WinAppBar::BoundedMessageHook hook;
+	return hook;
+}
+} // namespace
+
+void WinAppBar::setBoundedMessageHookForTesting(BoundedMessageHook hook) {
+	boundedMessageHookStorage() = std::move(hook);
+}
+
+const WinAppBar::BoundedMessageHook& WinAppBar::boundedMessageHookForTesting() {
+	return boundedMessageHookStorage();
+}
+#endif
 
 bool WinAppBar::windowCoversMonitor(HWND hwnd) {
 	if (hwnd == nullptr || !IsWindowVisible(hwnd) || isOwnProcessWindow(hwnd)) return false;
@@ -163,7 +193,11 @@ bool WinAppBar::ensureRegistered(HWND hwnd) {
 	static auto staleRemoved = false;
 	if (!staleRemoved) {
 		staleRemoved = true;
+#ifdef QS_TEST
+		if (!WinAppBar::boundedMessageHookForTesting()) WinAppBar::removeStale();
+#else
 		WinAppBar::removeStale();
+#endif
 	}
 
 	auto data = appBarData(hwnd);
@@ -173,16 +207,16 @@ bool WinAppBar::ensureRegistered(HWND hwnd) {
 	rememberRegistration(hwnd);
 	auto* supervisor = SupervisorBridge::instance();
 	supervisor->reportAppBar(u"register", hwnd, 0, data.rc);
-	auto registered = boundedAppBarMessage(ABM_NEW, data);
+	auto registered = boundedAppBarMessageWithTestHook(ABM_NEW, data);
 	if (!registered) {
 		forgetRegistration(hwnd);
 		supervisor->reportAppBar(u"remove", hwnd, 0, data.rc);
 		return false;
 	}
 	if (!*registered) {
-		boundedAppBarMessage(ABM_REMOVE, data);
+		boundedAppBarMessageWithTestHook(ABM_REMOVE, data);
 		data = appBarData(hwnd);
-		if (!boundedAppBarMessage(ABM_NEW, data).value_or(0)) {
+		if (!boundedAppBarMessageWithTestHook(ABM_NEW, data).value_or(0)) {
 			forgetRegistration(hwnd);
 			supervisor->reportAppBar(u"remove", hwnd, 0, data.rc);
 			QS_TRANSITION_TRACE("appbar_register", {{"window", transition_trace::handle(reinterpret_cast<quintptr>(hwnd))}, {"success", false}});
@@ -228,14 +262,14 @@ QRect WinAppBar::reserve(HWND hwnd, UINT edge, const QRect& monitor, qint32 size
 	};
 
 	applySize();
-	if (!boundedAppBarMessage(ABM_QUERYPOS, data)) return {};
+	if (!boundedAppBarMessageWithTestHook(ABM_QUERYPOS, data)) return {};
 	applySize();
 
 	auto granted = toQRect(data.rc);
 
 	if (this->mEdge != edge || this->mReserved != granted) {
 		traceWorkArea(hwnd, "before_position");
-		auto result = boundedAppBarMessage(ABM_SETPOS, data);
+		auto result = boundedAppBarMessageWithTestHook(ABM_SETPOS, data);
 		if (!result) return {};
 		QS_TRANSITION_TRACE("appbar_position", {{"window", transition_trace::handle(reinterpret_cast<quintptr>(hwnd))},
 		    {"edge", static_cast<int>(edge)}, {"rect", transition_trace::rect(toQRect(data.rc))}, {"success", *result != 0}});
@@ -264,7 +298,7 @@ void WinAppBar::remove() {
 	data.uEdge = this->mEdge;
 	data.rc = toRECT(this->mReserved);
 	traceWorkArea(this->mHwnd, "before_remove");
-	auto result = boundedAppBarMessage(ABM_REMOVE, data);
+	auto result = boundedAppBarMessageWithTestHook(ABM_REMOVE, data);
 	QS_TRANSITION_TRACE("appbar_remove", {{"window", transition_trace::handle(reinterpret_cast<quintptr>(this->mHwnd))}, {"success", result.value_or(0) != 0}});
 	traceWorkArea(this->mHwnd, "after_remove");
 	if (result) {

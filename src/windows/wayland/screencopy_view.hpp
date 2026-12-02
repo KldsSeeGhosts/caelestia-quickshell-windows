@@ -1,5 +1,6 @@
 #pragma once
 #include <atomic>
+#include <memory>
 
 #include <qobject.h>
 #include <qproperty.h>
@@ -14,6 +15,8 @@
 #include "toplevel.hpp"
 
 namespace qs::wayland::screencopy {
+
+class CaptureRenderResources;
 
 class ScreencopyView: public QQuickItem {
 	Q_OBJECT;
@@ -71,6 +74,7 @@ signals:
 protected:
 	QSGNode* updatePaintNode(QSGNode* oldNode, UpdatePaintNodeData* data) override;
 	void itemChange(ItemChange change, const ItemChangeData& value) override;
+	void releaseResources() override;
 
 private slots:
 	void onCaptureSourceDestroyed();
@@ -84,6 +88,18 @@ private:
 	void updateImplicitSize();
 	void watchWindow(QQuickWindow* window);
 	void queueSceneUpdate();
+	void releaseHiddenCapture();
+
+#ifdef QS_TEST
+public:
+	void syncSessionForTesting() { this->syncSession(); }
+	void installHandleForTesting(qs::windows::capture::CaptureHandle* handle);
+	[[nodiscard]] bool wantsFrameForTesting() const { return this->wantFrame; }
+	[[nodiscard]] std::shared_ptr<CaptureRenderResources> renderResourcesForTesting() const {
+		return this->mRenderResources;
+	}
+private:
+#endif
 
 	// clang-format off
 	Q_OBJECT_BINDABLE_PROPERTY(ScreencopyView, bool, bHasContent, &ScreencopyView::hasContentChanged);
@@ -103,6 +119,7 @@ private:
 	std::atomic<bool> sceneUpdatePending = false;
 	qs::windows::capture::CaptureHandle* mHandle = nullptr;
 	QQuickWindow* watchedWindow = nullptr;
+	std::shared_ptr<CaptureRenderResources> mRenderResources;
 };
 
 } // namespace qs::wayland::screencopy

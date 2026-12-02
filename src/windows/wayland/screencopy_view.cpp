@@ -12,6 +12,7 @@
 #include <qnamespace.h>
 #include <qobject.h>
 #include <qqmlinfo.h>
+#include <qrunnable.h>
 #include <qquickitem.h>
 #include <qquickwindow.h>
 #include <qsgrendererinterface.h>
@@ -36,29 +37,80 @@ Q_LOGGING_CATEGORY(logScreencopy, "quickshell.windows.screencopy", QtWarningMsg)
 
 constexpr int LIVE_FPS = 30;
 
+} // namespace
+
+class CaptureRenderResources {
+public:
+	CaptureRenderResources() = default;
+	~CaptureRenderResources() { this->release(); }
+	Q_DISABLE_COPY_MOVE(CaptureRenderResources);
+
+	void attachNode(QSGSimpleTextureNode* node) { this->node = node; }
+	void detachNode(QSGSimpleTextureNode* node) {
+		if (this->node == node) this->node = nullptr;
+	}
+
+	void release() {
+		if (this->node != nullptr) this->node->setTexture(nullptr);
+		this->imported.release();
+		if (this->texture != nullptr) {
+			this->texture->Release();
+			this->texture = nullptr;
+		}
+		this->reader.close();
+		this->size = QSize();
+		this->format = DXGI_FORMAT_UNKNOWN;
+		this->serial = 0;
+	}
+
+	[[nodiscard]] quint64 beginRelease() { return ++this->releaseGeneration; }
+	void retain() { ++this->releaseGeneration; }
+	[[nodiscard]] bool releaseApplies(quint64 generation) const {
+		return this->releaseGeneration == generation;
+	}
+
+	SharedFrameReader reader;
+	CaptureTexture imported;
+	ID3D11Texture2D* texture = nullptr;
+	QSize size;
+	DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+	quint64 serial = 0;
+	bool warnedApi = false;
+
+private:
+	QSGSimpleTextureNode* node = nullptr;
+	std::atomic<quint64> releaseGeneration = 0;
+};
+
+namespace {
+
 class CaptureNode: public QSGSimpleTextureNode {
 public:
-	explicit CaptureNode(QQuickWindow* window): window(window) {
+	CaptureNode(QQuickWindow* window, std::shared_ptr<CaptureRenderResources> resources)
+	    : window(window)
+	    , resources(std::move(resources)) {
 		this->setFiltering(QSGTexture::Linear);
 		this->setOwnsTexture(false);
+		this->resources->attachNode(this);
 	}
 
 	~CaptureNode() override {
-		this->imported.release();
-		if (this->texture != nullptr) this->texture->Release();
+		this->resources->detachNode(this);
+		this->resources->release();
 	}
 
 	Q_DISABLE_COPY_MOVE(CaptureNode);
 
-	[[nodiscard]] bool hasTexture() const { return this->imported.hasTexture(); }
+	[[nodiscard]] bool hasTexture() const { return this->resources->imported.hasTexture(); }
 
 	bool sync(const std::shared_ptr<SharedFrame>& frame, quint64 serial) {
 		if (!frame) return true;
 
+		auto& res = *this->resources;
 		auto* ri = this->window->rendererInterface();
 		if (ri->graphicsApi() != QSGRendererInterface::Direct3D11) {
-			if (!this->warnedApi) {
-				this->warnedApi = true;
+			if (!res.warnedApi) {
+				res.warnedApi = true;
 				qCWarning(logScreencopy) << "ScreencopyView needs the Direct3D 11 scene graph backend; got"
 				                         << ri->graphicsApi();
 			}
@@ -71,13 +123,13 @@ public:
 		);
 		if (device == nullptr || context == nullptr) return true;
 
-		if (frame != this->reader.frame()) {
-			if (!this->reader.open(device, frame)) return true;
+		if (frame != res.reader.frame()) {
+			if (!res.reader.open(device, frame)) return true;
 
-			if (this->texture == nullptr || this->size != frame->size || this->format != frame->format) {
-				this->imported.release();
-				if (this->texture != nullptr) this->texture->Release();
-				this->texture = nullptr;
+			if (res.texture == nullptr || res.size != frame->size || res.format != frame->format) {
+				res.imported.release();
+				if (res.texture != nullptr) res.texture->Release();
+				res.texture = nullptr;
 
 				D3D11_TEXTURE2D_DESC desc {};
 				desc.Width = static_cast<UINT>(frame->size.width());
@@ -89,50 +141,60 @@ public:
 				desc.Usage = D3D11_USAGE_DEFAULT;
 				desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
 
-				auto hr = device->CreateTexture2D(&desc, nullptr, &this->texture);
+				auto hr = device->CreateTexture2D(&desc, nullptr, &res.texture);
 				if (FAILED(hr)) {
 					qCWarning(logScreencopy) << "CreateTexture2D on the scene graph device failed:" << Qt::hex << hr;
 					return true;
 				}
 
-				if (!this->imported.create(this->window->rhi(), this->texture, frame->size, frame->format)) {
+				if (!res.imported.create(this->window->rhi(), res.texture, frame->size, frame->format)) {
 					qCWarning(logScreencopy) << "Importing the capture texture failed for" << Qt::hex
 					                         << static_cast<quint32>(frame->format);
-					this->texture->Release();
-					this->texture = nullptr;
+					res.texture->Release();
+					res.texture = nullptr;
 					return true;
 				}
 
-				this->size = frame->size;
-				this->format = frame->format;
-				this->setTexture(this->imported.texture());
+				res.size = frame->size;
+				res.format = frame->format;
+				this->setTexture(res.imported.texture());
 			}
 
-			this->serial = 0;
+			res.serial = 0;
 		}
 
-		if (serial == this->serial || this->texture == nullptr) return true;
-		if (!this->reader.copyTo(context, this->texture)) return false;
+		if (serial == res.serial || res.texture == nullptr) return true;
+		if (!res.reader.copyTo(context, res.texture)) return false;
 
-		this->serial = serial;
+		res.serial = serial;
 		this->markDirty(QSGNode::DirtyMaterial);
 		return true;
 	}
 
 private:
 	QQuickWindow* window;
-	SharedFrameReader reader;
-	CaptureTexture imported;
-	ID3D11Texture2D* texture = nullptr;
-	QSize size;
-	DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
-	quint64 serial = 0;
-	bool warnedApi = false;
+	std::shared_ptr<CaptureRenderResources> resources;
+};
+
+class ReleaseRenderResourcesJob: public QRunnable {
+public:
+	ReleaseRenderResourcesJob(std::shared_ptr<CaptureRenderResources> resources, quint64 generation)
+	    : resources(std::move(resources))
+	    , generation(generation) {}
+
+	void run() override {
+		if (this->resources->releaseApplies(this->generation)) this->resources->release();
+	}
+
+private:
+	std::shared_ptr<CaptureRenderResources> resources;
+	quint64 generation;
 };
 
 } // namespace
 
 ScreencopyView::ScreencopyView(QQuickItem* parent): QQuickItem(parent) {
+	this->mRenderResources = std::make_shared<CaptureRenderResources>();
 	this->bImplicitSize.setBinding([this] {
 		auto constraint = this->bConstraintSize.value();
 		auto size = this->bSourceSize.value().toSizeF();
@@ -279,6 +341,41 @@ void ScreencopyView::destroyContext(bool update) {
 	if (hadContext && update) this->update();
 }
 
+void ScreencopyView::releaseHiddenCapture() {
+	if (!this->mHandle) return;
+
+	const auto hadFrame = this->mHasFrame || this->mHandle->latestFrame() != nullptr;
+	this->mHandle->releaseLatestFrame();
+	if (!hadFrame) return;
+
+	this->mHasFrame = false;
+	this->bHasContent = false;
+	this->setFlag(QQuickItem::ItemHasContents, false);
+	if (!this->mLive) this->wantFrame = true;
+
+	auto resources = this->mRenderResources;
+	const auto generation = resources->beginRelease();
+	if (auto* window = this->window()) {
+		window->scheduleRenderJob(
+		    new ReleaseRenderResourcesJob(resources, generation),
+		    QQuickWindow::BeforeSynchronizingStage
+		);
+	}
+}
+
+#ifdef QS_TEST
+void ScreencopyView::installHandleForTesting(qs::windows::capture::CaptureHandle* handle) {
+	this->mHandle = handle;
+	if (handle != nullptr && handle->parent() == nullptr) handle->setParent(this);
+	this->completed = true;
+}
+#endif
+
+void ScreencopyView::releaseResources() {
+	if (this->mRenderResources) this->mRenderResources->release();
+	QQuickItem::releaseResources();
+}
+
 void ScreencopyView::captureFrame() {
 	if (!this->mHandle) {
 		qmlWarning(this) << "Cannot capture frame, as no recording context is ready.";
@@ -300,6 +397,9 @@ void ScreencopyView::syncSession() {
 
 	if (active) this->mHandle->start();
 	else this->mHandle->stop();
+
+	if (!shown || minimized) this->releaseHiddenCapture();
+	else this->mRenderResources->retain();
 
 	this->bHasContent = this->mHasFrame && !minimized;
 }
@@ -372,7 +472,7 @@ QSGNode* ScreencopyView::updatePaintNode(QSGNode* oldNode, UpdatePaintNodeData* 
 	}
 
 	auto* node = static_cast<CaptureNode*>(oldNode); // NOLINT
-	if (!node) node = new CaptureNode(this->window());
+	if (!node) node = new CaptureNode(this->window(), this->mRenderResources);
 
 	quint64 serial = 0;
 	auto frame = this->mHandle->latestFrame(&serial);

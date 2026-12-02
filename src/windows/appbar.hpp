@@ -1,6 +1,10 @@
 #pragma once
 
+#include <functional>
+#include <optional>
+
 #include <qt_windows.h>
+#include <shellapi.h>
 
 #include <qrect.h>
 #include <qtclasshelpermacros.h>
@@ -39,6 +43,12 @@ public:
 
 	void notifyActivate();
 	void notifyWindowPosChanged();
+
+#ifdef QS_TEST
+	using BoundedMessageHook = std::function<std::optional<UINT_PTR>(DWORD, APPBARDATA&)>;
+	static void setBoundedMessageHookForTesting(BoundedMessageHook hook);
+	[[nodiscard]] static const BoundedMessageHook& boundedMessageHookForTesting();
+#endif
 
 private:
 	bool ensureRegistered(HWND hwnd);

@@ -8,6 +8,7 @@ qt_add_library(quickshell-windows STATIC
 	fullscreen_occluders.cpp
 	startup.cpp
 	appbar.cpp
+	appbar_exclusion.cpp
 	supervisor_bridge.cpp
 	supervisor_bridge.hpp
 	supervisor_protocol.hpp
