@@ -80,45 +80,44 @@ public:
 
 		if (frame != this->reader.frame()) {
 			if (!this->reader.open(device, frame)) return true;
+			this->serial = 0;
+		}
 
-			if (this->texture == nullptr || this->size != frame->size || this->format != frame->format) {
-				D3D11_TEXTURE2D_DESC desc {};
-				desc.Width = static_cast<UINT>(frame->size.width());
-				desc.Height = static_cast<UINT>(frame->size.height());
-				desc.MipLevels = 1;
-				desc.ArraySize = 1;
-				desc.Format = frame->format;
-				desc.SampleDesc.Count = 1;
-				desc.Usage = D3D11_USAGE_DEFAULT;
-				desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+		if (this->texture == nullptr || this->size != frame->size || this->format != frame->format) {
+			D3D11_TEXTURE2D_DESC desc {};
+			desc.Width = static_cast<UINT>(frame->size.width());
+			desc.Height = static_cast<UINT>(frame->size.height());
+			desc.MipLevels = 1;
+			desc.ArraySize = 1;
+			desc.Format = frame->format;
+			desc.SampleDesc.Count = 1;
+			desc.Usage = D3D11_USAGE_DEFAULT;
+			desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
 
-				ID3D11Texture2D* texture = nullptr;
-				auto hr = device->CreateTexture2D(&desc, nullptr, &texture);
-				if (FAILED(hr)) {
-					qCWarning(logScreencopy) << "CreateTexture2D on the scene graph device failed:" << Qt::hex << hr;
-					return true;
-				}
-
-				if (!this->imported.create(this->window->rhi(), texture, frame->size, frame->format)) {
-					qCWarning(logScreencopy) << "Importing the capture texture failed for" << Qt::hex
-					                         << static_cast<quint32>(frame->format);
-					texture->Release();
-					return true;
-				}
-
-				if (!this->importCounted) {
-					this->importCounted = true;
-					activeCaptureImports.fetch_add(1, std::memory_order_relaxed);
-				}
-
-				if (this->texture != nullptr) this->texture->Release();
-				this->texture = texture;
-				this->size = frame->size;
-				this->format = frame->format;
-				this->setTexture(this->imported.texture());
+			ID3D11Texture2D* texture = nullptr;
+			auto hr = device->CreateTexture2D(&desc, nullptr, &texture);
+			if (FAILED(hr)) {
+				qCWarning(logScreencopy) << "CreateTexture2D on the scene graph device failed:" << Qt::hex << hr;
+				return true;
 			}
 
-			this->serial = 0;
+			if (!this->imported.create(this->window->rhi(), texture, frame->size, frame->format)) {
+				qCWarning(logScreencopy) << "Importing the capture texture failed for" << Qt::hex
+				                         << static_cast<quint32>(frame->format);
+				texture->Release();
+				return true;
+			}
+
+			if (!this->importCounted) {
+				this->importCounted = true;
+				activeCaptureImports.fetch_add(1, std::memory_order_relaxed);
+			}
+
+			if (this->texture != nullptr) this->texture->Release();
+			this->texture = texture;
+			this->size = frame->size;
+			this->format = frame->format;
+			this->setTexture(this->imported.texture());
 		}
 
 		if (serial == this->serial || this->texture == nullptr) return true;

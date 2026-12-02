@@ -6,7 +6,9 @@
 #include <QtQuick/QQuickRenderControl>
 #include <QtQuick/QQuickWindow>
 #include <QtQuick/QSGRendererInterface>
+#include <QtQuick/QSGSimpleTextureNode>
 #include <QtTest>
+#include <rhi/qrhi.h>
 
 #include "../capture.hpp"
 #include "../capture_device.hpp"
@@ -20,8 +22,13 @@ namespace {
 struct QuickRenderHarness {
 	QuickRenderHarness(): window(&this->control) {
 		this->window.resize(320, 200);
+		this->initialized = this->control.initialize();
 		this->window.setVisible(true);
-		this->control.initialize();
+	}
+
+	[[nodiscard]] bool hasD3d11() const {
+		return this->initialized && this->control.rhi() != nullptr
+		    && this->control.rhi()->backend() == QRhi::D3D11;
 	}
 
 	void render() {
@@ -31,8 +38,27 @@ struct QuickRenderHarness {
 		this->control.endFrame();
 	}
 
+	bool initialized = false;
 	QQuickRenderControl control;
 	QQuickWindow window;
+};
+
+class ProbeScreencopyView: public ScreencopyView {
+public:
+	using ScreencopyView::ScreencopyView;
+
+	QSGTexture* texture = nullptr;
+	QSize textureSize;
+
+protected:
+	QSGNode* updatePaintNode(QSGNode* oldNode, UpdatePaintNodeData* data) override {
+		auto* node = ScreencopyView::updatePaintNode(oldNode, data);
+		auto* textureNode = static_cast<QSGSimpleTextureNode*>(node);
+		auto* texture = textureNode == nullptr ? nullptr : textureNode->texture();
+		this->texture = texture;
+		this->textureSize = texture == nullptr ? QSize() : texture->textureSize();
+		return node;
+	}
 };
 } // namespace
 
@@ -123,6 +149,50 @@ private slots:
 		window.grabWindow();
 		QTRY_VERIFY_WITH_TIMEOUT(ScreencopyView::activeRenderImportCountForTesting() == 0, 1500);
 		device.release();
+	}
+
+	void failedReplacementRetriesOnNextSyncOfSameFrame() {
+		CaptureDevice device;
+		if (!device.ensure()) QSKIP("No Direct3D 11 capture device is available");
+		auto first = createSharedFrame(device.d3d().get(), {32, 18}, SDR_FRAME_FORMAT);
+		auto second = createSharedFrame(device.d3d().get(), {64, 36}, SDR_FRAME_FORMAT);
+		if (!first || !second) QSKIP("Unable to create shared Direct3D 11 frames");
+
+		QuickRenderHarness harness;
+		if (!harness.hasD3d11()) QSKIP("No Direct3D 11 scene graph is available");
+
+		ProbeScreencopyView view;
+		view.setParentItem(harness.window.contentItem());
+		view.setSize(QSizeF(160, 90));
+		CaptureTarget target;
+		target.monitor = reinterpret_cast<HMONITOR>(0x3001);
+		CaptureOptions options;
+		options.live = false;
+		auto* handle = new CaptureHandle(target, options);
+		handle->setLatestFrameForTesting(first, 1);
+		view.installHandleForTesting(handle);
+		QVERIFY(QMetaObject::invokeMethod(&view, "onFrameReady", Qt::DirectConnection));
+		view.update();
+		harness.render();
+		auto* firstTexture = view.texture;
+		QVERIFY(firstTexture != nullptr);
+		QCOMPARE(view.textureSize, QSize(32, 18));
+
+		second->format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+		handle->setLatestFrameForTesting(second, 2);
+		QVERIFY(QMetaObject::invokeMethod(&view, "onFrameReady", Qt::DirectConnection));
+		view.update();
+		harness.render();
+		QCOMPARE(view.texture, firstTexture);
+		QCOMPARE(view.textureSize, QSize(32, 18));
+
+		second->format = SDR_FRAME_FORMAT.dxgi;
+		view.update();
+		harness.render();
+		QVERIFY(view.texture != nullptr);
+		QVERIFY(view.texture != firstTexture);
+		QCOMPARE(view.textureSize, QSize(64, 36));
+		QCOMPARE(ScreencopyView::activeRenderImportCountForTesting(), 1);
 	}
 
 	void hostWindowHideReleaseDestroysNode() {
