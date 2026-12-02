@@ -4,4 +4,4 @@
 - [x] Item #1: non-rendering `AppBarExclusion` backend and focused test.
 - [x] Item #3: capture idle device release, screencopy hidden release and focused tests.
 - [x] Item #5: opt-in `depthStencilEnabled` control and focused test.
-- [x] Full build completed once; focused tests and all portable tests passed. Final clean-tree verification is pending.
+- [x] Full production and fixture build passed. All 71 portable tests passed offscreen, and all 4 new focused tests passed offscreen.
