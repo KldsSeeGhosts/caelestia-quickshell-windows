@@ -1364,11 +1364,15 @@ qs_windows_test(EXECUTABLE capture_idle_release WIN32_DEFS WINDOWS_INCLUDE
 	ENVIRONMENT QT_QPA_PLATFORM=offscreen
 )
 file(MAKE_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/capture_idle_moc)
+set_target_properties(capture_idle_release_test PROPERTIES AUTOMOC OFF)
+qt_generate_moc(capture_idle_release_test.cpp
+	${CMAKE_CURRENT_BINARY_DIR}/capture_idle_moc/capture_idle_release_test.moc TARGET capture_idle_release_test)
 qt_generate_moc(${QS_WINDOWS_SRC}/capture.cpp
 	${CMAKE_CURRENT_BINARY_DIR}/capture_idle_moc/capture.moc TARGET capture_idle_release_test)
 qt_generate_moc(${QS_WINDOWS_SRC}/capture.hpp
 	${CMAKE_CURRENT_BINARY_DIR}/capture_idle_moc/moc_capture.cpp TARGET capture_idle_release_test)
 target_sources(capture_idle_release_test PRIVATE
+	${CMAKE_CURRENT_BINARY_DIR}/capture_idle_moc/capture_idle_release_test.moc
 	${CMAKE_CURRENT_BINARY_DIR}/capture_idle_moc/capture.moc
 	${CMAKE_CURRENT_BINARY_DIR}/capture_idle_moc/moc_capture.cpp
 )

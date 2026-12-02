@@ -97,7 +97,7 @@ private slots:
 	}
 
 	void failedSessionStartAfterIdleReleaseReleasesDeviceAgain() {
-		idleReleaseDelayOverride() = 250;
+		idleReleaseDelayOverride() = 30;
 		auto* captureThread = CaptureThread::instance();
 		auto* worker = captureThread->worker();
 
@@ -118,11 +118,19 @@ private slots:
 		session->moveToThread(captureThread->thread());
 
 		auto startReturned = std::make_shared<std::atomic<bool>>(false);
+		auto timerArmed = std::make_shared<std::atomic<bool>>(false);
 		QMetaObject::invokeMethod(session, &CaptureSession::start, Qt::QueuedConnection);
-		QMetaObject::invokeMethod(worker, [startReturned] { startReturned->store(true); }, Qt::QueuedConnection);
+		QMetaObject::invokeMethod(
+		    worker,
+		    [worker, startReturned, timerArmed] {
+			    timerArmed->store(worker->idleReleaseTimerActiveForTesting());
+			    startReturned->store(true);
+		    },
+		    Qt::QueuedConnection
+		);
 		QTRY_VERIFY_WITH_TIMEOUT(startReturned->load(), 1000);
 
-		QTRY_VERIFY_WITH_TIMEOUT(invokeOnCaptureWorker(worker, [worker] { return worker->idleReleaseTimerActiveForTesting(); }), 250);
+		QTRY_VERIFY_WITH_TIMEOUT(timerArmed->load(), 250);
 		QTRY_VERIFY_WITH_TIMEOUT(!captureDevicePresent(worker), 1000);
 		session->deleteLater();
 	}
