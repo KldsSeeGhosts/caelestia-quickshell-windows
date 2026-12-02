@@ -355,7 +355,7 @@ qs_windows_test(EXECUTABLE video_node WIN32_DEFS WINDOWS_INCLUDE
 		${QS_WINDOWS_SRC}/capture_format.cpp
 		${QS_WINDOWS_SRC}/capture_texture.cpp
 		${QS_WINDOWS_SRC}/../core/redact.cpp
-	INCLUDES ${CMAKE_CURRENT_BINARY_DIR}
+	INCLUDES ${CMAKE_CURRENT_BINARY_DIR} ${CMAKE_CURRENT_BINARY_DIR}/video_node_moc
 	LIBRARIES
 		Qt6::Gui Qt6::GuiPrivate Qt6::Quick Qt6::QuickPrivate Qt6::Qml Qt6::Test d3d11 windowsapp ole32
 		dxgi user32 mfplat mf mfuuid oleaut32
@@ -364,10 +364,13 @@ qs_windows_test(EXECUTABLE video_node WIN32_DEFS WINDOWS_INCLUDE
 qt_generate_moc(${QS_WINDOWS_SRC}/video_wallpaper.cpp
 	${CMAKE_CURRENT_BINARY_DIR}/video_wallpaper.moc TARGET video_node_test)
 file(MAKE_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/video_node_moc)
+qt_generate_moc(${QS_WINDOWS_SRC}/capture.cpp
+	${CMAKE_CURRENT_BINARY_DIR}/video_node_moc/capture.moc TARGET video_node_test)
 qt_generate_moc(${QS_WINDOWS_SRC}/capture.hpp
 	${CMAKE_CURRENT_BINARY_DIR}/video_node_moc/moc_capture.cpp TARGET video_node_test)
 target_sources(video_node_test PRIVATE
 	${CMAKE_CURRENT_BINARY_DIR}/video_wallpaper.moc
+	${CMAKE_CURRENT_BINARY_DIR}/video_node_moc/capture.moc
 	${CMAKE_CURRENT_BINARY_DIR}/video_node_moc/moc_capture.cpp
 )
 
