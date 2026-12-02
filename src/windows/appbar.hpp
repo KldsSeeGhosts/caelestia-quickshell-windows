@@ -12,6 +12,15 @@
 
 namespace qs::windows {
 
+struct AppBarOwner {
+	HWND hwnd = nullptr;
+	DWORD processId = 0;
+	DWORD threadId = 0;
+	bool operator==(const AppBarOwner&) const = default;
+};
+
+[[nodiscard]] AppBarOwner currentAppBarOwner();
+
 class WinAppBar {
 public:
 	WinAppBar() = default;
@@ -29,6 +38,7 @@ public:
 	[[nodiscard]] static bool windowCoversMonitor(HWND hwnd);
 
 	[[nodiscard]] bool registered() const { return this->mRegistered; }
+	[[nodiscard]] bool removePending() const { return this->mRemovePending; }
 	[[nodiscard]] HWND hwnd() const { return this->mHwnd; }
 	[[nodiscard]] QRect reservedRect() const { return this->mReserved; }
 
@@ -60,6 +70,8 @@ private:
 	QRect mMonitor;
 	qint32 mSize = 0;
 	bool mPositionValid = false;
+	bool mRemovePending = false;
+	AppBarOwner mOwner;
 };
 
 } // namespace qs::windows

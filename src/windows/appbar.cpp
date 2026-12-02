@@ -139,6 +139,13 @@ UINT WinAppBar::taskbarCreatedMessage() {
 	return message;
 }
 
+AppBarOwner currentAppBarOwner() {
+	AppBarOwner owner;
+	owner.hwnd = explorerTaskbarWindow();
+	if (owner.hwnd != nullptr) owner.threadId = GetWindowThreadProcessId(owner.hwnd, &owner.processId);
+	return owner;
+}
+
 #ifdef QS_TEST
 namespace {
 WinAppBar::BoundedMessageHook& boundedMessageHookStorage() {
@@ -187,8 +194,15 @@ bool WinAppBar::windowCoversMonitor(HWND hwnd) {
 }
 
 bool WinAppBar::ensureRegistered(HWND hwnd) {
+	if (this->mRegistered && this->mRemovePending) {
+		this->remove();
+		if (this->mRegistered) return false;
+	}
 	if (this->mRegistered && this->mHwnd == hwnd) return true;
-	if (this->mRegistered) this->remove();
+	if (this->mRegistered) {
+		this->remove();
+		if (this->mRegistered) return false;
+	}
 
 	static auto staleRemoved = false;
 	if (!staleRemoved) {
@@ -230,6 +244,8 @@ bool WinAppBar::ensureRegistered(HWND hwnd) {
 
 	this->mHwnd = hwnd;
 	this->mRegistered = true;
+	this->mRemovePending = false;
+	this->mOwner = currentAppBarOwner();
 	this->mReserved = QRect();
 	this->mPositionValid = false;
 	return true;
@@ -294,6 +310,13 @@ void WinAppBar::invalidatePosition() {
 void WinAppBar::remove() {
 	if (!this->mRegistered) return;
 
+	const auto owner = currentAppBarOwner();
+	if (this->mOwner.threadId != 0 && owner != this->mOwner) {
+		forgetRegistration(this->mHwnd);
+		this->invalidate();
+		return;
+	}
+
 	auto data = appBarData(this->mHwnd);
 	data.uEdge = this->mEdge;
 	data.rc = toRECT(this->mReserved);
@@ -301,10 +324,12 @@ void WinAppBar::remove() {
 	auto result = boundedAppBarMessageWithTestHook(ABM_REMOVE, data);
 	QS_TRANSITION_TRACE("appbar_remove", {{"window", transition_trace::handle(reinterpret_cast<quintptr>(this->mHwnd))}, {"success", result.value_or(0) != 0}});
 	traceWorkArea(this->mHwnd, "after_remove");
-	if (result) {
-		forgetRegistration(this->mHwnd);
-		SupervisorBridge::instance()->reportAppBar(u"remove", this->mHwnd, static_cast<int>(data.uEdge), data.rc);
+	if (!result) {
+		this->mRemovePending = true;
+		return;
 	}
+	forgetRegistration(this->mHwnd);
+	SupervisorBridge::instance()->reportAppBar(u"remove", this->mHwnd, static_cast<int>(data.uEdge), data.rc);
 	this->invalidate();
 }
 
@@ -316,6 +341,8 @@ void WinAppBar::invalidate() {
 	this->mMonitor = QRect();
 	this->mSize = 0;
 	this->mPositionValid = false;
+	this->mRemovePending = false;
+	this->mOwner = {};
 }
 
 void WinAppBar::adopt(WinAppBar& other) {
@@ -329,6 +356,8 @@ void WinAppBar::adopt(WinAppBar& other) {
 	this->mMonitor = other.mMonitor;
 	this->mSize = other.mSize;
 	this->mPositionValid = other.mPositionValid;
+	this->mRemovePending = other.mRemovePending;
+	this->mOwner = other.mOwner;
 	other.invalidate();
 }
 

@@ -1,10 +1,12 @@
 #include "appbar_exclusion.hpp"
 
 #include <cmath>
+#include <optional>
 #include <utility>
 
 #include <shellapi.h>
 
+#include <qmetaobject.h>
 #include <qlogging.h>
 #include <qloggingcategory.h>
 #include <qscreen.h>
@@ -19,13 +21,13 @@ Q_LOGGING_CATEGORY(logAppBarExclusion, "quickshell.windows.appbar", QtWarningMsg
 constexpr auto EXCLUSION_CLASS = L"QuickshellAppBarExclusion";
 constexpr int RETRY_MS = 1000;
 
-UINT appbarEdge(Qt::Edge edge) {
+std::optional<UINT> appbarEdge(Qt::Edge edge) {
 	switch (edge) {
 	case Qt::LeftEdge: return ABE_LEFT;
 	case Qt::RightEdge: return ABE_RIGHT;
 	case Qt::TopEdge: return ABE_TOP;
 	case Qt::BottomEdge: return ABE_BOTTOM;
-	default: return 0;
+	default: return std::nullopt;
 	}
 }
 
@@ -45,10 +47,23 @@ AppBarExclusion::MonitorProvider& monitorProviderStorage() {
 	static AppBarExclusion::MonitorProvider provider;
 	return provider;
 }
+
+AppBarExclusion::ExplorerProvider& explorerProviderStorage() {
+	static AppBarExclusion::ExplorerProvider provider;
+	return provider;
+}
 #endif
+
+AppBarOwner explorerOwner() {
+#ifdef QS_TEST
+	if (const auto& provider = explorerProviderStorage()) return provider();
+#endif
+	return currentAppBarOwner();
+}
 } // namespace
 
 AppBarExclusion::AppBarExclusion(QObject* parent): QObject(parent) {
+	this->mExplorerOwner = explorerOwner();
 	this->mRetryTimer.setSingleShot(true);
 	QObject::connect(&this->mRetryTimer, &QTimer::timeout, this, [this] { this->updateReservation(); });
 	this->createWindow();
@@ -68,7 +83,6 @@ void AppBarExclusion::setScreen(QuickshellScreenInfo* screen) {
 
 	this->mScreenInfo = screen;
 	this->mScreen = screen == nullptr ? nullptr : screen->screen;
-	this->mDpiScale = 0.0;
 
 	if (screen != nullptr) {
 		QObject::connect(screen, &QObject::destroyed, this, &AppBarExclusion::onScreenObjectDestroyed);
@@ -122,27 +136,29 @@ void AppBarExclusion::onScreenChanged() {
 }
 
 void AppBarExclusion::onScreenDpiChanged() {
-	this->mDpiScale = 0.0;
 	this->mAppBar.invalidatePosition();
 	this->updateReservation();
 }
 
 void AppBarExclusion::onScreenDestroyed() {
 	this->mScreen = nullptr;
-	this->mDpiScale = 0.0;
 	this->removeReservation();
 }
 
 void AppBarExclusion::onScreenObjectDestroyed() {
+	if (this->mScreen) QObject::disconnect(this->mScreen, nullptr, this, nullptr);
 	this->mScreenInfo = nullptr;
 	this->mScreen = nullptr;
-	this->mDpiScale = 0.0;
 	this->removeReservation();
 }
 
 #ifdef QS_TEST
 void AppBarExclusion::setMonitorProviderForTesting(MonitorProvider provider) {
 	monitorProviderStorage() = std::move(provider);
+}
+
+void AppBarExclusion::setExplorerProviderForTesting(ExplorerProvider provider) {
+	explorerProviderStorage() = std::move(provider);
 }
 #endif
 
@@ -208,17 +224,28 @@ void AppBarExclusion::destroyWindow() {
 	if (this->mHwnd == nullptr) return;
 	auto* hwnd = this->mHwnd;
 	this->mHwnd = nullptr;
+	SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
 	DestroyWindow(hwnd);
 }
 
 bool AppBarExclusion::wantsReservation() const {
-	return this->mEnabled && this->mExclusiveZone > 0 && appbarEdge(this->mEdge) != 0
+	return this->mEnabled && this->mExclusiveZone > 0 && appbarEdge(this->mEdge).has_value()
 	    && this->mScreen != nullptr && this->mHwnd != nullptr;
 }
 
 void AppBarExclusion::removeReservation() {
 	this->mRetryTimer.stop();
 	this->mAppBar.remove();
+	if (this->mAppBar.removePending()) this->mRetryTimer.start(RETRY_MS);
+}
+
+void AppBarExclusion::queueReservationUpdate() {
+	if (this->mUpdateQueued) return;
+	this->mUpdateQueued = true;
+	QMetaObject::invokeMethod(this, [this] {
+		this->mUpdateQueued = false;
+		this->updateReservation();
+	}, Qt::QueuedConnection);
 }
 
 void AppBarExclusion::updateReservation() {
@@ -227,15 +254,14 @@ void AppBarExclusion::updateReservation() {
 		return;
 	}
 
-	const auto edge = appbarEdge(this->mEdge);
+	const auto edge = appbarEdge(this->mEdge).value();
 	const auto snapshot = this->monitorSnapshot();
 	if (!snapshot.valid || snapshot.geometry.isEmpty() || snapshot.devicePixelRatio <= 0) {
 		this->removeReservation();
 		return;
 	}
 
-	const auto scale = this->mDpiScale > 0.0 ? this->mDpiScale : snapshot.devicePixelRatio;
-	const auto physicalZone = static_cast<qint32>(std::lround(this->mExclusiveZone * scale));
+	const auto physicalZone = static_cast<qint32>(std::lround(this->mExclusiveZone * snapshot.devicePixelRatio));
 	if (physicalZone <= 0) {
 		this->removeReservation();
 		return;
@@ -296,7 +322,7 @@ LRESULT AppBarExclusion::handleMessage(UINT message, WPARAM wparam, LPARAM lpara
 		case ABN_STATECHANGE:
 		case ABN_POSCHANGED:
 			this->mAppBar.invalidatePosition();
-			this->updateReservation();
+			this->queueReservationUpdate();
 			break;
 		case ABN_FULLSCREENAPP: this->setFullscreenActive(lparam != 0); break;
 		default: break;
@@ -307,20 +333,22 @@ LRESULT AppBarExclusion::handleMessage(UINT message, WPARAM wparam, LPARAM lpara
 	if (message == WinAppBar::taskbarCreatedMessage()) {
 		// Explorer's replacement does not inherit AppBar registrations. Drop the
 		// dead registration locally, then reserve through the new taskbar.
+		const auto owner = explorerOwner();
+		if (owner == this->mExplorerOwner) return 0;
+		this->mExplorerOwner = owner;
 		this->mAppBar.invalidate();
-		this->updateReservation();
+		this->queueReservationUpdate();
 		return 0;
 	}
 
 	switch (message) {
 	case WM_DISPLAYCHANGE:
 		this->mAppBar.invalidatePosition();
-		this->updateReservation();
+		this->queueReservationUpdate();
 		return 0;
 	case WM_DPICHANGED:
-		this->mDpiScale = static_cast<qreal>(LOWORD(wparam)) / 96.0;
 		this->mAppBar.invalidatePosition();
-		this->updateReservation();
+		this->queueReservationUpdate();
 		return 0;
 	case WM_NCDESTROY: this->mHwnd = nullptr; break;
 	default: break;

@@ -63,10 +63,13 @@ public:
 		bool valid = false;
 	};
 	using MonitorProvider = std::function<MonitorSnapshot(QScreen*)>;
+	using ExplorerProvider = std::function<AppBarOwner()>;
 
 	static void setMonitorProviderForTesting(MonitorProvider provider);
+	static void setExplorerProviderForTesting(ExplorerProvider provider);
 	[[nodiscard]] HWND hwndForTesting() const { return this->mHwnd; }
 	[[nodiscard]] bool registeredForTesting() const { return this->mAppBar.registered(); }
+	[[nodiscard]] QRect reservedRectForTesting() const { return this->mAppBar.reservedRect(); }
 #endif
 
 signals:
@@ -99,6 +102,7 @@ private:
 	void createWindow();
 	void destroyWindow();
 	void updateReservation();
+	void queueReservationUpdate();
 	void removeReservation();
 	void placeHelper(const QRect& monitor, UINT appbarEdge);
 	void setFullscreenActive(bool active);
@@ -109,8 +113,9 @@ private:
 	Qt::Edge mEdge = static_cast<Qt::Edge>(0);
 	qint32 mExclusiveZone = 0;
 	bool mEnabled = true;
-	qreal mDpiScale = 0.0;
 	bool mFullscreenActive = false;
+	bool mUpdateQueued = false;
+	AppBarOwner mExplorerOwner;
 	HWND mHwnd = nullptr;
 	WinAppBar mAppBar;
 	QTimer mRetryTimer;
