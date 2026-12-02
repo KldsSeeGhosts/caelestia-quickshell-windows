@@ -1319,14 +1319,6 @@ qs_windows_test(EXECUTABLE appbar_exclusion WIN32_DEFS WINDOWS_INCLUDE
 	ENVIRONMENT QT_QPA_PLATFORM=offscreen
 )
 
-qs_windows_test(EXECUTABLE depth_stencil_format WIN32_DEFS WINDOWS_INCLUDE
-	SOURCES ${QS_PERF_WINDOW_FIXTURE_SOURCES}
-	DEFINITIONS QS_TEST
-	INCLUDES ${QS_PERF_WINDOW_FIXTURE_INCLUDES}
-	LIBRARIES ${QS_PERF_WINDOW_FIXTURE_LIBRARIES}
-	ENVIRONMENT QT_QPA_PLATFORM=offscreen
-)
-
 qs_windows_test(EXECUTABLE screencopy_hidden_release WIN32_DEFS WINDOWS_INCLUDE
 	SOURCES
 		${QS_PERF_WINDOW_FIXTURE_SOURCES}
@@ -1404,7 +1396,7 @@ set(QS_TESTS_PORTABLE
 	network_wifi_route runtime_paths lazyloader app_actions dispatch_refusal hyprland_qml
 	fullscreen_ownership display_transaction clipboard_capture clipboard_writer capture_dimensions
 	erm625_native_desktop_facade network_wifi_identity capture_affinity window_stack
-	fileview_transaction desktop_embedding elevated_helper depth_stencil_format
+	fileview_transaction desktop_embedding elevated_helper
 )
 set(QS_TESTS_NATIVE
 	appbar_call appbar_exclusion tray_hook tray_host tray_notify keyboard_layout native_lifetime

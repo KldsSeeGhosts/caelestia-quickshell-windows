@@ -127,9 +127,6 @@ void WindowInterface::setMask(PendingRegion* mask) const { this->proxyWindow()->
 QsSurfaceFormat WindowInterface::surfaceFormat() const { return this->proxyWindow()->surfaceFormat(); };
 void WindowInterface::setSurfaceFormat(QsSurfaceFormat format) const { this->proxyWindow()->setSurfaceFormat(format); };
 
-bool WindowInterface::depthStencilEnabled() const { return this->proxyWindow()->depthStencilEnabled(); };
-void WindowInterface::setDepthStencilEnabled(bool enabled) const { this->proxyWindow()->setDepthStencilEnabled(enabled); };
-
 bool WindowInterface::updatesEnabled() const { return this->proxyWindow()->updatesEnabled(); };
 void WindowInterface::setUpdatesEnabled(bool updatesEnabled) const { this->proxyWindow()->setUpdatesEnabled(updatesEnabled); };
 
@@ -154,7 +151,6 @@ void WindowInterface::connectSignals() const {
 	QObject::connect(window, &ProxyWindowBase::colorChanged, this, &WindowInterface::colorChanged);
 	QObject::connect(window, &ProxyWindowBase::maskChanged, this, &WindowInterface::maskChanged);
 	QObject::connect(window, &ProxyWindowBase::surfaceFormatChanged, this, &WindowInterface::surfaceFormatChanged);
-	QObject::connect(window, &ProxyWindowBase::depthStencilEnabledChanged, this, &WindowInterface::depthStencilEnabledChanged);
 	QObject::connect(window, &ProxyWindowBase::updatesEnabledChanged, this, &WindowInterface::updatesEnabledChanged);
 	// clang-format on
 }
