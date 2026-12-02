@@ -119,10 +119,10 @@ private slots:
 
 		auto startReturned = std::make_shared<std::atomic<bool>>(false);
 		auto timerArmed = std::make_shared<std::atomic<bool>>(false);
-		QMetaObject::invokeMethod(session, &CaptureSession::start, Qt::QueuedConnection);
 		QMetaObject::invokeMethod(
 		    worker,
-		    [worker, startReturned, timerArmed] {
+		    [worker, session, startReturned, timerArmed] {
+			    session->start();
 			    timerArmed->store(worker->idleReleaseTimerActiveForTesting());
 			    startReturned->store(true);
 		    },
