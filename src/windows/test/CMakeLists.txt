@@ -694,6 +694,11 @@ target_compile_definitions(native_lifetime_test PRIVATE NOMINMAX WIN32_LEAN_AND_
 target_link_libraries(native_lifetime_test PRIVATE Qt6::Core Qt6::Test user32)
 add_test(NAME native_lifetime COMMAND native_lifetime_test)
 
+qs_add_test_executable(input_region_test input_region_test.cpp)
+target_compile_definitions(input_region_test PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+target_link_libraries(input_region_test PRIVATE Qt6::Gui Qt6::Test user32 gdi32)
+add_test(NAME input_region COMMAND input_region_test)
+
 qs_add_portable_suite(mpris_status
 	mpris_status_test.cpp
 	${QS_WINDOWS_SRC}/services/mpris/backend_status.hpp
@@ -1323,14 +1328,14 @@ set(QS_TESTS_PORTABLE
 )
 set(QS_TESTS_NATIVE
 	appbar_call tray_hook tray_host tray_notify keyboard_layout native_lifetime
-	notification_mirror_consent desktop_underlay capture_native daemon_handshake
+	notification_mirror_consent desktop_underlay capture_native daemon_handshake input_region
 )
 # Additional hosted selection, not a replacement runtime tier. These fixtures
 # supply their own windows/services and need neither Explorer nor D3D hardware.
 # capture_native requires DWM composition for display-affinity round trips.
 set(QS_TESTS_HOSTED_NATIVE
 	appbar_call tray_hook tray_host tray_notify keyboard_layout native_lifetime
-	notification_mirror_consent desktop_underlay daemon_handshake
+	notification_mirror_consent desktop_underlay daemon_handshake input_region
 )
 set(QS_TESTS_DESKTOP system_surface desktop_zorder panel_hidden_reembed)
 set(QS_TESTS_GPU capture_format capture_device video_node)
