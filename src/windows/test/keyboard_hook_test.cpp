@@ -13,6 +13,7 @@
 namespace {
 UINT WINAPI fakeSendInput(UINT count, LPINPUT inputs, int size);
 SHORT WINAPI fakeGetAsyncKeyState(int vk);
+SHORT WINAPI fakeGetKeyState(int vk);
 LONG WINAPI fakeGetMessageTime();
 LPARAM WINAPI fakeGetMessageExtraInfo();
 LRESULT WINAPI fakeCallNextHookEx(HHOOK hook, int code, WPARAM message, LPARAM data);
@@ -33,7 +34,7 @@ BOOL WINAPI fakeGetTokenInformation(HANDLE token, TOKEN_INFORMATION_CLASS kind, 
 // posting to a real window, querying live keys or injecting desktop input.
 #define SendInput fakeSendInput
 #define GetAsyncKeyState fakeGetAsyncKeyState
-#define GetKeyState fakeGetAsyncKeyState
+#define GetKeyState fakeGetKeyState
 #define GetMessageTime fakeGetMessageTime
 #define GetMessageExtraInfo fakeGetMessageExtraInfo
 #define CallNextHookEx fakeCallNextHookEx
@@ -135,6 +136,7 @@ struct FakeDesktop {
 	int processQueries = 0;
 	int tokenQueries = 0;
 	bool foreignDesktop = false;
+	int missingPanelKey = 0;
 	DWORD messageTime = 0;
 	LPARAM messageExtraInfo = 0;
 };
@@ -247,6 +249,10 @@ SHORT WINAPI fakeGetAsyncKeyState(int vk) {
 	if (vk == VK_CONTROL) return (desktop.down[VK_LCONTROL] || desktop.down[VK_RCONTROL]) ? SHORT(0x8000) : 0;
 	if (vk == VK_SHIFT) return (desktop.down[VK_LSHIFT] || desktop.down[VK_RSHIFT]) ? SHORT(0x8000) : 0;
 	return desktop.down.at(vk) ? SHORT(0x8000) : 0;
+}
+
+SHORT WINAPI fakeGetKeyState(int vk) {
+	return vk == desktop.missingPanelKey ? 0 : fakeGetAsyncKeyState(vk);
 }
 
 LONG WINAPI fakeGetMessageTime() { return static_cast<LONG>(desktop.messageTime); }
@@ -427,6 +433,53 @@ private slots:
 		QCOMPARE(desktop.hookPosts.front().wParam, hookEventWParam(25, gHookGeneration.load()));
 		QVERIFY(desktop.delivered.empty());
 		QVERIFY(!desktop.startOpened);
+	}
+
+	void taskbarFiltersNativeWinWithoutRoutingShellBinds_data() {
+		QTest::addColumn<bool>("hookSawDown");
+		QTest::addColumn<bool>("allowedAtChord");
+		QTest::newRow("bypassed-then-allowed") << true << true;
+		QTest::newRow("missed-win-down") << false << true;
+		QTest::newRow("foreground-still-elevated") << true << false;
+	}
+
+	void taskbarFiltersNativeWinWithoutRoutingShellBinds() {
+		QFETCH(bool, hookSawDown);
+		QFETCH(bool, allowedAtChord);
+		auto snapshot = std::make_shared<HookSnapshot>();
+		snapshot->nativeSuperTap = true; // Isolate release masking to the taskbar filter.
+		snapshot->triggers = {
+		    {.kind = HookTrigger::Combo, .combo = {.mods = ModSuper, .vk = '1'}, .id = 25},
+		    {.kind = HookTrigger::Combo, .combo = {.vk = '1'}, .id = 26},
+		};
+		KeyboardHook::setSnapshot(snapshot);
+		if (hookSawDown) {
+			addProcess(PID_B, SECURITY_MANDATORY_HIGH_RID);
+			setBlockedForeground();
+			physical(VK_LWIN, false, 100);
+			QVERIFY(gWin[0].bypassed);
+		} else {
+			deliverToSystem({.vkCode = VK_LWIN, .time = 100});
+		}
+		QVERIFY(desktop.down[VK_LWIN]);
+		QVERIFY(!KeyboardHook::superDown());
+		if (allowedAtChord) desktop.foreground = foregroundA;
+
+		physical('1', false, 110);
+		// A native repeat must keep the release mask pending. Leave the
+		// missed-down case untracked all the way through the release.
+		if (hookSawDown) physical(VK_LWIN, false, 115);
+		physical('1', false, 120);
+		physical('1', true, 130);
+		physical(VK_LWIN, true, 140);
+
+		const auto filtered = allowedAtChord && taskbarShortcutFilterEnabled();
+		const auto deliveredDigit = std::ranges::count(desktop.delivered, DWORD('1'), &KBDLLHOOKSTRUCT::vkCode);
+		QCOMPARE(deliveredDigit, filtered ? 0 : 3);
+		QVERIFY(desktop.posted.empty());
+		QVERIFY(!desktop.down[VK_LWIN]);
+		QVERIFY(!desktop.startOpened);
+		QCOMPARE(desktop.injections, int(filtered));
 	}
 
 	void taskbarMaskedReleasePreservesMetadataAndFailureFallback_data() {
@@ -1963,6 +2016,57 @@ private slots:
 		QCOMPARE(taps(), 0);
 	}
 
+	void foregroundPanelRejectsWinTapWhileOtherNativeWinIsHeld() {
+		enablePanelGuard();
+		setBlockedForeground();
+		physical(VK_LWIN, false, 100);
+		QVERIFY(gWin[0].bypassed);
+		desktop.foreground = foregroundA;
+		desktop.missingPanelKey = VK_LWIN; // Its down went to another window.
+
+		ForegroundWinGuard guard;
+		deliverToSystem({.vkCode = VK_RWIN, .time = 110});
+		QVERIFY(panelEvent(guard, desktop.delivered.back()));
+		drainInput();
+		deliverToSystem({.vkCode = VK_RWIN, .flags = LLKHF_UP, .time = 120});
+		QVERIFY(panelEvent(guard, desktop.delivered.back()));
+		QCOMPARE(taps(), 0);
+	}
+
+	void missedNativeWinDownPreventsLoneModifierTap() {
+		auto snapshot = std::make_shared<HookSnapshot>();
+		snapshot->triggers.push_back({.kind = HookTrigger::Tap, .combo = {.lone = ModCtrl}});
+		KeyboardHook::setSnapshot(snapshot);
+		deliverToSystem({.vkCode = VK_LWIN, .time = 100});
+		physical(VK_LCONTROL, false, 110);
+		physical(VK_LCONTROL, true, 120);
+		QCOMPARE(taps(), 0);
+	}
+
+	void bypassedNativeWinCanStartDragOnlyWhileConfirmedAndAllowed() {
+		addProcess(PID_B, SECURITY_MANDATORY_HIGH_RID);
+		setBlockedForeground();
+		physical(VK_LWIN, false, 100);
+		QVERIFY(gWin[0].bypassed);
+		QVERIFY(desktop.down[VK_LWIN]);
+		QVERIFY(!KeyboardHook::superDownForDrag());
+
+		desktop.foreground = foregroundA;
+		QVERIFY(!KeyboardHook::superDown());
+		QVERIFY(KeyboardHook::superDownForDrag());
+
+		// Windows saw a release that the hook missed.
+		deliverToSystem({.vkCode = VK_LWIN, .flags = LLKHF_UP, .time = 110});
+		QVERIFY(!KeyboardHook::superDownForDrag());
+		setBlockedForeground();
+		physical(VK_RWIN, false, 120);
+		QVERIFY(gWin[1].bypassed);
+		desktop.foreground = foregroundA;
+		QVERIFY(KeyboardHook::superDownForDrag());
+		noteWinInputGap(tick64FromMessageTime(130, GetTickCount64()));
+		QVERIFY(!KeyboardHook::superDownForDrag());
+	}
+
 	void missedPanelWinUpRevokesADeferredChordBeforeRearm() {
 		enablePanelGuard();
 		auto snapshot = std::make_shared<HookSnapshot>();
@@ -1974,13 +2078,13 @@ private slots:
 		physical(VK_LWIN, false, 100);
 		physical('V', false, 110);
 		QVERIFY(!desktop.down[VK_LWIN]);
-		QVERIFY(qs::windows::SuperDragHookState::canStart(WM_LBUTTONDOWN, KeyboardHook::superDown(), false));
+		QVERIFY(qs::windows::SuperDragHookState::canStart(WM_LBUTTONDOWN, KeyboardHook::superDownForDrag(), false));
 
 		ForegroundWinGuard guard;
 		// The keyboard callback did not run for this release. Windows was
 		// already reporting Win-up because the hook deferred its down.
 		QVERIFY(panelMessage(guard, WM_KEYUP, VK_LWIN, 120));
-		QVERIFY(!qs::windows::SuperDragHookState::canStart(WM_LBUTTONDOWN, KeyboardHook::superDown(), false));
+		QVERIFY(!qs::windows::SuperDragHookState::canStart(WM_LBUTTONDOWN, KeyboardHook::superDownForDrag(), false));
 		QCOMPARE(desktop.posted, (std::vector {HookPressed, HookPressed}));
 		QCOMPARE(desktop.threadPosts, (std::vector {WM_QS_RECONCILE_WIN}));
 
@@ -2002,6 +2106,7 @@ private slots:
 		deliverToSystem({.vkCode = VK_RWIN, .time = 100});
 		QVERIFY(!panelMessage(guard, WM_KEYDOWN, VK_RWIN, 100)); // Native Start policy.
 		QVERIFY(!KeyboardHook::superDown());
+		QVERIFY(!KeyboardHook::superDownForDrag());
 		physical('V', false, 110);
 		QVERIFY(gPhysicalDown[VK_RWIN].load());
 		QVERIFY(desktop.posted.empty());
@@ -2048,7 +2153,7 @@ private slots:
 		seedPhysicalState(130);
 		gStopRequested.store(false);
 		QVERIFY(gPhysicalDown[VK_RWIN].load());
-		QVERIFY(!qs::windows::SuperDragHookState::canStart(WM_RBUTTONDOWN, KeyboardHook::superDown(), false));
+		QVERIFY(!qs::windows::SuperDragHookState::canStart(WM_RBUTTONDOWN, KeyboardHook::superDownForDrag(), false));
 
 		physical('V', false, 140);
 		QCOMPARE(std::ranges::count(desktop.posted, HookPressed), 1);

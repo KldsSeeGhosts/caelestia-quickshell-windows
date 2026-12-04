@@ -385,6 +385,9 @@ public:
 	[[nodiscard]] static uint64_t activeHookGeneration();
 	// An eligible, uninterrupted Win press observed by the keyboard hook.
 	[[nodiscard]] static bool superDown();
+	// Also accepts a hook-seen native hold that Windows confirms, in an allowed
+	// foreground. An unobserved or invalidated press cannot start a drag.
+	[[nodiscard]] static bool superDownForDrag();
 	[[nodiscard]] static uint64_t superInputGap();
 
 	// Shared ownership independent of the hotkey manager's binds. `retain`

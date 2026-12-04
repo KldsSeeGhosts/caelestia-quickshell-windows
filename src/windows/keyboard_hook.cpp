@@ -103,8 +103,11 @@ struct WinKey {
 	uint64_t pressTick = 0;
 };
 std::array<WinKey, 2> gWin {}; // NOLINT
-// High bits: original press tick. Low bit: the hook swallowed the down.
-// Only a hook-observed, eligible hold is published to the mouse thread.
+// Publish hook-observed presses to the mouse thread. A bypassed down can
+// qualify for a drag, but never for hook bind routing.
+constexpr uint64_t WIN_PRESS_SWALLOWED = 1;
+constexpr uint64_t WIN_PRESS_BYPASSED = 2;
+constexpr int WIN_PRESS_FLAG_BITS = 2;
 std::array<std::atomic<uint64_t>, 2> gWinPress {}; // NOLINT
 std::atomic<uint64_t> gWinGapTick = 0; // NOLINT
 uint64_t gAppliedWinGap = 0; // NOLINT
@@ -939,11 +942,14 @@ bool isDown(int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; }
 
 constexpr int winVk(size_t side) { return side == 0 ? VK_LWIN : VK_RWIN; }
 
-bool trustedWinDown(size_t side) {
+bool nativeWinDown() { return isDown(VK_LWIN) || isDown(VK_RWIN); }
+
+bool trustedWinDown(size_t side, bool allowBypassed = false) {
 	const auto press = gWinPress[side].load();
-	if ((press >> 1) <= gWinGapTick.load()) return false;
+	if ((press >> WIN_PRESS_FLAG_BITS) <= gWinGapTick.load()) return false;
+	if ((press & WIN_PRESS_BYPASSED) != 0 && !allowBypassed) return false;
 	// Windows cannot confirm a swallowed down. It can confirm a native down.
-	return (press & 1) != 0 || isDown(winVk(side));
+	return (press & WIN_PRESS_SWALLOWED) != 0 || isDown(winVk(side));
 }
 
 uint8_t heldModifiers() {
@@ -1407,10 +1413,11 @@ WinDecision onWin(
 		{
 			gTapCandidate = 0;
 			key = {.down = true, .bypassed = true, .lastTime = info->time, .pressTick = tick};
+			gWinPress[index].store((tick << WIN_PRESS_FLAG_BITS) | WIN_PRESS_BYPASSED);
 			return {.reasons = reasons | (systemDown ? input_timing::FlagWinOwnershipLost : 0u)};
 		}
 		// Physical Super state is tracked even when routing owns no Super
-		// chord: the mouse hook asks superDown() and a later routing start
+		// chord: the mouse hook checks for drags and a later routing start
 		// must see the key that is really held. Only binding work is gated.
 		const auto deferDown = defersSuper(snapshot);
 		if (deferDown) {
@@ -1426,7 +1433,7 @@ WinDecision onWin(
 		}
 		key = {.down = true, .forwarded = !deferDown, .consumed = deferDown, .lastTime = info->time,
 		       .pressTick = tick};
-		gWinPress[index].store((tick << 1) | deferDown);
+		gWinPress[index].store((tick << WIN_PRESS_FLAG_BITS) | (deferDown ? WIN_PRESS_SWALLOWED : 0));
 		if (!other.down) {
 			if (auto* callback = gSuperPressed.load(std::memory_order_acquire)) callback();
 		}
@@ -1443,7 +1450,12 @@ WinDecision onWin(
 		reasons |= input_timing::FlagWinOwnershipLost;
 		// The down bypassed our hook, but Windows still sees it. A bare up
 		// can open Start before the foreground panel sees any key message.
-		if (allowed && defersSuper(snapshot) && isDown(static_cast<int>(info->vkCode))) {
+		if (allowed && (taskbarMaskedRelease || defersSuper(snapshot))
+		    && isDown(static_cast<int>(info->vkCode)))
+		{
+			if (taskbarMaskedRelease) {
+				return {.swallow = injectMaskedRelease(info), .reasons = reasons};
+			}
 			auto* foreground = GetForegroundWindow();
 			if (foreground != nullptr && injectMaskedRelease(info, foreground)) {
 				recordWinHistory(info->time, maskedWinUp(info->vkCode));
@@ -1454,7 +1466,6 @@ WinDecision onWin(
 	}
 	auto forwarded = key.forwarded;
 	auto consumed = key.consumed;
-	auto bypassed = key.bypassed;
 	auto chordConsumed = gSuperChordConsumed;
 	key = {};
 	gWinPress[index].store(0);
@@ -1462,7 +1473,7 @@ WinDecision onWin(
 	// focus changed. Otherwise Windows must receive the up. Only native
 	// chords explicitly replayed or masked by this hook can replace it.
 	auto swallow = consumed && !forwarded;
-	if (allowed && !bypassed && taskbarMaskedRelease && (forwarded || !consumed)) {
+	if (allowed && taskbarMaskedRelease && (forwarded || !consumed)) {
 		swallow = injectMaskedRelease(info);
 	} else if (allowed && forwarded && chordConsumed && !other.down) {
 		swallow = injectMaskedRelease(info);
@@ -1695,7 +1706,9 @@ LRESULT onModifier(
 
 		if (gTapCandidate != 0) {
 			gTapCandidate = 0;
-		} else if (!blocked && heldModifiers() == 0 && hasTrigger(snapshot, HookTrigger::Tap, bit)) {
+		} else if (!blocked && heldModifiers() == 0 && !nativeWinDown()
+		           && hasTrigger(snapshot, HookTrigger::Tap, bit))
+		{
 			gTapCandidate = bit;
 			gTapStart = info->time;
 		}
@@ -1771,11 +1784,11 @@ LRESULT onKey(
 
 	auto mods = heldModifiers();
 
-	// The native Win down reached the window but not onWin(). Record the
-	// chord even if a registered or system hotkey keeps it from the panel.
-	if ((mods & ModSuper) == 0 && (isDown(VK_LWIN) || isDown(VK_RWIN))) {
+	// An unowned native Win must not match a shell bind. Record the chord
+	// even if a registered hotkey or the taskbar filter keeps it from the panel.
+	if ((mods & ModSuper) == 0 && nativeWinDown()) {
 		recordWinHistory(info->time, WinHistoryEvent::ChordDown);
-		return 0; // An unowned native Win-down must not match any shell bind.
+		return taskbar.swallow ? 1 : 0;
 	}
 	if (blocked) return taskbar.swallow ? 1 : 0;
 
@@ -1873,8 +1886,11 @@ LRESULT CALLBACK hookProc(int code, WPARAM wParam, LPARAM lParam) {
 			const auto vk = static_cast<uint8_t>(info->vkCode);
 			const auto mod = modifierBit(vk);
 			if (mod == ModSuper) {
-				auto& key = gWin[vk == VK_LWIN ? 0 : 1];
-				if (key.bypassed) key = {};
+				const auto side = vk == VK_LWIN ? 0 : 1;
+				if (gWin[side].bypassed) {
+					gWin[side] = {};
+					gWinPress[side].store(0);
+				}
 				updateWinLeaseTimer();
 			}
 			if ((mod == ModAlt || mod == ModSuper) && !gPhysicalSwallowed[vk]) {
@@ -1929,10 +1945,18 @@ LRESULT CALLBACK hookProc(int code, WPARAM wParam, LPARAM lParam) {
 	auto swallow = 0;
 	uint32_t winReasons = 0;
 	TaskbarShortcutDecision taskbar;
-	if (taskbarShortcutFilterEnabled() && (!blocked || up)) {
+	// Don't start filtering new shortcuts in an unvalidated foreground, but
+	// keep handling releases. A native Win repeat must not reset a pending
+	// release mask when the filter never saw the original down.
+	if (taskbarShortcutFilterEnabled() && (integrity == ForegroundIntegrity::KnownAllowed || up)
+	    && !(win && !up && isDown(static_cast<int>(info->vkCode))))
+	{
 		auto mods = heldModifiers();
+		// The taskbar filter also handles native Win sequences. Only an
+		// eligible chord may take priority as a shell bind.
+		const bool unownedWin = (mods & ModSuper) == 0 && nativeWinDown();
 		bool bound = false;
-		if (!blocked) {
+		if (!blocked && !unownedWin) {
 			for (const auto& trigger: routing.triggers) {
 				bound |= trigger.kind == HookTrigger::Combo && trigger.combo.vk == info->vkCode
 				      && trigger.combo.mods == mods;
@@ -1945,7 +1969,7 @@ LRESULT CALLBACK hookProc(int code, WPARAM wParam, LPARAM lParam) {
 		    static_cast<int>(info->vkCode),
 		    up,
 		    false,
-		    mods,
+		    unownedWin ? static_cast<uint8_t>(mods | ModSuper) : mods,
 		    gWin[info->vkCode == VK_LWIN ? 1 : 0].down
 		        || isDown(info->vkCode == VK_LWIN ? VK_RWIN : VK_LWIN),
 		    bound
@@ -2380,8 +2404,9 @@ bool ForegroundWinGuard::handleMessage(const MSG& msg) {
 
 		const auto otherWin = msg.wParam == VK_LWIN ? VK_RWIN : VK_LWIN;
 		const auto keyDown = [](int vk) { return (GetKeyState(vk) & 0x8000) != 0; };
+		// The other Win key may have gone down before this window took focus.
 		if ((this->tapKey != 0 && this->tapKey != msg.wParam) || KeyboardHook::superDown()
-		    || keyDown(otherWin) || keyDown(VK_CONTROL)
+		    || isDown(otherWin) || keyDown(otherWin) || keyDown(VK_CONTROL)
 		    || keyDown(VK_SHIFT) || keyDown(VK_MENU))
 		{
 			this->reset();
@@ -2470,6 +2495,11 @@ bool KeyboardHook::foregroundBlocked() { return !foregroundAllowsReplay(); }
 uint64_t KeyboardHook::activeHookGeneration() { return gHookGeneration.load(); }
 bool KeyboardHook::superDown() {
 	return !gStopRequested.load() && (trustedWinDown(0) || trustedWinDown(1));
+}
+bool KeyboardHook::superDownForDrag() {
+	if (superDown()) return true;
+	return !gStopRequested.load() && (trustedWinDown(0, true) || trustedWinDown(1, true))
+	    && foregroundAllowsReplay();
 }
 uint64_t KeyboardHook::superInputGap() { return gWinGapTick.load(); }
 

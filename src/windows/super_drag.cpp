@@ -106,7 +106,7 @@ LONG heightOf(const RECT& rect) { return rect.bottom - rect.top; }
 bool isDown(int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; }
 
 bool superAlone() {
-	if (!hotkeys::KeyboardHook::superDown()) return false;
+	if (!hotkeys::KeyboardHook::superDownForDrag()) return false;
 	return !isDown(VK_CONTROL) && !isDown(VK_MENU) && !isDown(VK_SHIFT);
 }
 

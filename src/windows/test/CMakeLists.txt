@@ -1227,6 +1227,7 @@ add_test(NAME keyboard_hook_taskbar_filter COMMAND portable_input
 	--suite keyboard_hook
 	taskbarSwitchRoutesThroughTheExistingHook
 	taskbarHookBindHasPriority
+	taskbarFiltersNativeWinWithoutRoutingShellBinds
 	taskbarMaskedReleasePreservesMetadataAndFailureFallback
 	taskbarPolicyExactDecisionTable
 	taskbarRepeatsAndKeyUpRemainOwnedAfterModifiersChange
