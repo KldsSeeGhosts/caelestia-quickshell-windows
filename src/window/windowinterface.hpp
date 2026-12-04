@@ -93,7 +93,6 @@ class WindowInterface: public Reloadable {
 	/// The clickthrough mask. Defaults to null.
 	///
 	/// If non null then the clickable areas of the window will be determined by the provided region.
-	/// On Windows, a nonempty mask also clips the panel's drawing to that region.
 	///
 	/// ```qml
 	/// ShellWindow {

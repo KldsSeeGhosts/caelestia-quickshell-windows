@@ -1,15 +1,21 @@
 #include "input_mask.hpp"
 #include "cursor_monitor_cache.hpp"
 #include <atomic>
+#include <cmath>
+#include <memory>
 #include <thread>
+#include <utility>
+#include <vector>
 
 #include <qcoreapplication.h>
 #include <qlogging.h>
 #include <qloggingcategory.h>
 #include <qmetaobject.h>
 #include <qpoint.h>
-#include <qpointer.h>
+#include <qregion.h>
 #include <qtimer.h>
+#include <qwindow.h>
+#include <qpa/qwindowsysteminterface.h>
 #include <windowsx.h>
 
 #include "desktop_drop.hpp"
@@ -33,6 +39,20 @@ constexpr int CURSOR_INTERVAL_MS = 33;
 constexpr quint64 HOOK_READY_TIMEOUT_MS = 5000;
 using hotkeys::hookwatch::detail::mouseHookState;
 
+struct MaskedWindow {
+	HWND hwnd = nullptr;
+	RECT bounds {};
+	QRegion region;
+	qreal dpr = 1;
+
+	[[nodiscard]] bool operator==(const MaskedWindow& other) const {
+		return this->hwnd == other.hwnd && EqualRect(&this->bounds, &other.bounds)
+		    && this->dpr == other.dpr && this->region == other.region;
+	}
+};
+
+using MaskList = std::vector<MaskedWindow>;
+
 std::atomic<LONG> cursorX = 0;                       // NOLINT
 std::atomic<LONG> cursorY = 0;                       // NOLINT
 std::atomic<bool> wakePending = false;               // NOLINT
@@ -45,6 +65,23 @@ std::atomic<bool> cursorWatched = false;             // NOLINT
 std::atomic<DWORD> lastCursorWake = 0;               // NOLINT
 std::atomic<bool> monitorWatched = false;            // NOLINT
 CursorMonitorCache monitorCache;                   // NOLINT
+// One reader, the mouse hook thread, and one publisher, the GUI thread.
+// The reader pins a snapshot and rechecks publication before dereferencing
+// it. The GUI thread owns reclamation and keeps at most one pinned old list.
+std::atomic<const MaskList*> gMasks = nullptr;      // NOLINT
+std::atomic<const MaskList*> gReadingMasks = nullptr; // NOLINT
+static_assert(decltype(gMasks)::is_always_lock_free);
+std::unique_ptr<const MaskList> gPublishedMasks;     // NOLINT
+std::unique_ptr<const MaskList> gRetiredMasks;       // NOLINT
+
+void publishMasks(std::unique_ptr<const MaskList> next) {
+	gMasks.store(next.get());
+	auto* pinned = gReadingMasks.load();
+	if (gRetiredMasks.get() != pinned) gRetiredMasks.reset();
+	if (gPublishedMasks && gPublishedMasks.get() == pinned)
+		gRetiredMasks = std::move(gPublishedMasks);
+	gPublishedMasks = std::move(next);
+}
 
 constexpr DWORD LATE_INPUT_MS = 100;
 constexpr int LATE_REPORT_INTERVAL_MS = 10000;
@@ -58,6 +95,37 @@ std::atomic<DWORD> worstLateMs = 0;       // NOLINT
 // thread, so a queued wakeup never outlives the tracker.
 std::atomic<bool> lateReportArmed = false;                // NOLINT
 std::atomic<InputMaskTracker*> lateReportOwner = nullptr; // NOLINT
+
+QPoint localPoint(POINT cursor, const RECT& rect, qreal dpr) {
+	return QPoint(
+	    static_cast<int>(std::floor((cursor.x - rect.left) / dpr)),
+	    static_cast<int>(std::floor((cursor.y - rect.top) / dpr))
+	);
+}
+
+bool masksNeedEvaluation(POINT cursor) {
+	auto* masks = gMasks.load();
+	if (masks == nullptr) return false;
+	gReadingMasks.store(masks);
+	struct Unpin {
+		~Unpin() { gReadingMasks.store(nullptr); }
+	} unpin;
+	// If a publish raced the pin, let the GUI evaluate rather than retry in
+	// the low-level hook.
+	if (gMasks.load() != masks) return true;
+
+	for (const auto& window: *masks) {
+		if (!PtInRect(&window.bounds, cursor)) continue;
+		if (!IsWindowVisible(window.hwnd)) continue;
+
+		auto transparent = (GetWindowLongPtrW(window.hwnd, GWL_EXSTYLE) & WS_EX_TRANSPARENT) != 0;
+
+		if (window.region.contains(localPoint(cursor, window.bounds, window.dpr)) == transparent)
+			return true;
+	}
+
+	return false;
+}
 
 bool cursorWakeDue() {
 	if (!cursorWatched.load(std::memory_order_relaxed)) return false;
@@ -258,7 +326,7 @@ InputMaskTracker::InputMaskTracker(QObject* parent): QObject(parent) {
 	);
 
 	if (this->messageWindow == nullptr) {
-		qCWarning(logInputMask) << "Failed to create mouse hook message window.";
+		qCWarning(logInputMask) << "Failed to create message window, input masks will be polled.";
 	}
 
 	this->pollTimer.setInterval(16);
@@ -288,6 +356,7 @@ InputMaskTracker::~InputMaskTracker() {
 	lateReportOwner.store(nullptr, std::memory_order_release);
 	this->stopHook(INFINITE);
 	hotkeys::hookwatch::setNeeded(mouseHookState, false);
+	publishMasks(nullptr);
 
 	if (this->messageWindow != nullptr) {
 		DestroyWindow(this->messageWindow);
@@ -295,10 +364,67 @@ InputMaskTracker::~InputMaskTracker() {
 	}
 }
 
+void InputMaskTracker::setMask(QWindow* window, const QRegion& region) {
+	if (window == nullptr) return;
+
+	auto found = false;
+	for (auto& entry: this->entries) {
+		if (entry.window == window) {
+			if (entry.region == region) return;
+
+			entry.region = region;
+			found = true;
+			break;
+		}
+	}
+
+	if (!found) this->entries.push_back(Entry {.window = window, .region = region});
+	qCDebug(logInputMask) << "Mask for" << window << "set to" << region;
+
+	this->refresh();
+	this->updateHookState();
+}
+
+void InputMaskTracker::remove(QWindow* window) {
+	auto removed = this->entries.removeIf([window](const Entry& entry) {
+		return entry.window == window || entry.window.isNull();
+	});
+
+	if (removed != 0 && window != nullptr) {
+		setExStyleBits(hwndOf(window), WS_EX_TRANSPARENT, false);
+	}
+
+	this->publish();
+	this->updateHookState();
+}
+
 void InputMaskTracker::refresh() {
-	if (this->cursorWatchers <= 0) return;
+	this->publish();
+
 	POINT cursor {};
-	if (GetCursorPos(&cursor)) this->emitCursor(QPoint(cursor.x, cursor.y));
+	if (!GetCursorPos(&cursor)) return;
+	this->evaluate(cursor);
+}
+
+void InputMaskTracker::publish() {
+	MaskList next;
+	next.reserve(static_cast<size_t>(this->entries.size()));
+
+	for (const auto& entry: this->entries) {
+		auto* window = entry.window.data();
+		auto* hwnd = hwndOf(window);
+		RECT bounds {};
+		if (hwnd == nullptr || !window->isVisible() || !GetWindowRect(hwnd, &bounds)) continue;
+
+		next.push_back({
+		    .hwnd = hwnd, .bounds = bounds, .region = entry.region, .dpr = window->devicePixelRatio()
+		});
+	}
+
+	auto* current = gPublishedMasks.get();
+	if (current == nullptr ? next.empty() : *current == next) return;
+
+	publishMasks(next.empty() ? nullptr : std::make_unique<const MaskList>(std::move(next)));
 }
 
 void InputMaskTracker::acquireButtonEvents() {
@@ -358,7 +484,8 @@ void InputMaskTracker::onButtonPressed(QPoint position, quint32 time) {
 
 void InputMaskTracker::onCursorMoved() {
 	wakePending.store(false);
-	if (this->cursorWatchers > 0) this->emitCursor(QPoint(cursorX.load(), cursorY.load()));
+	POINT cursor {.x = cursorX.load(), .y = cursorY.load()};
+	this->evaluate(cursor);
 }
 
 void InputMaskTracker::emitCursor(QPoint position) {
@@ -375,8 +502,82 @@ void InputMaskTracker::onCursorTrail() {
 	if (position != this->lastCursor) this->emitCursor(position);
 }
 
+void InputMaskTracker::evaluate(POINT cursor) {
+	if (this->cursorWatchers > 0) this->emitCursor(QPoint(cursor.x, cursor.y));
+
+	auto pruned = false;
+
+	for (auto it = this->entries.begin(); it != this->entries.end();) {
+		auto* window = it->window.data();
+
+		if (window == nullptr) {
+			it = this->entries.erase(it);
+			pruned = true;
+			continue;
+		}
+
+		auto* hwnd = hwndOf(window);
+
+		if (hwnd == nullptr || !window->isVisible()) {
+			++it;
+			continue;
+		}
+
+		if (it->region.isEmpty()) {
+			setExStyleBits(hwnd, WS_EX_TRANSPARENT, true);
+			++it;
+			continue;
+		}
+
+		RECT rect {};
+		if (GetWindowRect(hwnd, &rect) && PtInRect(&rect, cursor)) {
+			auto local = localPoint(cursor, rect, window->devicePixelRatio());
+			auto through = !it->region.contains(local);
+			qCDebug(logInputMask) << "Cursor" << cursor.x << cursor.y << "local" << local << "in" << window
+			                      << (through ? "passes through" : "hits the mask");
+			const auto wasTransparent = (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TRANSPARENT) != 0;
+			setExStyleBits(hwnd, WS_EX_TRANSPARENT, through);
+			if (wasTransparent && !through) {
+				// The hook wakes this thread after Windows has routed the move.
+				// If the panel was transparent, Qt never saw that first move.
+				// Reconcile hover once when routing changes, without injecting
+				// another system event, changing focus or taking another app's drag.
+				if (!mouseButtonsDown() && WindowFromPoint(cursor) == hwnd) {
+					// Native leave messages from the routing transition must
+					// drain first. Recheck the exact point and native target,
+					// then deliver one enter, even at Qt's last mouse position.
+					const QPointer<QWindow> guardedWindow = window;
+					QTimer::singleShot(0, window, [guardedWindow, hwnd, cursor]() {
+						POINT current {};
+						if (!guardedWindow || hwndOf(guardedWindow) != hwnd || mouseButtonsDown()
+						    || !GetCursorPos(&current)
+						    || current.x != cursor.x || current.y != cursor.y
+						    || (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TRANSPARENT) != 0
+						    || WindowFromPoint(current) != hwnd)
+							return;
+						POINT client = current;
+						if (ScreenToClient(hwnd, &client)) {
+							qCDebug(logInputMask) << "Reconciling stationary hover after mask entry";
+							QWindowSystemInterface::handleEnterEvent(guardedWindow,
+							    QPointF(client.x, client.y), QPointF(current.x, current.y));
+						}
+					});
+				}
+			} else if (!wasTransparent && through) {
+				// The native window still contains the point geometrically,
+				// but no longer owns its input. Clear Qt's hover state as well.
+				QWindowSystemInterface::handleLeaveEvent(window);
+			}
+		}
+
+		++it;
+	}
+
+	if (pruned) this->publish();
+}
+
 void InputMaskTracker::updateHookState() {
-	auto needed = buttonWatchers.load() > 0 || this->cursorWatchers > 0
+	auto needed = !this->entries.isEmpty() || buttonWatchers.load() > 0 || this->cursorWatchers > 0
 	           || this->monitorWatchers > 0 || this->hookHolders > 0;
 
 	if (!needed && mouseHookState.needed) {
@@ -393,7 +594,7 @@ void InputMaskTracker::updateCursorFallback() {
 	monitorWatched.store(mouseHookState.active && this->monitorWatchers > 0);
 	if (!cursorWatched.load()) this->cursorTrailTimer.stop();
 
-	auto polling = !mouseHookState.active && this->cursorWatchers > 0;
+	auto polling = !mouseHookState.active && (!this->entries.isEmpty() || this->cursorWatchers > 0);
 	if (polling && !this->pollTimer.isActive()) this->pollTimer.start();
 	else if (!polling) this->pollTimer.stop();
 }
@@ -532,7 +733,7 @@ LRESULT CALLBACK InputMaskTracker::mouseHookProc(int code, WPARAM wParam, LPARAM
 
 		const auto swallowed = SuperDragManager::onMouseHook(wParam, info);
 		noteSwallowedMouseButton(wParam, info->mouseData, swallowed);
-		if (cursorWakeDue()) wakeTracker();
+		if (cursorWakeDue() || masksNeedEvaluation(info->pt)) wakeTracker();
 		if (swallowed) return 1;
 		DesktopDropManager::onMouseHook(wParam, info);
 	}

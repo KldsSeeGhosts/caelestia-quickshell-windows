@@ -75,6 +75,8 @@ bool relayConnected() { return fakeRelayConnected; }
 
 namespace qs::windows {
 void prioritizeInputThread(int) {}
+HWND hwndOf(const QWindow*) { return nullptr; }
+void setExStyleBits(HWND, LONG_PTR, bool) {}
 bool SuperDragManager::onMouseHook(WPARAM, const MSLLHOOKSTRUCT*) { return false; }
 void SuperDragManager::onHookStopped() {}
 void DesktopDropManager::onMouseHook(WPARAM, const MSLLHOOKSTRUCT*) {}
