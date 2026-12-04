@@ -1,5 +1,8 @@
 #pragma once
 
+#ifdef QS_TEST
+#include <optional>
+#endif
 #include <thread>
 
 #include <qt_windows.h>
@@ -71,6 +74,13 @@ public:
 	static LRESULT CALLBACK dispatchMouseHookForTesting(int code, WPARAM message, LPARAM data) {
 		return mouseHookProc(code, message, data);
 	}
+
+	// Drive real window evaluation in a private desktop fixture without a hook
+	// or changing the system cursor.
+	void setCursorForTesting(POINT cursor) {
+		this->testCursor = cursor;
+		this->refresh();
+	}
 #endif
 
 signals:
@@ -119,6 +129,9 @@ private:
 	QTimer pollTimer;
 	QTimer cursorTrailTimer;
 	QTimer lateReportTimer;
+#ifdef QS_TEST
+	std::optional<POINT> testCursor;
+#endif
 };
 
 } // namespace qs::windows

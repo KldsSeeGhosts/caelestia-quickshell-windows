@@ -401,6 +401,13 @@ void InputMaskTracker::remove(QWindow* window) {
 void InputMaskTracker::refresh() {
 	this->publish();
 
+#ifdef QS_TEST
+	if (this->testCursor) {
+		this->evaluate(*this->testCursor);
+		return;
+	}
+#endif
+
 	POINT cursor {};
 	if (!GetCursorPos(&cursor)) return;
 	this->evaluate(cursor);
@@ -414,7 +421,7 @@ void InputMaskTracker::publish() {
 		auto* window = entry.window.data();
 		auto* hwnd = hwndOf(window);
 		RECT bounds {};
-		if (hwnd == nullptr || !window->isVisible() || !GetWindowRect(hwnd, &bounds)) continue;
+		if (hwnd == nullptr || !IsWindowVisible(hwnd) || !GetWindowRect(hwnd, &bounds)) continue;
 
 		next.push_back({
 		    .hwnd = hwnd, .bounds = bounds, .region = entry.region, .dpr = window->devicePixelRatio()
@@ -518,7 +525,7 @@ void InputMaskTracker::evaluate(POINT cursor) {
 
 		auto* hwnd = hwndOf(window);
 
-		if (hwnd == nullptr || !window->isVisible()) {
+		if (hwnd == nullptr || !IsWindowVisible(hwnd)) {
 			++it;
 			continue;
 		}
@@ -577,6 +584,10 @@ void InputMaskTracker::evaluate(POINT cursor) {
 }
 
 void InputMaskTracker::updateHookState() {
+#ifdef QS_TEST
+	if (this->testCursor) return;
+#endif
+
 	auto needed = !this->entries.isEmpty() || buttonWatchers.load() > 0 || this->cursorWatchers > 0
 	           || this->monitorWatchers > 0 || this->hookHolders > 0;
 

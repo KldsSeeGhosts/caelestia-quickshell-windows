@@ -736,10 +736,6 @@ qs_windows_test(EXECUTABLE native_lifetime WIN32_DEFS
 	LIBRARIES Qt6::Core Qt6::Test user32
 )
 
-qs_windows_test(EXECUTABLE input_region WIN32_DEFS
-	LIBRARIES Qt6::Gui Qt6::Test user32 gdi32
-)
-
 qs_windows_test(PORTABLE mpris_status
 	SOURCES ${QS_WINDOWS_SRC}/services/mpris/backend_status.hpp
 	INCLUDES ${QS_WINDOWS_SRC}/services/mpris
@@ -1317,6 +1313,14 @@ set(QS_PERF_WINDOW_FIXTURE_INCLUDES ${QS_WINDOWS_SRC}/.. ${QS_WINDOWS_SRC}/../co
 set(QS_PERF_WINDOW_FIXTURE_LIBRARIES
 		Qt6::Gui Qt6::GuiPrivate Qt6::Qml Qt6::Quick Qt6::QuickPrivate Qt6::Test user32 advapi32 dwmapi
 		ole32 oleaut32 shell32 shlwapi gdi32 windowsapp runtimeobject CoreMessaging
+)
+
+qs_windows_test(EXECUTABLE input_region WIN32_DEFS WINDOWS_INCLUDE
+	SOURCES ${QS_PERF_WINDOW_FIXTURE_SOURCES}
+	DEFINITIONS QS_TEST
+	INCLUDES ${QS_PERF_WINDOW_FIXTURE_INCLUDES}
+	LIBRARIES ${QS_PERF_WINDOW_FIXTURE_LIBRARIES}
+	ENVIRONMENT QT_QPA_PLATFORM=windows QT_QUICK_BACKEND=software QSG_RENDER_LOOP=basic
 )
 
 qs_windows_test(EXECUTABLE appbar_exclusion WIN32_DEFS WINDOWS_INCLUDE
