@@ -163,11 +163,13 @@ void resetAll(bool enableTracing) {
 	timing::reset();
 
 	gStopRequested.store(false);
-	gSnapshot.store(nullptr);
+	KeyboardHook::setSnapshot(nullptr);
 	gEscapeFilter.store(nullptr);
 	gEscapeClaimed = false;
 	gWin = {};
-	gWinDown.store(false);
+	for (auto& press: gWinPress) press.store(0);
+	gWinGapTick.store(0);
+	gAppliedWinGap = 0;
 	gHeld.fill({});
 	for (auto& masked: gMaskHeld) masked = false;
 	for (auto& down: gPhysicalDown) down.store(false);
@@ -583,8 +585,10 @@ private slots:
 		KBDLLHOOKSTRUCT info {.vkCode = VK_LWIN, .time = 50'000};
 		auto data = reinterpret_cast<LPARAM>(&info);
 		QCOMPARE(hookProc(HC_ACTION, WM_KEYDOWN, data), LRESULT(0)); // Unverified foreground.
+		gFake.keyDown[VK_LWIN] = true; // Windows applies the passed-through down after the callback.
 		info.flags = LLKHF_UP;
 		QCOMPARE(hookProc(HC_ACTION, WM_KEYUP, data), LRESULT(0));
+		gFake.keyDown[VK_LWIN] = false;
 
 		gForegroundIntegrity.publish(
 		    gForegroundEpoch.load(),

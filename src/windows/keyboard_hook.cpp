@@ -32,7 +32,26 @@ namespace input_timing = qs::windows::input_timing;
 
 Q_LOGGING_CATEGORY(logKeyboardHook, "quickshell.windows.hotkeys", QtInfoMsg);
 
-std::atomic<std::shared_ptr<const HookSnapshot>> gSnapshot; // NOLINT
+SRWLOCK gSnapshotLock = SRWLOCK_INIT; // NOLINT
+std::shared_ptr<const HookSnapshot> gSnapshot; // NOLINT
+
+std::shared_ptr<const HookSnapshot> routingSnapshot() {
+	AcquireSRWLockShared(&gSnapshotLock);
+	auto snapshot = gSnapshot;
+	ReleaseSRWLockShared(&gSnapshotLock);
+	return snapshot;
+}
+
+// A configuration publish must never hold up the low-level hook. Keep the
+// snapshot pinned without refcounting or freeing it on the callback thread.
+struct HookRoutingRead {
+	bool locked = TryAcquireSRWLockShared(&gSnapshotLock) != FALSE;
+	~HookRoutingRead() { release(); }
+	const HookSnapshot* get() const { return locked ? gSnapshot.get() : nullptr; }
+	void release() {
+		if (std::exchange(locked, false)) ReleaseSRWLockShared(&gSnapshotLock);
+	}
+};
 std::atomic<HWND> gTarget = nullptr;                         // NOLINT
 std::atomic<UINT> gMessageBase = 0;                          // NOLINT
 std::atomic<DWORD> gThreadId = 0;                            // NOLINT
@@ -55,6 +74,7 @@ struct HeldKey {
 	uint32_t serial = 0;
 	DWORD lastTime = 0;
 	bool active = false;
+	bool super = false;
 };
 
 std::array<HeldKey, 256> gHeld {}; // NOLINT
@@ -80,9 +100,14 @@ struct WinKey {
 	// repeat, chord or release into a hook-owned gesture.
 	bool bypassed = false;
 	DWORD lastTime = 0;
+	uint64_t pressTick = 0;
 };
 std::array<WinKey, 2> gWin {}; // NOLINT
-std::atomic<bool> gWinDown = false; // NOLINT
+// High bits: original press tick. Low bit: the hook swallowed the down.
+// Only a hook-observed, eligible hold is published to the mouse thread.
+std::array<std::atomic<uint64_t>, 2> gWinPress {}; // NOLINT
+std::atomic<uint64_t> gWinGapTick = 0; // NOLINT
+uint64_t gAppliedWinGap = 0; // NOLINT
 bool gReplayed[256] = {}; // NOLINT
 
 // Set only while a caller waits for physical keys to come up. Posting every
@@ -103,6 +128,7 @@ bool gPhysicalSwallowed[256] = {};       // NOLINT
 // cannot slip between them.
 constexpr UINT WM_QS_ARM_OBSERVER = WM_APP + 0x40;
 constexpr UINT WM_QS_REFRESH_FOREGROUND = WM_APP + 0x41;
+constexpr UINT WM_QS_RECONCILE_WIN = WM_APP + 0x42;
 constexpr DWORD HOOK_START_TIMEOUT_MS = 5000;
 constexpr DWORD HOOK_STOP_TIMEOUT_MS = 250;
 constexpr DWORD OBSERVER_TIMEOUT_MS = 250;
@@ -256,6 +282,16 @@ constexpr auto HOOK_MONITOR_CLASS = L"QuickshellLowLevelHookMonitor";
 [[nodiscard]] constexpr uint64_t tick64FromMessageTime(DWORD messageTime, uint64_t now) {
 	const auto delta = static_cast<int32_t>(messageTime - static_cast<DWORD>(now));
 	return static_cast<uint64_t>(static_cast<int64_t>(now) + delta);
+}
+
+void noteWinInputGap(uint64_t tick) {
+	auto previous = gWinGapTick.load();
+	while (previous < tick && !gWinGapTick.compare_exchange_strong(previous, tick)) {}
+	if (previous >= tick) return;
+	// A silently removed hook can still have a live message pump. Wake it
+	// so its holds and observer catch up even if no more callbacks arrive.
+	if (const auto thread = gThreadId.load(); thread != 0)
+		PostThreadMessageW(thread, WM_QS_RECONCILE_WIN, 0, 0);
 }
 
 enum class WinHistoryEvent : uint64_t {
@@ -488,6 +524,7 @@ struct HookRecovery {
 					return false;
 				}
 				if (now - this->unmatchedSince < HOOK_UNMATCHED_GRACE_MS) return false;
+				if (keyboard) noteWinInputGap(this->rawTick);
 				if (keyboard && ownWindow) {
 					// Another hook may bypass us only while our windows have focus.
 					// Keep the installed hook and let the panel handle its own Win
@@ -900,12 +937,21 @@ void updateWinLeaseTimer() {
 
 bool isDown(int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; }
 
+constexpr int winVk(size_t side) { return side == 0 ? VK_LWIN : VK_RWIN; }
+
+bool trustedWinDown(size_t side) {
+	const auto press = gWinPress[side].load();
+	if ((press >> 1) <= gWinGapTick.load()) return false;
+	// Windows cannot confirm a swallowed down. It can confirm a native down.
+	return (press & 1) != 0 || isDown(winVk(side));
+}
+
 uint8_t heldModifiers() {
 	uint8_t mods = 0;
 	if (isDown(VK_CONTROL)) mods |= ModCtrl;
 	if (isDown(VK_MENU)) mods |= ModAlt;
 	if (isDown(VK_SHIFT)) mods |= ModShift;
-	if (gWinDown.load() || isDown(VK_LWIN) || isDown(VK_RWIN)) mods |= ModSuper;
+	if (KeyboardHook::superDown()) mods |= ModSuper;
 	return mods;
 }
 
@@ -1052,7 +1098,7 @@ bool defersSuper(const HookSnapshot& snapshot) {
 
 std::shared_ptr<const HookSnapshot> activeSuperTapSnapshot() {
 	if (!KeyboardHook::isRunning()) return {};
-	auto snapshot = gSnapshot.load(std::memory_order_acquire);
+	auto snapshot = routingSnapshot();
 	return snapshot != nullptr && defersSuper(*snapshot) ? snapshot : nullptr;
 }
 
@@ -1060,6 +1106,7 @@ void cancelWin(const HookSnapshot* snapshot, bool releaseReplayed = true) {
 	for (size_t i = 0; i < gWin.size(); i++) {
 		const auto vk = i == 0 ? VK_LWIN : VK_RWIN;
 		auto& key = gWin[i];
+		gWinPress[i].store(0);
 		if (releaseReplayed && key.consumed && key.forwarded) {
 			auto input = chordInput(vk, true);
 			if (foregroundAllowsReplay()) SendInput(1, &input, sizeof(INPUT));
@@ -1070,7 +1117,6 @@ void cancelWin(const HookSnapshot* snapshot, bool releaseReplayed = true) {
 		}
 		key = {};
 	}
-	gWinDown.store(false);
 	updateWinLeaseTimer();
 	if ((gHoldActive & ModSuper) != 0) {
 		gHoldActive &= ~ModSuper;
@@ -1081,15 +1127,62 @@ void cancelWin(const HookSnapshot* snapshot, bool releaseReplayed = true) {
 	gSuperChordConsumed = false;
 }
 
-bool expireWin(DWORD now) {
+// Called only on the keyboard thread. A foreground message invalidates the
+// published press immediately, even if Windows has removed this hook.
+void reconcileWin(const HookSnapshot& snapshot) {
+	const auto gap = gWinGapTick.load();
+	const auto newGap = gap > gAppliedWinGap;
+	bool lost = false;
+	for (size_t i = 0; i < gWin.size(); ++i) {
+		auto& key = gWin[i];
+		const auto vk = winVk(i);
+		if (!key.down && !newGap) continue;
+		const bool systemDown = isDown(vk);
+		if (key.down && key.pressTick > gap && (key.consumed || systemDown)) continue;
+
+		// Resample, but don't take ownership of a down not seen by the hook.
+		// The release may already have reached Windows. Do not inject here.
+		lost |= key.down;
+		key = {};
+		gWinPress[i].store(0);
+		gPhysicalSwallowed[vk] = false;
+		gPhysicalDown[vk].store(systemDown, std::memory_order_release);
+	}
+	gAppliedWinGap = gap;
+	if (!lost && !newGap) return;
+
+	if (lost) {
+		if (gTapCandidate == ModSuper) gTapCandidate = 0;
+		if ((gHoldActive & ModSuper) != 0) {
+			gHoldActive &= ~ModSuper;
+			postAll(snapshot, HookTrigger::Hold, ModSuper, HookReleased);
+		}
+		gSuperChordConsumed = false;
+		gSuppressLoneSuperTap.store(false);
+		gTaskbarFilter.reset();
+		std::ranges::fill(gMaskHeld, false);
+	}
+	for (size_t vk = 0; vk < gHeld.size(); ++vk) {
+		auto& held = gHeld[vk];
+		if (!held.active || !held.super) continue;
+		if (!lost && static_cast<int32_t>(held.lastTime - static_cast<DWORD>(gap)) > 0) continue;
+		held.active = false;
+		gPhysicalSwallowed[vk] = false;
+		gPhysicalDown[vk].store(isDown(static_cast<int>(vk)), std::memory_order_release);
+		post(HookReleased, held.id, held.serial);
+	}
+	if (auto* observer = gInputObserver.load(); observer != nullptr)
+		postObserverMessage(observer, gInputObserverResetMessage.load(), 0, false);
+}
+
+bool expireWin(DWORD now, const HookSnapshot* snapshot) {
 	for (size_t i = 0; i < gWin.size(); ++i) {
 		const auto& key = gWin[i];
 		if (!key.down || now - key.lastTime < WIN_LEASE_MS) continue;
 		// The lease recovers missing releases. A native down Windows still
 		// reports is not missing and must remain outside routing.
 		if (!key.consumed && isDown(i == 0 ? VK_LWIN : VK_RWIN)) continue;
-		auto snapshot = gSnapshot.load(std::memory_order_acquire);
-		cancelWin(snapshot.get());
+		cancelWin(snapshot);
 		return true;
 	}
 	return false;
@@ -1122,10 +1215,11 @@ void seedPhysicalState(DWORD now) {
 	for (size_t i = 0; i < gWin.size(); ++i) {
 		const auto vk = i == 0 ? VK_LWIN : VK_RWIN;
 		if (gPhysicalDown[vk].load(std::memory_order_acquire)) {
-			gWin[i] = {.down = true, .bypassed = true, .lastTime = now};
+			gWin[i] = {.down = true, .bypassed = true, .lastTime = now,
+			           .pressTick = tick64FromMessageTime(now, GetTickCount64())};
 		}
 	}
-	gWinDown.store(gWin[0].down || gWin[1].down);
+	gAppliedWinGap = gWinGapTick.load();
 	updateWinLeaseTimer();
 }
 
@@ -1145,13 +1239,11 @@ void reconcilePhysicalState() {
 // Cancel local ownership. On the same desktop, close any native chord the
 // hook had already replayed; on a desktop switch, never inject into the new one.
 void resetPhysicalState(bool releaseReplayed = true) {
-	auto snapshot = gSnapshot.load(std::memory_order_acquire);
+	auto snapshot = routingSnapshot();
 	// Routing may already have been removed by unregisterAll. Physical input
 	// ownership still has to be closed, including forwarded Win-downs.
 	cancelWin(snapshot.get(), releaseReplayed);
 
-	gWin = {};
-	gWinDown.store(false);
 	gHeld.fill({});
 	for (auto& masked: gMaskHeld) masked = false;
 	gTapCandidate = 0;
@@ -1177,6 +1269,8 @@ void resetPhysicalState(bool releaseReplayed = true) {
 void armObserver(InputObserverRequest& request) {
 	using State = InputObserverRequest::State;
 	if (request.state.load() != State::Pending) return;
+	auto snapshot = routingSnapshot();
+	reconcileWin(snapshot ? *snapshot : gNoRouting);
 	reconcilePhysicalState();
 	request.keys = physicalKeys();
 	gInputObserverMessage.store(request.keyMessage, std::memory_order_relaxed);
@@ -1189,7 +1283,7 @@ void armObserver(InputObserverRequest& request) {
 }
 
 void notifyInputReset() {
-	if (auto snapshot = gSnapshot.load(std::memory_order_acquire)) {
+	if (auto snapshot = routingSnapshot()) {
 		post(HookReset, 0, snapshot->serial);
 	}
 
@@ -1237,7 +1331,7 @@ LRESULT forwardWin(const KBDLLHOOKSTRUCT* info, bool mask) {
 	for (size_t i = 0; i < gWin.size(); i++) {
 		// Only a down this hook swallowed is deferred and still needs replaying.
 		// A down that reached Windows directly must not be sent twice.
-		if (gWin[i].down && gWin[i].consumed && !gWin[i].forwarded) {
+		if (gWin[i].consumed && !gWin[i].forwarded && trustedWinDown(i)) {
 			inputs[count++] = chordInput(i == 0 ? VK_LWIN : VK_RWIN, false);
 		}
 	}
@@ -1288,6 +1382,8 @@ WinDecision onWin(
 	auto reasons = winIntegrityReason(integrity);
 	const auto allowed = integrity == ForegroundIntegrity::KnownAllowed;
 	if (!up) {
+		const auto tick = tick64FromMessageTime(info->time, GetTickCount64());
+		if (tick <= gWinGapTick.load()) return {.reasons = reasons | input_timing::FlagWinOwnershipLost};
 		// As with ordinary held binds, a new press after a typematic-sized
 		// gap can recover an unseen release, unless Windows still sees the
 		// forwarded down. Never switch ownership of its typematic repeats.
@@ -1306,10 +1402,11 @@ WinDecision onWin(
 		}
 		// A new gesture without a validated foreground passes through. Even
 		// if validation arrives before key-up, don't claim this sequence.
-		if (!allowed || systemDown || other.bypassed) {
+		if (!allowed || systemDown || other.bypassed
+		    || (!other.down && isDown(winVk(1 - index))))
+		{
 			gTapCandidate = 0;
-			key = {.down = true, .bypassed = true, .lastTime = info->time};
-			gWinDown.store(true);
+			key = {.down = true, .bypassed = true, .lastTime = info->time, .pressTick = tick};
 			return {.reasons = reasons | (systemDown ? input_timing::FlagWinOwnershipLost : 0u)};
 		}
 		// Physical Super state is tracked even when routing owns no Super
@@ -1327,8 +1424,9 @@ WinDecision onWin(
 				gTapStart = info->time;
 			}
 		}
-		key = {.down = true, .forwarded = !deferDown, .consumed = deferDown, .lastTime = info->time};
-		gWinDown.store(true);
+		key = {.down = true, .forwarded = !deferDown, .consumed = deferDown, .lastTime = info->time,
+		       .pressTick = tick};
+		gWinPress[index].store((tick << 1) | deferDown);
 		if (!other.down) {
 			if (auto* callback = gSuperPressed.load(std::memory_order_acquire)) callback();
 		}
@@ -1359,7 +1457,7 @@ WinDecision onWin(
 	auto bypassed = key.bypassed;
 	auto chordConsumed = gSuperChordConsumed;
 	key = {};
-	gWinDown.store(other.down);
+	gWinPress[index].store(0);
 	// If the down never reached Windows, its up belongs to the hook even if
 	// focus changed. Otherwise Windows must receive the up. Only native
 	// chords explicitly replayed or masked by this hook can replace it.
@@ -1671,14 +1769,15 @@ LRESULT onKey(
 		held.active = false;
 	}
 
-	if (blocked) return taskbar.swallow ? 1 : 0;
-
 	auto mods = heldModifiers();
 
 	// The native Win down reached the window but not onWin(). Record the
 	// chord even if a registered or system hotkey keeps it from the panel.
-	if ((mods & ModSuper) != 0 && !gWinDown.load())
+	if ((mods & ModSuper) == 0 && (isDown(VK_LWIN) || isDown(VK_RWIN))) {
 		recordWinHistory(info->time, WinHistoryEvent::ChordDown);
+		return 0; // An unowned native Win-down must not match any shell bind.
+	}
+	if (blocked) return taskbar.swallow ? 1 : 0;
 
 	if (vk == VK_DELETE && (mods & ModCtrl) != 0 && (mods & ModAlt) != 0) return 0;
 
@@ -1703,7 +1802,13 @@ LRESULT onKey(
 		// A newly installed route cannot take over a native down or repeat.
 		if (isDown(vk)) continue;
 
-		held = HeldKey {.id = trigger.id, .serial = snapshot.serial, .lastTime = info->time, .active = true};
+		held = HeldKey {
+		    .id = trigger.id,
+		    .serial = snapshot.serial,
+		    .lastTime = info->time,
+		    .active = true,
+		    .super = (mods & ModSuper) != 0,
+		};
 		post(HookPressed, trigger.id, snapshot.serial);
 
 		if ((mods & ModAlt) != 0 || gWin[0].forwarded || gWin[1].forwarded) injectMask();
@@ -1770,7 +1875,6 @@ LRESULT CALLBACK hookProc(int code, WPARAM wParam, LPARAM lParam) {
 			if (mod == ModSuper) {
 				auto& key = gWin[vk == VK_LWIN ? 0 : 1];
 				if (key.bypassed) key = {};
-				gWinDown.store(gWin[0].down || gWin[1].down);
 				updateWinLeaseTimer();
 			}
 			if ((mod == ModAlt || mod == ModSuper) && !gPhysicalSwallowed[vk]) {
@@ -1816,9 +1920,11 @@ LRESULT CALLBACK hookProc(int code, WPARAM wParam, LPARAM lParam) {
 	const auto up = (info->flags & LLKHF_UP) != 0;
 	const auto win = info->vkCode == VK_LWIN || info->vkCode == VK_RWIN;
 	if (win) recordWinHistory(info->time, winEdge(info->vkCode, up));
-	auto snapshot = gSnapshot.load(std::memory_order_acquire);
+	HookRoutingRead read;
+	auto* snapshot = read.get();
 	auto& routing = snapshot != nullptr ? *snapshot : gNoRouting;
-	auto integrity = foregroundIntegrity();
+	reconcileWin(routing);
+	auto integrity = read.locked ? foregroundIntegrity() : ForegroundIntegrity::Unknown;
 	auto blocked = integrity != ForegroundIntegrity::KnownAllowed || gWin[0].bypassed || gWin[1].bypassed;
 	auto swallow = 0;
 	uint32_t winReasons = 0;
@@ -1882,7 +1988,7 @@ LRESULT CALLBACK hookProc(int code, WPARAM wParam, LPARAM lParam) {
 		}
 		auto bit = modifierBit(info->vkCode);
 
-		if (expireWin(info->time)) winReasons |= input_timing::FlagWinOwnershipLost;
+		if (expireWin(info->time, snapshot)) winReasons |= input_timing::FlagWinOwnershipLost;
 		if (bit == ModSuper) {
 			auto decision = onWin(routing, info, up, integrity, taskbar.maskedRelease);
 			swallow = decision.swallow ? 1 : 0;
@@ -1932,6 +2038,7 @@ LRESULT CALLBACK hookProc(int code, WPARAM wParam, LPARAM lParam) {
 		return 1;
 	}
 
+	read.release();
 	if (!trace) return CallNextHookEx(nullptr, code, wParam, lParam);
 
 	const uint64_t beforeNextNs = input_timing::nowNs();
@@ -2029,9 +2136,18 @@ void hookThreadMain(uint64_t generation) {
 				armObserver(*request);
 			continue;
 		}
+		if (msg.message == WM_QS_RECONCILE_WIN) {
+			if (!gStopRequested.load()) {
+				auto snapshot = routingSnapshot();
+				reconcileWin(snapshot ? *snapshot : gNoRouting);
+			}
+			continue;
+		}
 		if (msg.message == WM_TIMER && gWinLeaseTimer != 0 && msg.wParam == gWinLeaseTimer) {
+			auto snapshot = routingSnapshot();
+			reconcileWin(snapshot ? *snapshot : gNoRouting);
 			const auto startNs = input_timing::enabled() ? input_timing::nowNs() : 0;
-			if (expireWin(GetTickCount()) && startNs != 0) {
+			if (expireWin(GetTickCount(), snapshot.get()) && startNs != 0) {
 				input_timing::record(
 				    input_timing::TimingKind::HookWatchdog,
 				    startNs,
@@ -2223,16 +2339,19 @@ bool ForegroundWinGuard::handleMessage(const MSG& msg) {
 		this->reset();
 		return false;
 	}
-	const auto snapshot = activeSuperTapSnapshot();
-	if (snapshot == nullptr) {
-		this->reset();
-		return false;
-	}
 	const auto tick = tick64FromMessageTime(static_cast<DWORD>(GetMessageTime()), GetTickCount64());
 	const auto maskedUp = up && ownInjection && hookSawWinEvent(maskedWinUp(msg.wParam), tick);
 	if (!maskedUp && (ownInjection || hookSawWinEvent(winEdge(msg.wParam, up), tick))) {
 		// Only the masked release for a missed down may complete a panel tap.
 		// Ordinary hook-owned edges and replays must never produce a second tap.
+		this->reset();
+		return false;
+	}
+	// This is input evidence even in native Start mode or while the hook
+	// thread is unavailable. The GUI never mutates hook-owned state directly.
+	if (!maskedUp) noteWinInputGap(tick);
+	const auto snapshot = activeSuperTapSnapshot();
+	if (snapshot == nullptr) {
 		this->reset();
 		return false;
 	}
@@ -2261,7 +2380,7 @@ bool ForegroundWinGuard::handleMessage(const MSG& msg) {
 
 		const auto otherWin = msg.wParam == VK_LWIN ? VK_RWIN : VK_LWIN;
 		const auto keyDown = [](int vk) { return (GetKeyState(vk) & 0x8000) != 0; };
-		if ((this->tapKey != 0 && this->tapKey != msg.wParam) || gWinDown.load()
+		if ((this->tapKey != 0 && this->tapKey != msg.wParam) || KeyboardHook::superDown()
 		    || keyDown(otherWin) || keyDown(VK_CONTROL)
 		    || keyDown(VK_SHIFT) || keyDown(VK_MENU))
 		{
@@ -2350,11 +2469,14 @@ bool KeyboardHook::anyTrackedKeyDown() {
 bool KeyboardHook::foregroundBlocked() { return !foregroundAllowsReplay(); }
 uint64_t KeyboardHook::activeHookGeneration() { return gHookGeneration.load(); }
 bool KeyboardHook::superDown() {
-	return gWinDown.load() || isDown(VK_LWIN) || isDown(VK_RWIN);
+	return !gStopRequested.load() && (trustedWinDown(0) || trustedWinDown(1));
 }
+uint64_t KeyboardHook::superInputGap() { return gWinGapTick.load(); }
 
 void KeyboardHook::setSnapshot(std::shared_ptr<const HookSnapshot> snapshot) {
-	gSnapshot.store(std::move(snapshot), std::memory_order_release);
+	AcquireSRWLockExclusive(&gSnapshotLock);
+	gSnapshot.swap(snapshot);
+	ReleaseSRWLockExclusive(&gSnapshotLock);
 }
 
 void KeyboardHook::noteSuperChord() { gSuppressLoneSuperTap.store(true); }

@@ -383,8 +383,9 @@ public:
 	[[nodiscard]] static bool anyTrackedKeyDown();
 	[[nodiscard]] static bool foregroundBlocked();
 	[[nodiscard]] static uint64_t activeHookGeneration();
-	// Physical Win state also includes downs deferred by the keyboard hook.
+	// An eligible, uninterrupted Win press observed by the keyboard hook.
 	[[nodiscard]] static bool superDown();
+	[[nodiscard]] static uint64_t superInputGap();
 
 	// Shared ownership independent of the hotkey manager's binds. `retain`
 	// starts the hook when nothing else has it running, `release` stops it only

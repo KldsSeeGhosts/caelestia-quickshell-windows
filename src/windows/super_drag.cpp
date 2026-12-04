@@ -20,6 +20,7 @@
 #include "input_mask.hpp"
 #include "keyboard_hook.hpp"
 #include "super_drag_flags.hpp"
+#include "super_drag_input.hpp"
 #include "super_drag_wait.hpp"
 #include "tiling.hpp"
 #include "util.hpp"
@@ -43,6 +44,7 @@ constexpr UINT WM_SD_TARGET_EVENT = WM_APP + 5;
 constexpr UINT WM_SD_PLACED = WM_APP + 6;
 constexpr UINT WM_SD_CANCEL = WM_APP + 7;
 constexpr UINT WM_SD_PROBE = WM_APP + 8;
+constexpr UINT WM_SD_PROBE_CURSOR = WM_APP + 9;
 
 constexpr UINT WM_SD_STARTED = WM_APP + 1;
 constexpr UINT WM_SD_TILED_RESIZE = WM_APP + 2;
@@ -83,13 +85,7 @@ std::atomic<bool> gProbePending = false; // NOLINT
 std::atomic<HWND> gApprovedTarget = nullptr; // NOLINT
 std::atomic<DWORD> gApprovedPid = 0; // NOLINT
 
-struct HookState {
-	bool active = false;
-	bool resize = false;
-	DWORD lastProbe = 0;
-};
-
-HookState gHook; // NOLINT
+SuperDragHookState gHook; // NOLINT
 
 uint64_t pack(LONG x, LONG y) {
 	return (static_cast<uint64_t>(static_cast<uint32_t>(x)) << 32) | static_cast<uint32_t>(y);
@@ -214,8 +210,7 @@ void scheduleProbe(POINT point) {
 }
 
 void probeOnSuperPress() {
-	POINT point {};
-	if (gEnabled.load() && superAlone() && GetPhysicalCursorPos(&point)) scheduleProbe(point);
+	if (gEnabled.load()) postWorker(WM_SD_PROBE_CURSOR, 0, 0);
 }
 
 enum class DragPhase : uint8_t {
@@ -1071,6 +1066,11 @@ void SuperDragManager::workerMain() {
 				gProbePending.store(false);
 				probeDragTarget(windowAt(unpack(gProbePoint.load())));
 				break;
+			case WM_SD_PROBE_CURSOR: {
+				POINT point {};
+				if (GetPhysicalCursorPos(&point)) probeDragTarget(windowAt(point));
+				break;
+			}
 			default: DispatchMessageW(&msg); break;
 			}
 			pumpDrag(drag);
@@ -1081,7 +1081,20 @@ void SuperDragManager::workerMain() {
 bool SuperDragManager::onMouseHook(WPARAM message, const MSLLHOOKSTRUCT* info) {
 	auto& hook = gHook;
 
+	if (hook.active && message == hook.pressMessage() && (info->flags & LLMHF_INJECTED) == 0) {
+		// Physical mouse buttons do not repeat. The old up was missed; end
+		// that drag without eating this new click.
+		onHookStopped();
+	}
+
 	if (hook.active) {
+		if (hook.keyboardGeneration != hotkeys::KeyboardHook::activeHookGeneration()
+		    || hook.winInputGap != hotkeys::KeyboardHook::superInputGap())
+		{
+			// End movement, but still own the up for the down we swallowed.
+			if (!gCancelled.exchange(true))
+				postWorker(WM_SD_END, 0, static_cast<LPARAM>(gCursor.load()));
+		}
 		if (message == WM_MOUSEMOVE) {
 			if (gCancelled.load()) return false;
 			gCursor.store(pack(info->pt));
@@ -1089,7 +1102,7 @@ bool SuperDragManager::onMouseHook(WPARAM message, const MSLLHOOKSTRUCT* info) {
 			return false;
 		}
 
-		if (message == (hook.resize ? WM_RBUTTONUP : WM_LBUTTONUP)) {
+		if (message == hook.releaseMessage()) {
 			hook.active = false;
 			gDragLive.store(false);
 			// A cancelled drag already ended; its release only needs swallowing.
@@ -1097,7 +1110,7 @@ bool SuperDragManager::onMouseHook(WPARAM message, const MSLLHOOKSTRUCT* info) {
 			return true;
 		}
 
-		return message == (hook.resize ? WM_RBUTTONDOWN : WM_LBUTTONDOWN);
+		return message == hook.pressMessage();
 	}
 
 	if (!gEnabled.load(std::memory_order_relaxed)) return false;
@@ -1111,7 +1124,10 @@ bool SuperDragManager::onMouseHook(WPARAM message, const MSLLHOOKSTRUCT* info) {
 
 	auto resize = message == WM_RBUTTONDOWN;
 	if (message != WM_LBUTTONDOWN && !resize) return false;
-	if (!superAlone()) return false;
+	const auto generation = hotkeys::KeyboardHook::activeHookGeneration();
+	const auto gap = hotkeys::KeyboardHook::superInputGap();
+	if (!SuperDragHookState::canStart(message, superAlone(), isDown(resize ? VK_RBUTTON : VK_LBUTTON)))
+		return false;
 
 	auto* hwnd = windowAt(info->pt);
 	DWORD pid = 0;
@@ -1124,6 +1140,9 @@ bool SuperDragManager::onMouseHook(WPARAM message, const MSLLHOOKSTRUCT* info) {
 	}
 	if (resize && (IsZoomed(hwnd) || !(GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_THICKFRAME)))
 		return false;
+	if (generation != hotkeys::KeyboardHook::activeHookGeneration()
+	    || gap != hotkeys::KeyboardHook::superInputGap() || !superAlone())
+		return false;
 
 	gCursor.store(pack(info->pt));
 
@@ -1134,6 +1153,8 @@ bool SuperDragManager::onMouseHook(WPARAM message, const MSLLHOOKSTRUCT* info) {
 
 	hook.active = true;
 	hook.resize = resize;
+	hook.keyboardGeneration = generation;
+	hook.winInputGap = gap;
 	gCancelled.store(false);
 	gDragLive.store(true);
 	hotkeys::KeyboardHook::noteSuperChord();

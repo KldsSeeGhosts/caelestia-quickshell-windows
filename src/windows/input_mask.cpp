@@ -34,6 +34,7 @@ constexpr UINT WM_QS_BUTTON_PRESSED = WM_APP + 2;
 constexpr UINT WM_QS_HOOK_FAILED = WM_APP + 3;
 constexpr UINT WM_QS_MONITOR_CHANGED = WM_APP + 4;
 constexpr UINT WM_QS_HOOK_READY = WM_APP + 5;
+constexpr UINT WM_QS_LATE_INPUT = WM_APP + 6;
 constexpr auto MESSAGE_WINDOW_CLASS = L"QuickshellInputMaskTracker";
 constexpr int CURSOR_INTERVAL_MS = 33;
 constexpr quint64 HOOK_READY_TIMEOUT_MS = 5000;
@@ -91,10 +92,10 @@ std::atomic<DWORD> worstLateMs = 0;       // NOLINT
 // Late events are recorded on the input hook threads, but the report timer
 // lives on the tracker's thread, which is the application thread. The mark
 // turns a storm of late events into one wakeup per report window and an idle
-// shell into no wakeups at all. The owner is written and cleared on that same
-// thread, so a queued wakeup never outlives the tracker.
+// shell into no wakeups at all. Post to its native window rather than taking
+// Qt's event-queue lock or allocating an event on a low-level hook thread.
 std::atomic<bool> lateReportArmed = false;                // NOLINT
-std::atomic<InputMaskTracker*> lateReportOwner = nullptr; // NOLINT
+std::atomic<HWND> lateReportTarget = nullptr;              // NOLINT
 
 QPoint localPoint(POINT cursor, const RECT& rect, qreal dpr) {
 	return QPoint(
@@ -154,8 +155,10 @@ void noteSwallowedMouseButton(WPARAM message, DWORD mouseData, bool swallowed) {
 	if (message == WM_LBUTTONDOWN || message == WM_RBUTTONDOWN || message == WM_MBUTTONDOWN
 	    || message == WM_XBUTTONDOWN)
 	{
-		// Windows tracks ordinary presses even when this hook misses the release.
+		// An ordinary down replaces a swallowed sequence if its release was
+		// missed. Windows tracks the new press itself.
 		if (swallowed) swallowedButtonsDown.fetch_or(bit, std::memory_order_relaxed);
+		else swallowedButtonsDown.fetch_and(~bit, std::memory_order_relaxed);
 	} else {
 		swallowedButtonsDown.fetch_and(~bit, std::memory_order_relaxed);
 	}
@@ -217,18 +220,14 @@ void noteHookDelay(bool keyboard, DWORD eventTime) {
 void InputMaskTracker::requestLateReport() {
 	if (lateReportArmed.exchange(true, std::memory_order_relaxed)) return;
 
-	auto* app = QCoreApplication::instance();
-	if (app != nullptr
-	    && QMetaObject::invokeMethod(app, &InputMaskTracker::startLateReport, Qt::QueuedConnection))
-	{
-		return;
-	}
+	auto* target = lateReportTarget.load(std::memory_order_acquire);
+	if (target != nullptr && PostMessageW(target, WM_QS_LATE_INPUT, 0, 0)) return;
 
 	lateReportArmed.store(false, std::memory_order_relaxed);
 }
 
 void InputMaskTracker::startLateReport() {
-	auto* owner = lateReportOwner.load(std::memory_order_acquire);
+	auto* owner = trackerInstanceRef().data();
 	if (owner == nullptr) {
 		// Nothing to arm the report on right now. The counts are kept, so the next
 		// late event reports them along with its own.
@@ -349,11 +348,12 @@ InputMaskTracker::InputMaskTracker(QObject* parent): QObject(parent) {
 	    this,
 	    &InputMaskTracker::reportLateInput
 	);
-	lateReportOwner.store(this, std::memory_order_release);
+	lateReportTarget.store(this->messageWindow, std::memory_order_release);
 }
 
 InputMaskTracker::~InputMaskTracker() {
-	lateReportOwner.store(nullptr, std::memory_order_release);
+	lateReportTarget.store(nullptr, std::memory_order_release);
+	lateReportArmed.store(false, std::memory_order_relaxed);
 	this->stopHook(INFINITE);
 	hotkeys::hookwatch::setNeeded(mouseHookState, false);
 	publishMasks(nullptr);
@@ -743,6 +743,10 @@ LRESULT CALLBACK InputMaskTracker::mouseHookProc(int code, WPARAM wParam, LPARAM
 
 LRESULT CALLBACK
 InputMaskTracker::messageWindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+	if (msg == WM_QS_LATE_INPUT) {
+		startLateReport();
+		return 0;
+	}
 	if (msg == WM_QS_CURSOR_MOVED) {
 		InputMaskTracker::instance()->onCursorMoved();
 		return 0;

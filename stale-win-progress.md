@@ -8,3 +8,12 @@
   keyboard and mouse hooks using an old hold.
 - The watchdog detects missing callbacks, not the reason Windows stopped
   delivering them. The 141 ms line measures arrival age, not callback time.
+- Panel and watchdog gap evidence now invalidates an old Win hold before
+  either hook can use it again. The keyboard thread samples native state
+  without claiming an unobserved down. The mouse hook ends an interrupted drag
+  and treats a new physical press as the end of any old swallowed sequence.
+- The hook no longer waits on routing snapshot publication or posts a Qt
+  event for late-input reporting. Cross-window placement, DWM inspection and
+  process queries for Super drag remain on workers. The optional elevated
+  helper reads Win through `GetAsyncKeyState`; `nativeSuperTap` only disables
+  its Win tap binding. The log does not show the relay connected.
