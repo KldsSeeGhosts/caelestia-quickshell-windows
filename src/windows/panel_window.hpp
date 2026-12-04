@@ -35,6 +35,7 @@
 #include "panel_animation.hpp"
 #include "panel_effects.hpp"
 #include "panel_focus_style.hpp"
+#include "panel_input_region.hpp"
 #include "screen_surface_guard.hpp"
 #include "util.hpp"
 
@@ -217,7 +218,6 @@ private:
 	void reconcileEmbedding();
 	void resetEmbeddedPresent();
 	void keepAboveIcons();
-	void routeInputMask();
 	void applyBoundedMask(bool hasMask);
 	void applyInputRegion();
 	void setButtonHeld(bool held);
@@ -285,8 +285,7 @@ private:
 	QRegion mInputMask;
 	bool mHasInputMask = false;
 	QRegion mRequestedMask;
-	QRegion mAppliedRegion;
-	bool mRegionApplied = false;
+	PanelInputRegion inputRegion;
 	bool mButtonHeld = false;
 	int restackCount = 0;
 	DWORD restackWindowStart = 0;
