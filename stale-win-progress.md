@@ -17,3 +17,7 @@
   process queries for Super drag remain on workers. The optional elevated
   helper reads Win through `GetAsyncKeyState`; `nativeSuperTap` only disables
   its Win tap binding. The log does not show the relay connected.
+- Built the backend and fixtures with the `caelestia-dev` toolchain. All
+  70 portable CTest suites passed offscreen, including both keyboard hook
+  configurations. Six unrelated cases skipped inside passing suites.
+  No live shell, system input or desktop hook was used for validation.
