@@ -26,6 +26,13 @@ deadline, late output isolation, replacement recovery, the outstanding-worker
 cap, synchronous GUI callbacks and bounded responsiveness checks. It never
 registers an AppBar or discovers/messages the real Explorer.
 
+`input_region` uses the Windows panel and a fixture underlay on a private
+desktop that it never switches to. It checks that a default translucent panel
+still paints beyond its mask and passes input through there before and after
+its first evaluation. It also checks that an opted-in region routes input
+while the window thread is blocked. It installs no mouse hook, moves no cursor
+and injects no input.
+
 `DesktopLayer.externalWallpaperEnabled` defaults to `true` for compatibility.
 Setting it to `false` places every Background panel above foreign wallpaper
 children inside the desktop host, without changing the foreign windows or

@@ -16,11 +16,19 @@ inline bool embeddedPanelNeedsScaleRecreate(qreal previousScreenDpr, qreal scree
 	return !qFuzzyCompare(previousScreenDpr, screenDpr) && !qFuzzyCompare(windowDpr, screenDpr);
 }
 
-inline QRegion toPhysicalRegion(const QRegion& region, qreal dpr) {
+enum class RegionEdges { Cover, HitTest };
+
+inline QRegion toPhysicalRegion(const QRegion& region, qreal dpr, RegionEdges edges = RegionEdges::Cover) {
+	// The existing desktop clip covers fractional pixels. For hit testing, the
+	// first integer point inside the mask is ceil(edge), matching floor(point / dpr).
+	auto leadingEdge = [dpr, edges](int edge) {
+		return static_cast<int>(edges == RegionEdges::HitTest ? std::ceil(edge * dpr)
+		                                                     : std::floor(edge * dpr));
+	};
 	QRegion physical;
 	for (const auto& rect: region) {
-		auto left = static_cast<int>(std::floor(rect.x() * dpr));
-		auto top = static_cast<int>(std::floor(rect.y() * dpr));
+		auto left = leadingEdge(rect.x());
+		auto top = leadingEdge(rect.y());
 		auto right = static_cast<int>(std::ceil((rect.x() + rect.width()) * dpr));
 		auto bottom = static_cast<int>(std::ceil((rect.y() + rect.height()) * dpr));
 		physical += QRect(left, top, right - left, bottom - top);

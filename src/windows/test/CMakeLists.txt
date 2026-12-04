@@ -1315,6 +1315,14 @@ set(QS_PERF_WINDOW_FIXTURE_LIBRARIES
 		ole32 oleaut32 shell32 shlwapi gdi32 windowsapp runtimeobject CoreMessaging
 )
 
+qs_windows_test(EXECUTABLE input_region WIN32_DEFS WINDOWS_INCLUDE
+	SOURCES ${QS_PERF_WINDOW_FIXTURE_SOURCES}
+	DEFINITIONS QS_TEST
+	INCLUDES ${QS_PERF_WINDOW_FIXTURE_INCLUDES}
+	LIBRARIES ${QS_PERF_WINDOW_FIXTURE_LIBRARIES}
+	ENVIRONMENT QT_QPA_PLATFORM=windows QT_QUICK_BACKEND=software QSG_RENDER_LOOP=basic
+)
+
 qs_windows_test(EXECUTABLE appbar_exclusion WIN32_DEFS WINDOWS_INCLUDE
 	SOURCES ${QS_PERF_WINDOW_FIXTURE_SOURCES} ${QS_WINDOWS_SRC}/appbar_exclusion.cpp ${QS_WINDOWS_SRC}/appbar_exclusion.hpp
 	DEFINITIONS QS_TEST
@@ -1408,14 +1416,14 @@ set(QS_TESTS_PORTABLE
 )
 set(QS_TESTS_NATIVE
 	appbar_call appbar_exclusion tray_hook tray_host tray_notify keyboard_layout native_lifetime
-	notification_mirror_consent desktop_underlay capture_native daemon_handshake elevated_helper_pipe
+	notification_mirror_consent desktop_underlay capture_native daemon_handshake elevated_helper_pipe input_region
 )
 # Additional hosted selection, not a replacement runtime tier. These fixtures
 # supply their own windows/services and need neither Explorer nor D3D hardware.
 # capture_native requires DWM composition for display-affinity round trips.
 set(QS_TESTS_HOSTED_NATIVE
 	appbar_call appbar_exclusion tray_hook tray_host tray_notify keyboard_layout native_lifetime
-	notification_mirror_consent desktop_underlay daemon_handshake
+	notification_mirror_consent desktop_underlay daemon_handshake input_region
 )
 set(QS_TESTS_DESKTOP system_surface desktop_zorder panel_hidden_reembed)
 set(QS_TESTS_GPU capture_format capture_device capture_color video_node capture_idle_release screencopy_hidden_release)

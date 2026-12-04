@@ -39,6 +39,7 @@
 #include "panel_animation.hpp"
 #include "panel_effects.hpp"
 #include "panel_focus_style.hpp"
+#include "panel_input_region.hpp"
 #include "panel_pin_state.hpp"
 #include "screen_surface_guard.hpp"
 #include "util.hpp"
@@ -90,6 +91,7 @@ class WinPanelWindow: public ProxyWindowBase {
 	QSDOC_HIDE Q_PROPERTY(bool aboveWindows READ aboveWindows WRITE setAboveWindows NOTIFY layerChanged);
 	QSDOC_HIDE Q_PROPERTY(bool focusable READ focusable WRITE setFocusable NOTIFY keyboardFocusChanged);
 	QSDOC_HIDE Q_PROPERTY(bool excludeFromCapture READ excludeFromCapture WRITE setExcludeFromCapture NOTIFY excludeFromCaptureChanged);
+	QSDOC_HIDE Q_PROPERTY(bool nativeInputMask READ nativeInputMask WRITE setNativeInputMask NOTIFY nativeInputMaskChanged);
 	// clang-format on
 	QML_ELEMENT;
 
@@ -99,6 +101,7 @@ public:
 	Q_DISABLE_COPY_MOVE(WinPanelWindow);
 
 	void boundInputMask();
+	void prepareInputMaskForShow();
 
 	ProxiedWindow* retrieveWindow(QObject* oldInstance) override;
 	ProxiedWindow* createQQuickWindow() override;
@@ -139,6 +142,9 @@ public:
 
 	[[nodiscard]] bool excludeFromCapture() const { return this->bExcludeFromCapture; }
 	void setExcludeFromCapture(bool exclude) { this->bExcludeFromCapture = exclude; }
+
+	[[nodiscard]] bool nativeInputMask() const { return this->bNativeInputMask; }
+	void setNativeInputMask(bool enabled) { this->bNativeInputMask = enabled; }
 
 	[[nodiscard]] PanelLayer layer() const { return this->bLayer; }
 	void setLayer(PanelLayer layer) { this->bLayer = layer; }
@@ -217,6 +223,7 @@ signals:
 	void namespaceChanged();
 	void keyboardFocusChanged();
 	void excludeFromCaptureChanged();
+	void nativeInputMaskChanged();
 	QSDOC_HIDE void anchorsChanged();
 	QSDOC_HIDE void exclusiveZoneChanged();
 	QSDOC_HIDE void exclusionModeChanged();
@@ -267,6 +274,7 @@ private:
 	void updateFocusCb() { this->updateFocus(); }
 	void applyCaptureExclusion();
 	void applyCaptureExclusionCb() { this->applyCaptureExclusion(); }
+	void routeInputMaskCb() { this->routeInputMask(); }
 	void updateDimensions(const MonitorRects& nativeRects);
 	void onDisplayChange();
 	void scheduleUpdateDimensionsCb() { this->scheduleUpdateDimensions(); }
@@ -293,9 +301,8 @@ private:
 	void reconcileEmbedding();
 	void resetEmbeddedPresent();
 	void keepAboveIcons();
-	void routeInputMask();
 	void applyBoundedMask(bool hasMask);
-	void applyInputRegion();
+	void routeInputMask();
 	void setButtonHeld(bool held);
 	[[nodiscard]] QRect embeddedRect() const;
 	void onWindowScreenChanged();
@@ -422,8 +429,8 @@ private:
 	QRegion mInputMask;
 	bool mHasInputMask = false;
 	QRegion mRequestedMask;
-	QRegion mAppliedRegion;
-	bool mRegionApplied = false;
+	PanelInputRegion inputRegion;
+	bool maskTracked = false;
 	bool mButtonHeld = false;
 	int restackCount = 0;
 	DWORD restackWindowStart = 0;
@@ -472,6 +479,7 @@ private:
 	Q_OBJECT_BINDABLE_PROPERTY_WITH_ARGS(WinPanelWindow, QString, bNamespace, "quickshell", &WinPanelWindow::namespaceChanged);
 	Q_OBJECT_BINDABLE_PROPERTY(WinPanelWindow, PanelKeyboardFocus, bKeyboardFocus, &WinPanelWindow::keyboardFocusChanged);
 	Q_OBJECT_BINDABLE_PROPERTY(WinPanelWindow, bool, bExcludeFromCapture, &WinPanelWindow::excludeFromCaptureChanged);
+	Q_OBJECT_BINDABLE_PROPERTY(WinPanelWindow, bool, bNativeInputMask, &WinPanelWindow::nativeInputMaskChanged);
 	Q_OBJECT_BINDABLE_PROPERTY(WinPanelWindow, Anchors, bAnchors, &WinPanelWindow::anchorsChanged);
 	Q_OBJECT_BINDABLE_PROPERTY(WinPanelWindow, Margins, bMargins, &WinPanelWindow::marginsChanged);
 	Q_OBJECT_BINDABLE_PROPERTY(WinPanelWindow, qint32, bExclusiveZone, &WinPanelWindow::exclusiveZoneChanged);
@@ -483,6 +491,7 @@ private:
 	QS_BINDING_SUBSCRIBE_METHOD(WinPanelWindow, bNamespace, updateLayerCb, onValueChanged);
 	QS_BINDING_SUBSCRIBE_METHOD(WinPanelWindow, bKeyboardFocus, updateFocusCb, onValueChanged);
 	QS_BINDING_SUBSCRIBE_METHOD(WinPanelWindow, bExcludeFromCapture, applyCaptureExclusionCb, onValueChanged);
+	QS_BINDING_SUBSCRIBE_METHOD(WinPanelWindow, bNativeInputMask, routeInputMaskCb, onValueChanged);
 	QS_BINDING_SUBSCRIBE_METHOD(WinPanelWindow, bAnchors, scheduleUpdateDimensionsCb, onValueChanged);
 	QS_BINDING_SUBSCRIBE_METHOD(WinPanelWindow, bMargins, scheduleUpdateDimensionsCb, onValueChanged);
 	QS_BINDING_SUBSCRIBE_METHOD(WinPanelWindow, bExclusionMode, scheduleUpdateDimensionsCb, onValueChanged);
@@ -508,6 +517,11 @@ class WinPanelInterface: public PanelWindowInterface {
 	/// the call rejects (for example a panel embedded in the desktop window),
 	/// the window is captured normally and one debug message is logged.
 	Q_PROPERTY(bool excludeFromCapture READ excludeFromCapture WRITE setExcludeFromCapture NOTIFY excludeFromCaptureChanged);
+	/// Apply a nonempty `mask` as a native window region. Defaults to false.
+	/// Windows can hit-test the region while the window thread is blocked,
+	/// but it also clips drawing. Only enable this if the panel draws entirely
+	/// inside its mask. An empty mask still passes all input without clipping.
+	Q_PROPERTY(bool nativeInputMask READ nativeInputMask WRITE setNativeInputMask NOTIFY nativeInputMaskChanged);
 
 public:
 	explicit WinPanelInterface(QObject* parent = nullptr);
@@ -537,10 +551,13 @@ public:
 
 	[[nodiscard]] bool excludeFromCapture() const;
 	void setExcludeFromCapture(bool exclude);
+	[[nodiscard]] bool nativeInputMask() const;
+	void setNativeInputMask(bool enabled);
 	// NOLINTEND
 
 signals:
 	void excludeFromCaptureChanged();
+	void nativeInputMaskChanged();
 
 private:
 	WinPanelWindow* panel;

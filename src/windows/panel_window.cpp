@@ -33,6 +33,7 @@
 #include <qtypes.h>
 #include <qvariant.h>
 #include <qvariantanimation.h>
+#include <qpa/qwindowsysteminterface.h>
 #include <ranges>
 #include <rhi/qrhi.h>
 #include <shellapi.h>
@@ -244,17 +245,35 @@ bool positionUnchanged(const WINDOWPOS* pos) {
 	    && (pos->flags & shownOrHidden) == 0;
 }
 
-HRGN toHrgn(const QRegion& region) {
-	auto* hrgn = CreateRectRgn(0, 0, 0, 0);
+bool receivesMouseAt(HWND hwnd, POINT cursor) {
+	return (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TRANSPARENT) == 0
+	    && WindowFromPoint(cursor) == hwnd;
+}
 
-	for (const auto& rect: region) {
-		auto* part =
-		    CreateRectRgn(rect.x(), rect.y(), rect.x() + rect.width(), rect.y() + rect.height());
-		CombineRgn(hrgn, hrgn, part, RGN_OR);
-		DeleteObject(part);
+void reconcileMaskHover(QWindow* window, HWND hwnd, POINT cursor, bool hadHover) {
+	if (hadHover == receivesMouseAt(hwnd, cursor)) return;
+	if (hadHover) {
+		QWindowSystemInterface::handleLeaveEvent(window);
+		return;
 	}
 
-	return hrgn;
+	// A mask update can expose a panel under a stationary cursor. Let native
+	// leave messages drain before filling in the enter Qt may not receive.
+	const QPointer<QWindow> guardedWindow = window;
+	QTimer::singleShot(0, window, [guardedWindow, hwnd, cursor]() {
+		POINT current {};
+		if (!guardedWindow || hwndOf(guardedWindow) != hwnd || InputMaskTracker::mouseButtonsDown()
+		    || !GetCursorPos(&current) || current.x != cursor.x || current.y != cursor.y
+		    || !receivesMouseAt(hwnd, current))
+			return;
+
+		POINT client = current;
+		if (ScreenToClient(hwnd, &client)) {
+			QWindowSystemInterface::handleEnterEvent(
+			    guardedWindow, QPointF(client.x, client.y), QPointF(current.x, current.y)
+			);
+		}
+	});
 }
 
 bool isNullGuid(const GUID& guid) { return IsEqualGUID(guid, GUID {}) != FALSE; }
@@ -1016,6 +1035,10 @@ private:
 };
 
 bool WinProxiedWindow::event(QEvent* event) {
+	if (event->type() == QEvent::Show && this->mPanel != nullptr) {
+		this->mPanel->prepareInputMaskForShow();
+	}
+
 	if (event->type() == QEvent::Resize && this->mPanel != nullptr) {
 		auto handled = this->ProxiedWindow::event(event);
 		this->mPanel->boundInputMask();
@@ -1216,10 +1239,8 @@ ProxiedWindow* WinPanelWindow::retrieveWindow(QObject* oldInstance) {
 	this->mInputMask = old->mInputMask;
 	this->mHasInputMask = old->mHasInputMask;
 	this->mRequestedMask = old->mRequestedMask;
-	this->mAppliedRegion = old->mAppliedRegion;
-	this->mRegionApplied = old->mRegionApplied;
-
 	auto* adopted = old->disownWindow();
+	this->inputRegion = std::exchange(old->inputRegion, {});
 	this->mayBePinnedHwnd = preservedPinHwnd;
 	this->mayBePinnedExplorerPid = preservedPinExplorerPid;
 	this->pinWatermarkHwnd = preservedWatermarkHwnd;
@@ -1287,8 +1308,7 @@ void WinPanelWindow::connectWindow() {
 		this->mEmbedParent = nullptr;
 		this->mEmbedInsertAfter = nullptr;
 		this->mEmbedAboveIcons = false;
-		this->mRegionApplied = false;
-		this->mAppliedRegion = QRegion();
+		this->inputRegion = {};
 		this->mayBePinnedHwnd = nullptr;
 		this->mayBePinnedExplorerPid = 0;
 		this->pinWatermarkHwnd = nullptr;
@@ -1342,7 +1362,8 @@ void WinPanelWindow::releaseNativeState() {
 	this->resetAnimation();
 
 	if (this->window != nullptr) {
-		InputMaskTracker::instance()->remove(this->window);
+		if (std::exchange(this->maskTracked, false))
+			InputMaskTracker::instance()->remove(this->window);
 
 		if (auto* window = qobject_cast<WinProxiedWindow*>(this->window)) {
 			window->setPanel(nullptr);
@@ -1375,7 +1396,6 @@ void WinPanelWindow::releaseNativeState() {
 	this->mEmbedParent = nullptr;
 	this->mEmbedInsertAfter = nullptr;
 	this->mEmbedAboveIcons = false;
-	this->mRegionApplied = false;
 	this->mButtonHeld = false;
 	this->destroyedHwnd = nullptr;
 	this->maskRouted = false;
@@ -1538,10 +1558,16 @@ void WinPanelWindow::setFocusable(bool focusable) {
 
 HWND WinPanelWindow::hwnd() const { return hwndOf(this->window); }
 
-void WinPanelWindow::onSurfaceCreated() { this->nativeInit(); }
+void WinPanelWindow::onSurfaceCreated() {
+	this->inputRegion = {};
+	this->nativeInit();
+}
 
 void WinPanelWindow::nativeInit() {
 	if (this->hwnd() == nullptr) return;
+
+	// Apply the mask on creation, before the native window is shown.
+	this->routeInputMask();
 
 	if (this->window->isVisible()) {
 		WinPanelStack::instance()->addPanel(this);
@@ -2236,6 +2262,7 @@ bool WinPanelWindow::recoverExplorer(HWND taskbar, DWORD pid, DWORD thread) {
 
 void WinPanelWindow::onWindowVisibleChanged() {
 	if (this->window->isVisible()) {
+		this->routeInputMask();
 		if (this->explorerTaskbar == nullptr) {
 			this->explorerTaskbar = explorerTaskbarWindow();
 			if (this->explorerTaskbar != nullptr)
@@ -2497,7 +2524,7 @@ void WinPanelWindow::updateDimensions(const MonitorRects& nativeRects) {
 			);
 	}
 	this->updateMask();
-	this->applyInputRegion();
+	this->routeInputMask();
 	InputMaskTracker::instance()->refresh();
 }
 
@@ -2895,7 +2922,7 @@ void WinPanelWindow::placeEmbedded() {
 		    DesktopHost::instance()->externalWallpaperEnabled()
 		);
 	}
-	if (this->mEmbedAboveIcons) this->applyInputRegion();
+	if (this->mEmbedAboveIcons) this->routeInputMask();
 }
 
 void WinPanelWindow::retryEmbedding() {
@@ -2981,49 +3008,67 @@ void WinPanelWindow::keepAboveIcons() {
 }
 
 void WinPanelWindow::routeInputMask() {
-	// Offscreen has no HWND and no interactive desktop. Setting a mask there
-	// would start the global mouse hook for a window that cannot receive input.
-	if (QGuiApplication::platformName() == "offscreen") return;
-	if (this->window == nullptr) return;
-	auto* tracker = InputMaskTracker::instance();
-
-	if (this->mClosing) {
-		tracker->setMask(this->window, QRegion());
-	} else if (this->mHasInputMask && !this->mEmbedAboveIcons) {
-		tracker->setMask(this->window, this->mInputMask);
-	} else {
-		tracker->remove(this->window);
-	}
-
-	this->applyInputRegion();
-}
-
-void WinPanelWindow::applyInputRegion() {
 	auto* hwnd = this->hwnd();
-	if (hwnd == nullptr || this->window == nullptr) return;
+	if (hwnd == nullptr) return;
 
-	auto wantsRegion = this->mEmbedAboveIcons && this->mHasInputMask && !this->mButtonHeld;
-	auto region = wantsRegion ? toPhysicalRegion(this->mInputMask, this->window->devicePixelRatio())
-	                          : QRegion();
-
-	if (wantsRegion == this->mRegionApplied && region == this->mAppliedRegion) return;
-
-	auto* hrgn = wantsRegion ? toHrgn(region) : nullptr;
-
-	if (SetWindowRgn(hwnd, hrgn, TRUE) == 0) {
-		if (hrgn != nullptr) DeleteObject(hrgn);
-		qCWarning(logPanel) << "Could not set the window region of" << this;
-		return;
+	const auto wantsTracker =
+	    this->mClosing || (this->mHasInputMask && !this->mEmbedAboveIcons
+	                       && (!this->nativeInputMask() || this->mInputMask.isEmpty()));
+	// Keep the existing desktop-child behaviour: release the clip during
+	// capture so desktop drags can cross mask boundaries.
+	const auto wantsRegion = this->mHasInputMask
+	                      && (this->mEmbedAboveIcons ? !this->mButtonHeld : !wantsTracker);
+	std::optional<QRegion> region;
+	if (wantsRegion) {
+		region = toPhysicalRegion(
+		    this->mInputMask,
+		    this->window->devicePixelRatio(),
+		    this->mEmbedAboveIcons ? RegionEdges::Cover : RegionEdges::HitTest
+		);
 	}
 
-	this->mRegionApplied = wantsRegion;
-	this->mAppliedRegion = region;
+	// Mouse movement gets native enter/leave routing. Only a mask change
+	// under a stationary cursor still needs explicit reconciliation.
+	POINT cursor {};
+	RECT bounds {};
+	const auto visible = IsWindowVisible(hwnd);
+	const auto checkHover = !this->mEmbedAboveIcons && visible
+	                     && this->inputRegion.needsUpdate(hwnd, region) && GetCursorPos(&cursor)
+	                     && GetWindowRect(hwnd, &bounds) && PtInRect(&bounds, cursor)
+	                     && !InputMaskTracker::mouseButtonsDown();
+	const auto hadHover = checkHover && receivesMouseAt(hwnd, cursor);
+
+	// Do not expose the whole HWND to input when clearing a native clip. A
+	// hidden tracked window starts transparent and is evaluated once shown.
+	if (wantsTracker && (!visible || (!region && this->inputRegion.hasRegion(hwnd)))) {
+		setExStyleBits(hwnd, WS_EX_TRANSPARENT, true);
+	}
+
+	const auto applied = this->inputRegion.apply(hwnd, region);
+	if (!applied) qCWarning(logPanel) << "Could not set the window region of" << this;
+
+	if (wantsTracker || (!applied && this->mHasInputMask && !this->mEmbedAboveIcons)) {
+		if (!wantsTracker && !visible) setExStyleBits(hwnd, WS_EX_TRANSPARENT, true);
+		this->maskTracked = true;
+		InputMaskTracker::instance()->setMask(
+		    this->window, this->mClosing ? QRegion() : this->mInputMask
+		);
+		// The tracker reconciles enters. It did not see the leave if we
+		// had to set transparency before clearing a native clip.
+		if (hadHover && !receivesMouseAt(hwnd, cursor))
+			QWindowSystemInterface::handleLeaveEvent(this->window);
+	} else if (applied) {
+		if (std::exchange(this->maskTracked, false))
+			InputMaskTracker::instance()->remove(this->window);
+
+		if (checkHover) reconcileMaskHover(this->window, hwnd, cursor, hadHover);
+	}
 }
 
 void WinPanelWindow::setButtonHeld(bool held) {
 	if (held == this->mButtonHeld) return;
 	this->mButtonHeld = held;
-	this->applyInputRegion();
+	this->routeInputMask();
 }
 
 void WinPanelWindow::onWindowScreenChanged() {
@@ -3107,6 +3152,7 @@ void WinPanelWindow::applyFocusFlag() {
 		this->window->setFlag(Qt::WindowDoesNotAcceptFocus, noFocus);
 	}
 	if (this->hwnd() != nullptr) this->applyNativeStyles();
+	this->routeInputMask();
 	InputMaskTracker::instance()->refresh();
 }
 
@@ -3176,6 +3222,12 @@ void WinPanelWindow::onPolished() {
 	this->setAnimationTransformsBypassed(false);
 }
 
+void WinPanelWindow::prepareInputMaskForShow() {
+	// A hidden content item may not have queued a polish. Qt delivers Show
+	// before making the HWND visible, after layout has had its pre-show pass.
+	if (this->pendingPolish.inputMask) this->onPolished();
+}
+
 void WinPanelWindow::boundInputMask() {
 	if (this->window == nullptr || !this->maskRouted || !this->mHasInputMask) return;
 	this->applyBoundedMask(true);
@@ -3236,8 +3288,16 @@ bool WinPanelWindow::handleNativeMessage(MSG* msg, qintptr* result) {
 			pos->flags &= ~SWP_SHOWWINDOW;
 			pos->flags |= SWP_HIDEWINDOW;
 		}
-	} else if (msg->message == WM_WINDOWPOSCHANGED && this->screenGuard.isBlocked()) {
-		this->screenGuard.scheduleRestore();
+		if ((pos->flags & SWP_SHOWWINDOW) && this->maskTracked && !IsWindowVisible(msg->hwnd)) {
+			// Qt can rewrite the extended style after creating the HWND.
+			// Set only the input style before Windows commits the show.
+			setExStyleBits(msg->hwnd, WS_EX_TRANSPARENT, true);
+		}
+	} else if (msg->message == WM_WINDOWPOSCHANGED) {
+		auto* pos = reinterpret_cast<const WINDOWPOS*>(msg->lParam); // NOLINT(performance-no-int-to-ptr)
+		if (this->screenGuard.isBlocked()) this->screenGuard.scheduleRestore();
+		else if ((pos->flags & SWP_SHOWWINDOW) && this->maskTracked)
+			InputMaskTracker::instance()->refresh();
 	}
 
 	if (this->mEmbedParent != nullptr) {
@@ -3288,8 +3348,7 @@ bool WinPanelWindow::handleNativeMessage(MSG* msg, qintptr* result) {
 			this->mEmbedParent = nullptr;
 			this->mEmbedInsertAfter = nullptr;
 			this->mEmbedAboveIcons = false;
-			this->mRegionApplied = false;
-			this->mAppliedRegion = QRegion();
+			this->inputRegion = {};
 			this->mButtonHeld = false;
 			this->destroyedHwnd = msg->hwnd;
 			this->visibleWhenDestroyed = this->window->isVisible();
@@ -3997,6 +4056,7 @@ WinPanelInterface::WinPanelInterface(QObject* parent)
 	QObject::connect(this->panel, &WinPanelWindow::layerChanged, this, &WinPanelInterface::aboveWindowsChanged);
 	QObject::connect(this->panel, &WinPanelWindow::keyboardFocusChanged, this, &WinPanelInterface::focusableChanged);
 	QObject::connect(this->panel, &WinPanelWindow::excludeFromCaptureChanged, this, &WinPanelInterface::excludeFromCaptureChanged);
+	QObject::connect(this->panel, &WinPanelWindow::nativeInputMaskChanged, this, &WinPanelInterface::nativeInputMaskChanged);
 	// clang-format on
 }
 
@@ -4021,6 +4081,7 @@ proxyPair(ExclusionMode::Enum, exclusionMode, setExclusionMode);
 proxyPair(bool, focusable, setFocusable);
 proxyPair(bool, aboveWindows, setAboveWindows);
 proxyPair(bool, excludeFromCapture, setExcludeFromCapture);
+proxyPair(bool, nativeInputMask, setNativeInputMask);
 
 #undef proxyPair
 // NOLINTEND
