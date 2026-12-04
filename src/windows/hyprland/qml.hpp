@@ -22,8 +22,10 @@ class HyprlandIpcQml: public QObject {
 	Q_PROPERTY(bool usingLua READ usingLua CONSTANT);
 	Q_PROPERTY(int workspaceLimit READ workspaceLimit WRITE setWorkspaceLimit NOTIFY workspaceLimitChanged);
 	Q_PROPERTY(bool pinSupported READ pinSupported NOTIFY pinSupportedChanged);
+	Q_PROPERTY(bool tilingActive READ tilingActive NOTIFY tilingActiveChanged);
 	Q_PROPERTY(bool desktopControlSupported READ desktopControlSupported NOTIFY desktopControlSupportedChanged);
 	Q_PROPERTY(QObject* desktopControl READ desktopControl CONSTANT);
+	Q_PROPERTY(QString lastActionError READ lastActionError NOTIFY lastActionErrorChanged);
 	Q_PROPERTY(qs::hyprland::ipc::HyprlandMonitor* focusedMonitor READ default NOTIFY focusedMonitorChanged BINDABLE bindableFocusedMonitor);
 	Q_PROPERTY(qs::hyprland::ipc::HyprlandWorkspace* focusedWorkspace READ default NOTIFY focusedWorkspaceChanged BINDABLE bindableFocusedWorkspace);
 	Q_PROPERTY(qs::hyprland::ipc::HyprlandToplevel* activeToplevel READ default NOTIFY activeToplevelChanged BINDABLE bindableActiveToplevel);
@@ -76,6 +78,7 @@ public:
 	void setWorkspaceLimit(int count);
 	[[nodiscard]] static bool usingLua() { return false; }
 	[[nodiscard]] bool pinSupported() const { return this->pinSupport.pinSupported(); }
+	[[nodiscard]] bool tilingActive() const;
 	// Requires a compatible in-process provider or loaded desktop accessor.
 	[[nodiscard]] bool desktopControlSupported() const {
 		return this->pinSupport.desktopControlSupported();
@@ -86,6 +89,7 @@ public:
 	[[nodiscard]] static ObjectModel<HyprlandMonitor>* monitors();
 	[[nodiscard]] static ObjectModel<HyprlandWorkspace>* workspaces();
 	[[nodiscard]] static ObjectModel<HyprlandToplevel>* toplevels();
+	[[nodiscard]] QString lastActionError() const;
 
 signals:
 	void rawEvent(qs::hyprland::ipc::HyprlandIpcEvent* event);
@@ -97,6 +101,9 @@ signals:
 	void focusedWorkspaceChanged();
 	void activeToplevelChanged();
 	void pinSupportedChanged();
+	void tilingActiveChanged();
+	void lastActionErrorChanged();
+	void actionRefused(const QString& action, const QString& reason, bool elevated);
 
 private:
 	PinSupport pinSupport;

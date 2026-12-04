@@ -1,7 +1,9 @@
 #pragma once
 
+#include <functional>
 #include <memory>
 #include <optional>
+#include <utility>
 #include <vector>
 
 #include <qt_windows.h>
@@ -18,6 +20,7 @@
 #include <qrect.h>
 #include <qregion.h>
 #include <qscreen.h>
+#include <qset.h>
 #include <qstring.h>
 #include <qtclasshelpermacros.h>
 #include <qtimer.h>
@@ -32,10 +35,12 @@
 #include "../window/proxywindow.hpp"
 #include "appbar.hpp"
 #include "capture_affinity.hpp"
+#include "keyboard_hook.hpp"
 #include "panel_animation.hpp"
 #include "panel_effects.hpp"
 #include "panel_focus_style.hpp"
 #include "panel_input_region.hpp"
+#include "panel_pin_state.hpp"
 #include "screen_surface_guard.hpp"
 #include "util.hpp"
 
@@ -157,6 +162,55 @@ public:
 	// handback regression asserts a parent change requests a frame, and that a
 	// hidden panel is never shown just to do it.
 	[[nodiscard]] int presentResetsForTesting() const { return this->presentResetCount; }
+	[[nodiscard]] int dimensionUpdatesForTesting() const { return this->dimensionUpdateCount; }
+	[[nodiscard]] int geometryPlacementsForTesting() const { return this->geometryPlacementCount; }
+	[[nodiscard]] int closeStartsForTesting() const { return this->closeStartCount; }
+	[[nodiscard]] bool dimensionsUpdateRunningForTesting() const {
+		return this->dimensionsUpdateRunning;
+	}
+	void setGeometryChangeProbeForTesting(std::function<void()> probe) {
+		this->geometryChangeProbeForTesting = std::move(probe);
+	}
+	bool recoverExplorerForTesting(HWND taskbar, DWORD pid, DWORD thread) {
+		return this->recoverExplorer(taskbar, pid, thread);
+	}
+	[[nodiscard]] bool isPinnedHereForTesting() const { return this->pinnedHere(this->hwnd()); }
+	[[nodiscard]] bool mayBePinnedHereForTesting() const {
+		auto* current = this->hwnd();
+		return current != nullptr && this->mayBePinnedHwnd == current;
+	}
+	void simulatePinCompletionForTesting(
+	    quint64 requestId,
+	    OwnWindowPin result,
+	    bool mayBePinned,
+	    quint32 explorerPid
+	) {
+		this->onOwnWindowPinCompleted(
+		    requestId,
+		    reinterpret_cast<quintptr>(this->hwnd()),
+		    result,
+		    mayBePinned,
+		    explorerPid
+		);
+	}
+	void simulatePinDrainForTesting(
+	    quint64 requestId,
+	    bool stillPinned,
+	    bool mayBePinned,
+	    bool confirmedUnpinned,
+	    bool disconnected,
+	    quint32 explorerPid
+	) {
+		this->onOwnWindowPinDrained(
+		    requestId,
+		    reinterpret_cast<quintptr>(this->hwnd()),
+		    stillPinned,
+		    mayBePinned,
+		    confirmedUnpinned,
+		    disconnected,
+		    explorerPid
+		);
+	}
 #endif
 
 signals:
@@ -177,9 +231,26 @@ private slots:
 	void onSurfaceCreated();
 	void onWindowVisibleChanged();
 	void onDesktopAccessorReady();
+	void onOwnWindowPinCompleted(
+	    quint64 requestId,
+	    quintptr hwnd,
+	    qs::windows::OwnWindowPin result,
+	    bool mayBePinned,
+	    quint32 explorerPid
+	);
+	void onOwnWindowPinDrained(
+	    quint64 requestId,
+	    quintptr hwnd,
+	    bool stillPinned,
+	    bool mayBePinned,
+	    bool confirmedUnpinned,
+	    bool disconnected,
+	    quint32 explorerPid
+	);
 	void updateScreen();
 	void followFocusedScreen();
 	void scheduleUpdateDimensions();
+	void flushUpdateDimensions();
 	void onScreenScaleChanged();
 	void updateDimensions();
 	void onWindowExposed();
@@ -199,17 +270,22 @@ private:
 	void applyCaptureExclusionCb() { this->applyCaptureExclusion(); }
 	void updateDimensions(const MonitorRects& nativeRects);
 	void onDisplayChange();
-	void updateDimensionsCb() { this->updateDimensions(); }
+	void scheduleUpdateDimensionsCb() { this->scheduleUpdateDimensions(); }
 	void updateFocusFlag();
 	void applyFocusFlag();
 	void focusWhenExposed();
 	void takeFocusOnExpose();
 	void grabKeyboardFocus();
 	void stickToAllDesktops();
+	void attemptPin(quint64 expectedGeneration);
+	void finishPinAttempt(HWND hwnd, quint64 expectedGeneration, bool pinned);
+	void resetPinState(bool clearPinned);
+	void schedulePinRetry(int delayMs);
 	bool recoverExplorer(HWND taskbar, DWORD pid, DWORD thread);
 	[[nodiscard]] bool reservesSpace() const;
 	[[nodiscard]] bool wantsEmbedding() const;
 	[[nodiscard]] bool wantsAboveIcons() const;
+	[[nodiscard]] bool hasEmbeddingTarget() const;
 	void updateEmbedding();
 	void retryEmbedding();
 	void embedInto(HWND parent, HWND insertAfter, bool aboveIcons);
@@ -224,6 +300,7 @@ private:
 	[[nodiscard]] QRect embeddedRect() const;
 	void onWindowScreenChanged();
 	void hideForScreenLoss();
+	void restoreAfterScreenLoss();
 	void recreateDestroyedWindow();
 	[[nodiscard]] bool animationsAllowed() const;
 	[[nodiscard]] std::optional<PanelAnimationChoice> animationChoice() const;
@@ -243,6 +320,10 @@ private:
 	void resetAnimatedItem();
 	void resetAnimation();
 	void beginClose(const PanelAnimationChoice& choice);
+	void deferClose(const PanelAnimationChoice& choice);
+	void cancelDeferredClose();
+	void queueDeferredClose(quint64 serial);
+	void runDeferredClose(quint64 serial);
 	void reopen();
 	void waitForFrames(int frames, int timeoutMs, void (WinPanelWindow::*done)());
 	void cancelFrameWait();
@@ -258,25 +339,81 @@ private:
 	PanelBlur* blur = nullptr;
 	QObject* mLayershellAttached = nullptr;
 	bool dimensionsUpdatePending = false;
+	quint64 dimensionsUpdateSerial = 0;
+	bool dimensionsUpdateRunning = false;
 	bool appBarRetryPending = false;
 	bool embedRetryPending = false;
+	HWND embedWaitingForPinHwnd = nullptr;
+	quint64 embedUnpinRequestId = 0;
+	DWORD embedUnpinExplorerPid = 0;
+	HWND embedUnpinFailedHwnd = nullptr;
+	int embedUnpinDisconnectRetries = 0;
+	// Tracks an HWND that Explorer may currently have pinned. Survives
+	// accessor-only recovery and is cleared only on confirmed unpin, Explorer
+	// process restart for the owning Explorer PID, or HWND replacement/teardown.
+	HWND mayBePinnedHwnd = nullptr;
+	DWORD mayBePinnedExplorerPid = 0;
+	// Monotonic request watermark per HWND across pin/unpin completions and
+	// drains so an older reply cannot overwrite a newer pin or confirmed unpin.
+	HWND pinWatermarkHwnd = nullptr;
+	quint64 pinWatermarkRequestId = 0;
+	DWORD inFlightPinExplorerPid = 0;
+	QSet<DWORD> retiredExplorerPids;
+	[[nodiscard]] bool isStaleExplorerSession(quint32 explorerPid, quint32 liveExplorerPid) const {
+		if (explorerPid == 0) return false;
+		const auto pid = static_cast<DWORD>(explorerPid);
+		if (this->retiredExplorerPids.contains(pid)) return true;
+		// Reject a completion/drain from an intermediate Explorer session that
+		// this panel never recorded (e.g. A -> hidden in B -> C): if Explorer
+		// is currently running under a different live PID (or the panel already
+		// observed a newer Explorer session while the taskbar is absent), this
+		// reply belongs to a dead session and must not mark the HWND pinned.
+		if (liveExplorerPid != 0 && pid != static_cast<DWORD>(liveExplorerPid)) {
+			return true;
+		}
+		return false;
+	}
 	bool scaleRecreatePending = false;
 	bool focusFlagPending = false;
 	bool focusOnExpose = false;
+	bool restoringAfterScreenLoss = false;
+	hotkeys::ForegroundWinGuard foregroundWinGuard;
 	ActivationSource focusSource = ActivationSource::Ipc;
 	// The dispatch that created the panel, for a first show Reloadable defers.
 	PendingActivation pendingOpen;
 	quint32 focusRequest = 0;
 	bool maskRouted = false;
 	bool appBarDeferred = false;
-	bool pinnedToAllDesktops = false;
-	HWND pinFailedHwnd = nullptr;
+	PanelPinState pinState;
+	QTimer pinRetryTimer;
+	[[nodiscard]] bool pinnedHere(HWND hwnd) const { return this->pinState.pinnedHere(hwnd); }
 	HWND explorerTaskbar = nullptr;
 	DWORD explorerTaskbarPid = 0;
 	DWORD explorerTaskbarThread = 0;
 	QTimer explorerRecoveryTimer;
+	void clearPendingFollowMove() {
+		this->pendingFollowMoveSeq = 0;
+		this->pendingFollowMoveHwnd = nullptr;
+		this->pendingFollowMoveDesktopId = {};
+		this->pendingFollowMoveDesktop = -1;
+	}
+	void clearStuckFollowState() {
+		this->stuckHwnd = nullptr;
+		this->stuckDesktopId = {};
+		this->stuckDesktop = -1;
+		this->stuckConfirmSeq = 0;
+	}
 	HWND stuckHwnd = nullptr;
+	GUID stuckDesktopId {};
 	qsizetype stuckDesktop = -1;
+	quint64 stuckConfirmSeq = 0;
+	quint64 pendingFollowMoveSeq = 0;
+	HWND pendingFollowMoveHwnd = nullptr;
+	GUID pendingFollowMoveDesktopId {};
+	qsizetype pendingFollowMoveDesktop = -1;
+	HWND followAttemptHwnd = nullptr;
+	int followFailureCount = 0;
+	bool followWaitingBusy = false;
 
 	HWND mEmbedParent = nullptr;
 	HWND mEmbedInsertAfter = nullptr;
@@ -296,6 +433,10 @@ private:
 	bool visibleWhenDestroyed = false;
 #ifdef QS_TEST
 	int presentResetCount = 0;
+	int dimensionUpdateCount = 0;
+	int geometryPlacementCount = 0;
+	int closeStartCount = 0;
+	std::function<void()> geometryChangeProbeForTesting;
 #endif
 
 	QVariantAnimation* mAnimation = nullptr;
@@ -321,6 +462,8 @@ private:
 	quint32 mFrameWaitRequest = 0;
 	int mFramesLeft = 0;
 	bool mClosing = false;
+	std::optional<PanelAnimationChoice> mDeferredCloseChoice;
+	quint64 mCloseRequestSerial = 0;
 	bool mInstantVisibility = false;
 
 	// clang-format off
@@ -339,10 +482,10 @@ private:
 	QS_BINDING_SUBSCRIBE_METHOD(WinPanelWindow, bNamespace, updateLayerCb, onValueChanged);
 	QS_BINDING_SUBSCRIBE_METHOD(WinPanelWindow, bKeyboardFocus, updateFocusCb, onValueChanged);
 	QS_BINDING_SUBSCRIBE_METHOD(WinPanelWindow, bExcludeFromCapture, applyCaptureExclusionCb, onValueChanged);
-	QS_BINDING_SUBSCRIBE_METHOD(WinPanelWindow, bAnchors, updateDimensionsCb, onValueChanged);
-	QS_BINDING_SUBSCRIBE_METHOD(WinPanelWindow, bMargins, updateDimensionsCb, onValueChanged);
-	QS_BINDING_SUBSCRIBE_METHOD(WinPanelWindow, bExclusionMode, updateDimensionsCb, onValueChanged);
-	QS_BINDING_SUBSCRIBE_METHOD(WinPanelWindow, bcExclusiveZone, updateDimensionsCb, onValueChanged);
+	QS_BINDING_SUBSCRIBE_METHOD(WinPanelWindow, bAnchors, scheduleUpdateDimensionsCb, onValueChanged);
+	QS_BINDING_SUBSCRIBE_METHOD(WinPanelWindow, bMargins, scheduleUpdateDimensionsCb, onValueChanged);
+	QS_BINDING_SUBSCRIBE_METHOD(WinPanelWindow, bExclusionMode, scheduleUpdateDimensionsCb, onValueChanged);
+	QS_BINDING_SUBSCRIBE_METHOD(WinPanelWindow, bcExclusiveZone, scheduleUpdateDimensionsCb, onValueChanged);
 	// clang-format on
 
 	friend class WinPanelStack;

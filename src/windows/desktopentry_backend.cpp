@@ -22,7 +22,9 @@
 
 #include "../core/desktopentry.hpp"
 #include "known_folders.hpp"
+#include "process_launch.hpp"
 #include "redact.hpp"
+#include "system/shell_action_request.hpp"
 #include "util.hpp"
 
 using Microsoft::WRL::ComPtr;
@@ -78,6 +80,7 @@ QMutex WindowsDesktopEntryBackend::sRegistryMutex;
 QHash<QString, QString> WindowsDesktopEntryBackend::sRegistry;    // NOLINT
 QHash<QString, QString> WindowsDesktopEntryBackend::sTargets;     // NOLINT
 QHash<QString, QString> WindowsDesktopEntryBackend::sLinkTargets; // NOLINT
+QHash<QString, QString> WindowsDesktopEntryBackend::sShortcutPaths; // NOLINT
 QHash<QString, QString> WindowsDesktopEntryBackend::sExeNames;    // NOLINT
 QMutex WindowsDesktopEntryBackend::sWindowExeMutex;
 QHash<QString, QString> WindowsDesktopEntryBackend::sWindowExes; // NOLINT
@@ -159,6 +162,11 @@ QString WindowsDesktopEntryBackend::idForParsingName(const QString& token) {
 QString WindowsDesktopEntryBackend::linkTargetForId(const QString& id) {
 	QMutexLocker locker(&WindowsDesktopEntryBackend::sRegistryMutex);
 	return WindowsDesktopEntryBackend::sLinkTargets.value(id);
+}
+
+QString WindowsDesktopEntryBackend::shortcutPathForId(const QString& id) {
+	QMutexLocker locker(&WindowsDesktopEntryBackend::sRegistryMutex);
+	return WindowsDesktopEntryBackend::sShortcutPaths.value(id);
 }
 
 namespace {
@@ -263,6 +271,7 @@ QList<ParsedDesktopEntryData> WindowsDesktopEntryBackend::scan() {
 
 	auto registry = QHash<QString, QString>();
 	auto linkTargets = QHash<QString, QString>();
+	auto shortcutPaths = QHash<QString, QString>();
 	QList<DesktopEntryAliasCandidate> aliasCandidates;
 
 	ComPtr<IShellItem> item;
@@ -322,6 +331,10 @@ QList<ParsedDesktopEntryData> WindowsDesktopEntryBackend::scan() {
 		registry.insert(id, token);
 		results.append(std::move(data));
 
+		if (!packaged && !fsPath.isEmpty()) {
+			shortcutPaths.insert(id, QDir::toNativeSeparators(fsPath));
+		}
+
 		auto target = linkTarget(current);
 		if (!target.isEmpty()) linkTargets.insert(id, target);
 		aliasCandidates.append({id, target, token});
@@ -334,6 +347,7 @@ QList<ParsedDesktopEntryData> WindowsDesktopEntryBackend::scan() {
 		WindowsDesktopEntryBackend::sRegistry = registry;
 		WindowsDesktopEntryBackend::sTargets = aliases.targets;
 		WindowsDesktopEntryBackend::sLinkTargets = linkTargets;
+		WindowsDesktopEntryBackend::sShortcutPaths = shortcutPaths;
 		WindowsDesktopEntryBackend::sExeNames = aliases.exeNames;
 	}
 
@@ -343,48 +357,38 @@ QList<ParsedDesktopEntryData> WindowsDesktopEntryBackend::scan() {
 
 namespace {
 
-void launchToken(const QString& token, const QString& workingDirectory) {
-	auto com = ComApartment(COINIT_APARTMENTTHREADED);
+process::LaunchResult launchToken(
+    const QString& token,
+    const QString& workingDirectory,
+    const QString& arguments,
+    const LaunchDeadline& deadline
+) {
+	if (token.isEmpty()) return process::detail::launchResultForError(ERROR_FILE_NOT_FOUND);
 
-	ComPtr<IApplicationActivationManager> activationManager;
-	auto hr = CoCreateInstance(
-	    CLSID_ApplicationActivationManager,
+	const auto shellPath = APPS_FOLDER_PREFIX + token;
+	// Explorer is the preferred parent for ordinary launches: its shell instance
+	// has the user's unmodified environment even when the shell process had to
+	// set Qt or config-specific variables for itself.
+	auto result = process::shellExecuteTargetWithin(
+	    shellPath,
+	    arguments,
+	    workingDirectory,
+	    QStringLiteral("open"),
 	    nullptr,
-	    CLSCTX_INPROC_SERVER,
-	    IID_PPV_ARGS(&activationManager)
+	    false,
+	    true,
+	    deadline
 	);
-
-	if (SUCCEEDED(hr)) {
-		DWORD pid = 0;
-		auto wtoken = token.toStdWString();
-		hr = activationManager->ActivateApplication(wtoken.c_str(), nullptr, AO_NONE, &pid);
-		if (SUCCEEDED(hr)) return;
-
-		qCDebug(logAppsFolder) << "ActivateApplication failed for"
-		                       << qs::windows::logId(token) << ":" << Qt::hex << hr
-		                       << "- falling back to ShellExecuteExW";
-	} else {
-		qCDebug(logAppsFolder) << "CoCreateInstance(ApplicationActivationManager) failed:"
-		                       << Qt::hex << hr;
+	if (result.status == process::LaunchStatus::Failed && result.error != ERROR_INVALID_PARAMETER) {
+		const auto activation = process::activateApplicationToken(token, arguments, deadline);
+		if (activation.status != process::LaunchStatus::Failed) result = activation;
 	}
 
-	auto shellPath = APPS_FOLDER_PREFIX + token;
-	auto wpath = shellPath.toStdWString();
-	auto wdir = workingDirectory.toStdWString();
-
-	auto info = SHELLEXECUTEINFOW {};
-	info.cbSize = sizeof(info);
-	info.fMask = SEE_MASK_NOASYNC;
-	info.lpVerb = L"open";
-	info.lpFile = wpath.c_str();
-	info.lpDirectory = wdir.empty() ? nullptr : wdir.c_str();
-	info.nShow = SW_SHOWNORMAL;
-
-	if (!ShellExecuteExW(&info)) {
-		qCWarning(logAppsFolder) << "ShellExecuteExW failed for"
-		                         << qs::windows::logPath(shellPath) << ":"
-		                         << GetLastError();
+	if (!result.started()) {
+		qCWarning(logAppsFolder) << "Could not launch" << qs::windows::logId(token)
+		                         << ": shell error" << result.error;
 	}
+	return result;
 }
 
 } // namespace
@@ -401,15 +405,41 @@ void WindowsDesktopEntryBackend::execute(
 	WindowsDesktopEntryBackend::launch(command.first(), workingDirectory);
 }
 
+unsigned long WindowsDesktopEntryBackend::launchSync(
+    const QString& token,
+    const QString& workingDirectory,
+    const QString& arguments
+) {
+	return launchToken(
+	    token,
+	    workingDirectory,
+	    arguments,
+	    LaunchDeadline::afterMilliseconds(LAUNCH_REQUEST_TIMEOUT_MS)
+	).error;
+}
+
+process::LaunchResult WindowsDesktopEntryBackend::launchSyncWithin(
+    const QString& token,
+    const QString& workingDirectory,
+    const QString& arguments,
+    const LaunchDeadline& deadline
+) {
+	return launchToken(token, workingDirectory, arguments, deadline);
+}
+
 void WindowsDesktopEntryBackend::launch(const QString& token, const QString& workingDirectory) {
 	if (token.isEmpty()) return;
 
-	// Activation and ShellExecuteExW can block for as long as the shell or the
-	// launched app decides. ~QCoreApplication waits for the global thread pool
-	// without a bound, so one stuck launch there kept qs.exe alive after quit
-	// and failed the update that stopped it. runLauncher's pool is never
-	// waited for at exit.
-	runLauncher([token, workingDirectory]() { launchToken(token, workingDirectory); });
+	// The request queue is bounded and deduplicated. The worker never performs
+	// Explorer, shell or packaged-app activation in-process; those operations run
+	// in replaceable helper processes controlled by the same request deadline.
+	const auto admission = submitLaunchRequest(
+	    launchRequestKey(QStringLiteral("appsfolder"), token, QString(), workingDirectory),
+	    [token, workingDirectory](const LaunchDeadline& deadline) {
+		    return launchToken(token, workingDirectory, QString(), deadline);
+	    }
+	);
+	(void)admission;
 }
 
 } // namespace qs::windows

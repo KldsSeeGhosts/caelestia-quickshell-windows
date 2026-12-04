@@ -22,6 +22,7 @@
 #include "animation_timing.hpp"
 #include "appbar.hpp"
 #include "desktopentry_backend.hpp"
+#include "input_timing.hpp"
 #include "panel_window.hpp"
 #include "redact.hpp"
 #include "supervisor_bridge.hpp"
@@ -186,6 +187,7 @@ class WindowsPlugin: public QsEnginePlugin {
 			supervisor->start();
 			qs::windows::WinAppBar::removeStale();
 			qs::windows::installAnimationTiming();
+			qs::windows::input_timing::installGuiHeartbeat(QCoreApplication::instance());
 		}
 		auto timer = QElapsedTimer();
 		timer.start();

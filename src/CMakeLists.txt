@@ -52,19 +52,45 @@ if (WIN32)
 	string(REPLACE ";" "," QS_RC_VERSION_NUMBERS "${QS_VERSION_PARTS}")
 	configure_file(version_info.h.in "${CMAKE_CURRENT_BINARY_DIR}/version_info.h" @ONLY)
 
-	target_sources(quickshell PRIVATE quickshell.rc)
-	target_sources(quickshell-gui PRIVATE quickshell.rc)
+	# Tell Qt we provide a manifest. It is embedded by quickshell.rc, so
+	# CMake must not pass it to the linker for a second embedding.
+	set_source_files_properties(quickshell.manifest PROPERTIES HEADER_FILE_ONLY TRUE)
+	target_sources(quickshell PRIVATE quickshell.rc quickshell.manifest)
+	target_sources(quickshell-gui PRIVATE quickshell.rc quickshell.manifest)
 	set_property(SOURCE quickshell.rc APPEND PROPERTY OBJECT_DEPENDS
 		"${CMAKE_CURRENT_BINARY_DIR}/version_info.h" "${CMAKE_CURRENT_SOURCE_DIR}/quickshell.manifest")
-	if (CMAKE_HOST_WIN32)
-		target_sources(quickshell PRIVATE quickshell.manifest)
-		target_sources(quickshell-gui PRIVATE quickshell.manifest)
-		set_property(SOURCE quickshell.rc APPEND PROPERTY COMPILE_DEFINITIONS QS_EXTERNAL_MANIFEST)
+	if (MSVC)
+		# quickshell.rc embeds the complete manifest. Do not merge it with a
+		# generated UAC manifest: llvm-mt can qualify the level attribute
+		# during the merge, which Windows then refuses at startup.
+		target_link_options(quickshell PRIVATE /MANIFEST:NO)
+		target_link_options(quickshell-gui PRIVATE /MANIFEST:NO)
 	endif()
 	target_include_directories(quickshell PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 	target_include_directories(quickshell-gui PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 
 	install(TARGETS quickshell quickshell-gui RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+	if (WINDOWS_BACKEND)
+		set(helper_dir windows/elevated_helper)
+		add_executable(caelestia-elevated-helper WIN32
+			${helper_dir}/main.cpp
+			${helper_dir}/native.cpp
+			${helper_dir}/protocol.cpp
+			${helper_dir}/helper.rc
+		)
+		set_target_properties(caelestia-elevated-helper PROPERTIES
+			AUTOMOC OFF MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+		add_dependencies(quickshell caelestia-elevated-helper)
+		add_dependencies(quickshell-gui caelestia-elevated-helper)
+		set_property(SOURCE ${helper_dir}/helper.rc APPEND PROPERTY OBJECT_DEPENDS
+			"${CMAKE_CURRENT_SOURCE_DIR}/${helper_dir}/helper.manifest")
+		if (MSVC)
+			# The resource already contains the asInvoker manifest.
+			target_link_options(caelestia-elevated-helper PRIVATE /MANIFEST:NO)
+		endif()
+		target_link_libraries(caelestia-elevated-helper PRIVATE user32 advapi32 dwmapi)
+		install(TARGETS caelestia-elevated-helper RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+	endif()
 else()
 	install(TARGETS quickshell RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 endif()
@@ -80,38 +106,8 @@ add_subdirectory(widgets)
 add_subdirectory(ui)
 add_subdirectory(windowmanager)
 
-if (CRASH_HANDLER AND NOT WIN32)
-	add_subdirectory(crash)
-endif()
-
-if (DBUS)
-	add_subdirectory(dbus)
-endif()
-
-if (WAYLAND)
-	add_subdirectory(wayland)
-endif()
-
-if (X11)
-	add_subdirectory(x11)
-endif()
-
-if (I3)
-	add_subdirectory(x11/i3)
-endif()
-
 if (WINDOWS_BACKEND)
 	add_subdirectory(windows)
-endif()
-
-add_subdirectory(services)
-
-if (BLUETOOTH)
-	add_subdirectory(bluetooth)
-endif()
-
-if (NETWORK)
-	add_subdirectory(network)
 endif()
 
 if (WIN32)

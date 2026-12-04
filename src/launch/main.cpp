@@ -2,7 +2,6 @@
 #include <cerrno>
 
 #include <qcoreapplication.h>
-#include <qdatastream.h>
 #include <qdatetime.h>
 #include <qdebug.h>
 #include <qlogging.h>
@@ -21,25 +20,20 @@
 #include <unistd.h>
 #endif
 
-#include "../core/instanceinfo.hpp"
-#include "../core/logging.hpp"
 #include "../core/logscrub.hpp"
-#include "../core/paths.hpp"
 #include "build.hpp"
 #include "launch_p.hpp"
 
-#if CRASH_HANDLER && !defined(_WIN32)
-#include "../crash/main.hpp"
+#ifdef QS_WINDOWS_BACKEND
+#include "../windows/process_launch.hpp"
 #endif
 
 namespace qs::launch {
 
 namespace {
 
-void checkCrashRelaunch(char** argv) {
-#if CRASH_HANDLER && defined(_WIN32)
-	Q_UNUSED(argv);
-
+void checkCrashRelaunch() {
+#if CRASH_HANDLER
 	if (qEnvironmentVariableIsSet("__QUICKSHELL_CRASH_RELAUNCH")) {
 		auto launchTimeMs = qEnvironmentVariable("__QUICKSHELL_CRASH_LAUNCH_TIME").toLongLong();
 		auto nowMs = QDateTime::currentDateTimeUtc().toMSecsSinceEpoch();
@@ -64,55 +58,6 @@ void checkCrashRelaunch(char** argv) {
 			exit(-1); // NOLINT
 		} else {
 			qCritical() << "Quickshell has been restarted.";
-		}
-	}
-#elif CRASH_HANDLER
-	auto lastInfoFdStr = qEnvironmentVariable("__QUICKSHELL_CRASH_INFO_FD");
-	auto dumpPid = qEnvironmentVariable("__QUICKSHELL_CRASH_DUMP_PID").toInt();
-
-	if (!lastInfoFdStr.isEmpty()) {
-		auto lastInfoFd = lastInfoFdStr.toInt();
-
-		RelaunchInfo info;
-
-		{
-			QFile file;
-			if (!file.open(lastInfoFd, QFile::ReadOnly, QFile::AutoCloseHandle)) {
-				qFatal() << "Failed to open crash info fd. Cannot restart.";
-			}
-
-			file.seek(0);
-
-			auto ds = QDataStream(&file);
-			ds >> info;
-		}
-
-		qunsetenv("__QUICKSHELL_CRASH_INFO_FD");
-		qunsetenv("__QUICKSHELL_CRASH_DUMP_PID");
-		qunsetenv("__QUICKSHELL_CRASH_SIGNAL");
-
-		LogManager::init(
-		    !info.noColor,
-		    info.timestamp,
-		    info.sparseLogsOnly,
-		    info.defaultLogLevel,
-		    info.logRules
-		);
-
-		qCritical().nospace() << "Quickshell has crashed under pid " << dumpPid
-		                      << " (Coredumps will be available under that pid.)";
-
-		qCritical() << "Further crash information is stored under"
-		            << QsPaths::crashDir(info.instance.instanceId).path();
-
-		if (info.instance.launchTime.msecsTo(QDateTime::currentDateTime()) < 10000) {
-			qCritical() << "Quickshell crashed within 10 seconds of launching. Not restarting to avoid "
-			               "a crash loop.";
-			exit(-1); // NOLINT
-		} else {
-			qCritical() << "Quickshell has been restarted.";
-
-			launch({.configPath = info.instance.configPath}, argv);
 		}
 	}
 #endif
@@ -160,6 +105,12 @@ void exitDaemon(int code) {
 #endif
 
 int main(int argc, char** argv) {
+#ifdef QS_WINDOWS_BACKEND
+	if (const auto result = windows::process::runShellOpenHelper(argc, argv)) {
+		return static_cast<int>(*result);
+	}
+#endif
+
 #ifdef QS_WINDOWS_GUI_EXE
 	if (AttachConsole(ATTACH_PARENT_PROCESS)) {
 		FILE* stream = nullptr;
@@ -181,11 +132,7 @@ int main(int argc, char** argv) {
 
 	QCoreApplication::setApplicationName("quickshell");
 
-#if CRASH_HANDLER && !defined(_WIN32)
-	qsCheckCrash(argc, argv);
-#endif
-
-	checkCrashRelaunch(argv);
+	checkCrashRelaunch();
 	auto code = runCommand(argc, argv);
 
 	exitDaemon(code);

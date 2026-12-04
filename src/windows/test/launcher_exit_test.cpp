@@ -43,7 +43,7 @@ int runBlockedChild(bool global) {
 	if (global) {
 		QThreadPool::globalInstance()->start(task);
 	} else {
-		qs::windows::runLauncher(task);
+		qs::windows::runLauncher([task](const qs::windows::LaunchDeadline&) { task(); });
 	}
 
 	started.acquire();
@@ -87,7 +87,7 @@ private slots:
 		QVERIFY(source.open(QIODevice::ReadOnly));
 		auto text = source.readAll();
 		QVERIFY(!text.contains("QThreadPool::globalInstance()"));
-		QVERIFY(text.contains("runLauncher("));
+		QVERIFY(text.contains("runLauncher(") || text.contains("submitLaunchRequest("));
 	}
 
 	void settingsLaunchesUseTheLauncherPool_data() {

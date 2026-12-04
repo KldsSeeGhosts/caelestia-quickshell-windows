@@ -1,4 +1,5 @@
 if (NOT WIN32)
+	find_package(PkgConfig REQUIRED)
 	pkg_check_modules(libdrm REQUIRED IMPORTED_TARGET libdrm)
 endif()
 

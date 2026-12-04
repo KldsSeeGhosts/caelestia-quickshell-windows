@@ -4,6 +4,7 @@
 
 #include <qcontainerfwd.h>
 #include <qfilesystemwatcher.h>
+#include <qhash.h>
 #include <qlist.h>
 #include <qobject.h>
 #include <qpointer.h>
@@ -56,7 +57,13 @@ struct Bind {
 	bool onRelease = false;
 	bool repeat = false;
 	bool preferRegister = false;
+	bool elevate = false;
 	QString description;
+	QString surface;
+	// Empty for explicit user entries and runtime policy entries.
+	QString defaultIdentity;
+	bool policy = false;
+	bool policyReady = false;
 	Mechanism mechanism = Mechanism::None;
 };
 
@@ -71,6 +78,8 @@ public:
 
 	void setShellDir(const QString& shellDir);
 	void reload();
+	Q_INVOKABLE bool setPolicyBinds(const QVariantList& binds, const QVariantList& release = {});
+	Q_INVOKABLE void clearPolicyBinds();
 	// Empty/reset selects the global map; unknown names leave routing unchanged.
 	[[nodiscard]] bool setSubmap(const QString& name, QString* refusal = nullptr);
 	[[nodiscard]] QString activeSubmap() const { return this->mActiveSubmap; }
@@ -88,15 +97,29 @@ public:
 	[[nodiscard]] QString configPath() const { return this->mConfigPath; }
 	[[nodiscard]] QVariantList bindsInfo() const;
 	[[nodiscard]] bool hookActive() const;
+	[[nodiscard]] bool elevatedHelperConnected() const;
 
 signals:
 	void bindsChanged();
 	void activeSubmapChanged();
 	void chordReleaseSettled();
 	void chordReleaseCancelled();
+	void elevatedHelperConnectionChanged();
+
+protected:
+	Q_SLOT void refreshPolicyListeners();
 
 private:
+	friend class Hotkeys;
 	explicit HotkeyManager(QObject* parent);
+
+	struct PolicyRelease {
+		QString keys;
+		KeyCombo combo;
+		QString identity;
+		QString surface;
+		bool operator==(const PolicyRelease&) const = default;
+	};
 
 	enum class Phase : quint8 {
 		Press,
@@ -110,22 +133,32 @@ private:
 		KeyCombo combo;
 		Bind::Mechanism mechanism = Bind::Mechanism::None;
 		QList<qsizetype> binds;
+		int hotkeyId = 0;
 		bool repeat = false;
 		bool preferRegister = false;
 		bool down = false;
 	};
 
 	void loadFile();
-	void parse(const QByteArray& data, const QString& path);
-	void unregisterAll(bool resetSubmap = true);
-	void registerAll();
+	void parse(const QByteArray& data, const QString& path, const QStringList& defaultIds = {});
+	void unregisterAll(bool resetSubmap = true, bool detachHook = true);
+	void registerAll(bool drainHook = false);
+	[[nodiscard]] int allocateHotkeyId();
 	qsizetype addToTrigger(qsizetype index);
 	void resetTrigger(qsizetype index);
-	void registerTriggers();
+	void registerTriggers(bool drainHook = false);
 	void relayout();
 	void mergeDefaults();
 	void updateWatches();
 	void scheduleReload();
+
+	bool applyPolicyBinds(const QVariantList& binds, const QVariantList& release, QObject* owner);
+	void resetPolicy();
+	void rebuildPolicyRouting();
+	[[nodiscard]] bool policyApplied() const;
+	[[nodiscard]] QVariantList describeBinds(bool includePolicy) const;
+	[[nodiscard]] bool policyAllows(const Bind& bind) const;
+	[[nodiscard]] bool hasGlobalListener(const QString& appid, const QString& name) const;
 
 	void onHotkey(int id);
 	void onHookEvent(HookEvent event, quint32 triggerId, quint32 serial);
@@ -135,8 +168,9 @@ private:
 	void finishInputSettle(bool settled);
 	void fire(qsizetype trigger, Phase phase);
 	void fireBind(const Bind& bind, Phase phase);
-	void emitGlobal(const QString& appid, const QString& name, bool pressed);
+	void emitGlobal(const QString& appid, const QString& name, bool pressed, bool policy = false);
 	void releaseAllGlobals();
+	void resetElevatedRouting();
 
 	void runDispatch(const Bind& bind);
 	void runExec(const Bind& bind) const;
@@ -155,14 +189,22 @@ private:
 	QString configFile;
 	QString mConfigPath;
 	QByteArray loadedData;
+	QStringList loadedDefaultIds;
 	bool loaded = false;
 	bool parsed = false;
 
 	QList<Bind> binds;
+	QList<PolicyRelease> policyReleases;
+	QObject* policyOwner = nullptr;
+	bool shuttingDown = false;
 	QString mActiveSubmap;
 	QList<Trigger> triggers;
+	QHash<int, qsizetype> hotkeyTriggers;
+	int nextHotkeyId = 1;
 	quint32 serial = 0;
-	bool hookRunning = false;
+	quint32 elevatedSerial = 0;
+	QHash<quint32, QList<Bind>> elevatedPressed;
+	bool hookRequested = false;
 	bool dispatching = false;
 	bool gateActive = false;
 	bool gateButtonEvents = false;
@@ -174,6 +216,8 @@ private:
 	QFileSystemWatcher watcher;
 	QTimer reloadTimer;
 	QTimer releaseTimer;
+	QTimer routingDrainTimer;
+	int routingDrainPolls = 0;
 	HKL lastLayout = nullptr;
 };
 
@@ -182,6 +226,8 @@ class Hotkeys: public QObject {
 	Q_PROPERTY(QString configPath READ configPath NOTIFY bindsChanged);
 	Q_PROPERTY(QVariantList binds READ binds NOTIFY bindsChanged);
 	Q_PROPERTY(bool hookActive READ hookActive NOTIFY bindsChanged);
+	Q_PROPERTY(bool elevatedHelperSupported READ elevatedHelperSupported CONSTANT);
+	Q_PROPERTY(bool elevatedHelperConnected READ elevatedHelperConnected NOTIFY elevatedHelperConnectionChanged);
 	Q_PROPERTY(QString activeSubmap READ activeSubmap NOTIFY activeSubmapChanged);
 	QML_ELEMENT;
 	QML_SINGLETON;
@@ -194,12 +240,20 @@ public:
 	[[nodiscard]] QString configPath() const;
 	[[nodiscard]] QVariantList binds() const;
 	[[nodiscard]] bool hookActive() const;
+	[[nodiscard]] bool elevatedHelperSupported() const { return true; }
+	[[nodiscard]] bool elevatedHelperConnected() const;
 	[[nodiscard]] QString activeSubmap() const;
 
 	Q_INVOKABLE void registerShortcut(QObject* shortcut);
 	Q_INVOKABLE void unregisterShortcut(QObject* shortcut);
 	Q_INVOKABLE void reload();
 	Q_INVOKABLE void trigger(const QString& name);
+	// Replaces the in-memory overlay atomically. Binds are global shortcut
+	// entries; release accepts chord strings or {keys, identity, surface}
+	// selectors for shipped defaults. Invalid entries leave routing unchanged.
+	Q_INVOKABLE bool setPolicyBinds(const QVariantList& binds, const QVariantList& release = {});
+	Q_INVOKABLE void clearPolicyBinds();
+	Q_INVOKABLE QVariantList loadedBinds() const;
 
 	// True when the current keybind action must wait for its triggering keys to
 	// be released; false means run the action now.
@@ -210,6 +264,7 @@ signals:
 	void activeSubmapChanged();
 	void chordReleaseSettled();
 	void chordReleaseCancelled();
+	void elevatedHelperConnectionChanged();
 };
 
 } // namespace qs::windows::hotkeys

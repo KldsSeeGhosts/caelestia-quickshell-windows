@@ -159,15 +159,19 @@ void Network::forgetNetworkById(const QString& selectionId) {
 }
 
 void Network::openWifiSettings() {
-	runLauncher([] {
-		ShellExecuteW(nullptr, L"open", L"ms-settings:network-wifi", nullptr, nullptr, SW_SHOWNORMAL);
-	});
+	runLauncher([](const LaunchDeadline& deadline) {
+		process::shellExecuteTargetWithin(
+		    QStringLiteral("ms-settings:network-wifi"), {}, {}, QStringLiteral("open"), nullptr, false, true, deadline
+		);
+	}, launchRequestKey(QStringLiteral("shell-open"), QStringLiteral("ms-settings:network-wifi")));
 }
 
 void Network::openLocationSettings() {
-	runLauncher([] {
-		ShellExecuteW(nullptr, L"open", L"ms-settings:privacy-location", nullptr, nullptr, SW_SHOWNORMAL);
-	});
+	runLauncher([](const LaunchDeadline& deadline) {
+		process::shellExecuteTargetWithin(
+		    QStringLiteral("ms-settings:privacy-location"), {}, {}, QStringLiteral("open"), nullptr, false, true, deadline
+		);
+	}, launchRequestKey(QStringLiteral("shell-open"), QStringLiteral("ms-settings:privacy-location")));
 }
 
 void Network::setWifiListVisible(bool visible) {

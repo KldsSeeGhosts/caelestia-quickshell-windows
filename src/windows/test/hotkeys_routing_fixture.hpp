@@ -1,8 +1,9 @@
-#pragma once
+﻿#pragma once
 
 #include <memory>
 
 #include <qcoreapplication.h>
+#include <qprocess.h>
 #include <qtest.h>
 #include <windows.h>
 
@@ -17,6 +18,7 @@ inline bool canStart = true;
 inline bool registerChords = false;
 inline int registrations = 0;
 inline int unregistrations = 0;
+inline uint64_t generation = 1;
 inline BOOL WINAPI registerHotkey(HWND, int, UINT, UINT) {
 	registrations++;
 	return registerChords;
@@ -54,7 +56,7 @@ void IpcFunction::invoke(QObject*, IpcCallStorage&) const {}
 QString IpcFunction::toString() const { return {}; }
 }
 namespace qs::windows {
-void runLauncher(std::function<void()>) {}
+void runLauncher(qs::windows::LauncherTask, const QString&) {}
 // Inert services keep their real Qt signals but have no platform observers.
 InputMaskTracker::InputMaskTracker(QObject* parent): QObject(parent) {}
 InputMaskTracker::~InputMaskTracker() = default;
@@ -82,7 +84,10 @@ bool KeyboardHook::start(HWND, UINT) {
 	return hotkey_fixture::running = hotkey_fixture::canStart;
 }
 void KeyboardHook::stop() { hotkey_fixture::running = false; }
+bool KeyboardHook::retain() { return hotkey_fixture::running; }
+void KeyboardHook::release() {}
 bool KeyboardHook::isRunning() { return hotkey_fixture::running; }
+uint64_t KeyboardHook::activeHookGeneration() { return hotkey_fixture::generation; }
 void KeyboardHook::setSnapshot(std::shared_ptr<const HookSnapshot> value) {
 	hotkey_fixture::snapshot = std::move(value);
 }

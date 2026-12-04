@@ -17,18 +17,18 @@ namespace {
 QS_LOGGING_CATEGORY(logNotificationSettings, "quickshell.windows.notificationsettings", QtWarningMsg);
 
 void openUri(const wchar_t* uri) {
-	runLauncher([uri = QString::fromWCharArray(uri)] {
-		auto native = uri.toStdWString();
-		auto result = reinterpret_cast<INT_PTR>( // NOLINT
-		    ShellExecuteW(nullptr, L"open", native.c_str(), nullptr, nullptr, SW_SHOWNORMAL)
+	const auto target = QString::fromWCharArray(uri);
+	runLauncher([target](const LaunchDeadline& deadline) {
+		const auto result = process::shellExecuteTargetWithin(
+		    target, {}, {}, QStringLiteral("open"), nullptr, false, true, deadline
 		);
-
-		if (result <= 32) {
+		if (!result.started()) {
 			qCWarning(logNotificationSettings) << "Could not open"
-			                                   << qs::windows::logPath(uri) << ":" << result;
+			                                   << qs::windows::logPath(target) << ":" << result.error;
 		}
-	});
+	}, launchRequestKey(QStringLiteral("shell-open"), target));
 }
+
 } // namespace
 
 void NotificationSettings::openSettings() { openUri(L"ms-settings:notifications"); }

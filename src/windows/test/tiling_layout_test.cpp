@@ -17,6 +17,7 @@ using qs::windows::tiling::DwindleLayout;
 using qs::windows::tiling::Edge;
 using qs::windows::tiling::FitMode;
 using qs::windows::tiling::LayoutEngine;
+using qs::windows::tiling::MasterLayout;
 using qs::windows::tiling::Options;
 using qs::windows::tiling::ScrollingLayout;
 
@@ -79,6 +80,10 @@ private slots:
 	void dwindleDropSplitsTheChosenSide_data();
 	void dwindleDropSplitsTheChosenSide();
 	void smallDropBandsLeaveSwapReachable();
+	void proportionalDropBandsHaveNoPixelCap_data();
+	void proportionalDropBandsHaveNoPixelCap();
+	void masterDropSideOrdersAroundTarget();
+	void scrollingDropSideChoosesColumnOrStack();
 	void dwindleDropFollowsTheTargetAspect_data();
 	void dwindleDropFollowsTheTargetAspect();
 	void dwindleDropCollapsesTheSource();
@@ -303,7 +308,7 @@ void TestTilingLayout::smallDropBandsLeaveSwapReachable() {
 	const std::optional<Edge> swap;
 	for (const auto size: {QSize(19, 25), QSize(25, 19), QSize(11, 11)}) {
 		const QRect box(QPoint(-41, -29), size);
-		const auto bands = qs::windows::tiling::insertBands(box, 320);
+		const auto bands = qs::windows::tiling::insertBands(box, 4);
 		const auto centre = box.center();
 		for (const auto edge: {Edge::Left, Edge::Right, Edge::Top, Edge::Bottom}) {
 			auto point = centre;
@@ -314,6 +319,118 @@ void TestTilingLayout::smallDropBandsLeaveSwapReachable() {
 			const auto split = qs::windows::tiling::insertSide(box, point, bands, 16, &swap);
 			QVERIFY(split == edge);
 			QVERIFY(!qs::windows::tiling::insertSide(box, centre, bands, 16, &split));
+		}
+	}
+
+	for (const auto size: {QSize(1, 1), QSize(2, 2), QSize(1, 25), QSize(25, 1), QSize(2, 25), QSize(25, 2)}) {
+		const QRect box(QPoint(-41, -29), size);
+		const auto bands = qs::windows::tiling::insertBands(box, 4);
+		const auto horizontal = size.width() >= 3;
+		const auto vertical = size.height() >= 3;
+		if (!horizontal) QCOMPARE(bands.across, 0);
+		if (!vertical) QCOMPARE(bands.down, 0);
+
+		for (auto x = box.left(); x <= box.right(); x++) {
+			for (auto y = box.top(); y <= box.bottom(); y++) {
+				const auto hit = qs::windows::tiling::insertSide(box, QPoint(x, y), bands, 16, &swap);
+				if (!horizontal) QVERIFY(hit != Edge::Left && hit != Edge::Right);
+				if (!vertical) QVERIFY(hit != Edge::Top && hit != Edge::Bottom);
+				if (!horizontal && !vertical) QVERIFY(!hit);
+			}
+		}
+
+		const auto centre = box.center();
+		if (horizontal) {
+			const auto left = qs::windows::tiling::insertSide(box, QPoint(box.left(), centre.y()), bands, 16, &swap);
+			const auto right = qs::windows::tiling::insertSide(box, QPoint(box.right(), centre.y()), bands, 16, &swap);
+			QVERIFY(left == Edge::Left);
+			QVERIFY(right == Edge::Right);
+		}
+		if (vertical) {
+			const auto top = qs::windows::tiling::insertSide(box, QPoint(centre.x(), box.top()), bands, 16, &swap);
+			const auto bottom = qs::windows::tiling::insertSide(box, QPoint(centre.x(), box.bottom()), bands, 16, &swap);
+			QVERIFY(top == Edge::Top);
+			QVERIFY(bottom == Edge::Bottom);
+		}
+	}
+}
+
+void TestTilingLayout::proportionalDropBandsHaveNoPixelCap_data() {
+	QTest::addColumn<QRect>("box");
+	QTest::addColumn<qreal>("dpr");
+	const QList<QSize> sizes {{1920, 1080}, {2560, 1440}, {3840, 2160}, {3440, 1440}};
+	const QList<qreal> dprs {1.0, 1.25, 1.5, 2.0};
+	for (qsizetype i = 0; i < sizes.size(); i++) {
+		for (qsizetype scale = 0; scale < dprs.size(); scale++) {
+			const auto size = sizes.at(i);
+			const QPoint origin(-size.width() - 137 - int(i) * 31, -401 - int(i) * 47 - int(scale) * 13);
+			const auto name = QByteArray::number(size.width()) + 'x' + QByteArray::number(size.height()) + '-'
+			                + QByteArray::number(dprs.at(scale));
+			QTest::newRow(name.constData()) << QRect(origin, size) << dprs.at(scale);
+		}
+	}
+}
+
+void TestTilingLayout::proportionalDropBandsHaveNoPixelCap() {
+	QFETCH(QRect, box);
+	QFETCH(qreal, dpr);
+	const auto minimum = qMax(1, qRound(4 * dpr));
+	const auto bands = qs::windows::tiling::insertBands(box, minimum);
+	QCOMPARE(bands.across, box.width() / 4);
+	QCOMPARE(bands.down, box.height() / 4);
+	QVERIFY(bands.across > qRound(160 * dpr));
+
+	const std::optional<Edge> swap;
+	const auto hysteresis = qRound(8 * dpr);
+	const auto depth = box.width() / 5;
+	QVERIFY(depth < bands.across);
+	QVERIFY(depth > qRound(160 * dpr));
+	for (const auto edge: {Edge::Left, Edge::Right}) {
+		auto cursor = QPoint(box.left() + depth, box.center().y());
+		if (edge == Edge::Right) cursor.setX(box.right() - depth);
+		const auto split = qs::windows::tiling::insertSide(box, cursor, bands, hysteresis, &swap);
+		QVERIFY(split == edge);
+	}
+	QVERIFY(!qs::windows::tiling::insertSide(box, box.center(), bands, hysteresis, &swap));
+}
+
+void TestTilingLayout::masterDropSideOrdersAroundTarget() {
+	for (const auto side: {Edge::Left, Edge::Right, Edge::Top, Edge::Bottom}) {
+		MasterLayout layout;
+		layout.insert(A, 0, nullptr);
+		layout.insert(B, A, nullptr);
+		layout.insert(C, B, nullptr);
+		layout.insert(D, B, nullptr, side);
+		const auto before = side == Edge::Left || side == Edge::Top;
+		QCOMPARE(layout.ids(), before ? (QList<Id> {A, D, B, C}) : (QList<Id> {A, B, D, C}));
+	}
+
+	for (const auto side: {Edge::Left, Edge::Right, Edge::Top, Edge::Bottom}) {
+		MasterLayout layout;
+		layout.insert(A, 0, nullptr);
+		layout.insert(B, A, nullptr);
+		layout.insert(C, B, nullptr);
+		layout.insert(D, A, nullptr, side);
+		const auto before = side == Edge::Left || side == Edge::Top;
+		QCOMPARE(layout.ids(), before ? (QList<Id> {D, A, B, C}) : (QList<Id> {A, D, B, C}));
+	}
+}
+
+void TestTilingLayout::scrollingDropSideChoosesColumnOrStack() {
+	for (const auto side: {Edge::Left, Edge::Right, Edge::Top, Edge::Bottom}) {
+		ScrollingLayout layout;
+		setup(layout);
+		fill(layout, {A, B, C});
+		layout.insert(D, B, nullptr, side);
+		if (side == Edge::Left || side == Edge::Right) {
+			QCOMPARE(layout.columnCount(), 4);
+			QCOMPARE(layout.ids(), side == Edge::Left ? (QList<Id> {A, D, B, C}) : (QList<Id> {A, B, D, C}));
+		} else {
+			QCOMPARE(layout.columnCount(), 3);
+			QCOMPARE(
+			    layout.column(layout.columnOf(B)),
+			    side == Edge::Top ? (QList<Id> {D, B}) : (QList<Id> {B, D})
+			);
 		}
 	}
 }

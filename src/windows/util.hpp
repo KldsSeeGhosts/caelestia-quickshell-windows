@@ -1,15 +1,17 @@
 #pragma once
 
-#include <qt_windows.h>
 #include <functional>
+#include <optional>
 
 #include <qpoint.h>
 #include <qrect.h>
 #include <qscreen.h>
+#include <qt_windows.h>
 #include <qtypes.h>
 #include <qwindow.h>
 
 #include "activation_policy.hpp"
+#include "launch_request.hpp"
 #include "screen_identity.hpp"
 
 namespace qs::windows {
@@ -33,6 +35,12 @@ struct MonitorRects {
 [[nodiscard]] bool focusCursorMonitor(QScreen* screen, bool focusFollowsMouse);
 [[nodiscard]] bool focusClickedMonitor(QScreen* screen);
 [[nodiscard]] bool focusFollowsMouseEnabled();
+// The managed controller and Windows X-Mouse are independent focus sources
+// for monitor placement. Only the controller's owner writes this flag.
+void setManagedFocusFollowsMouse(bool enabled);
+// Off the hook thread only. No result means the process is elevated or
+// could not be verified, so it is not a hover-focus target.
+[[nodiscard]] std::optional<QString> hoverFocusProcessName(DWORD pid);
 void prioritizeInputThread(int priority);
 void optOutOfProcessPowerThrottling();
 [[nodiscard]] MonitorRects monitorRects(HMONITOR monitor);
@@ -75,7 +83,8 @@ private:
 // key delivered to a shell surface leaves this process with the foreground, so
 // it is Click; otherwise the request has no input permission and is Ipc.
 [[nodiscard]] ActivationSource activationSourceForCurrentState();
-void runLauncher(std::function<void()> task);
+using LauncherTask = std::function<void(const LaunchDeadline&)>;
+void runLauncher(LauncherTask task, const QString& dedupeKey = QString());
 
 DWORD windowsBuild();
 

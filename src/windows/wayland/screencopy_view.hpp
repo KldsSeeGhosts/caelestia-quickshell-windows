@@ -1,5 +1,6 @@
 #pragma once
 #include <atomic>
+#include <memory>
 
 #include <qobject.h>
 #include <qproperty.h>
@@ -22,6 +23,7 @@ class ScreencopyView: public QQuickItem {
 	Q_PROPERTY(QObject* captureSource READ captureSource WRITE setCaptureSource NOTIFY captureSourceChanged);
 	Q_PROPERTY(bool paintCursor READ paintCursors WRITE setPaintCursors NOTIFY paintCursorsChanged);
 	Q_PROPERTY(bool live READ live WRITE setLive NOTIFY liveChanged);
+	Q_PROPERTY(bool toneMapHdr READ toneMapHdr WRITE setToneMapHdr NOTIFY toneMapHdrChanged);
 	Q_PROPERTY(bool hasContent READ default NOTIFY hasContentChanged BINDABLE bindableHasContent);
 	Q_PROPERTY(QSize sourceSize READ default NOTIFY sourceSizeChanged BINDABLE bindableSourceSize);
 	Q_PROPERTY(QSizeF constraintSize READ default WRITE default NOTIFY constraintSizeChanged BINDABLE bindableConstraintSize);
@@ -45,6 +47,10 @@ public:
 	[[nodiscard]] bool live() const { return this->mLive; }
 	void setLive(bool live);
 
+	// Opt in to SDR tone mapping for a still monitor capture only.
+	[[nodiscard]] bool toneMapHdr() const { return this->mToneMapHdr; }
+	void setToneMapHdr(bool enabled);
+
 	[[nodiscard]] QBindable<bool> bindableHasContent() { return &this->bHasContent; }
 	[[nodiscard]] QBindable<QSize> bindableSourceSize() { return &this->bSourceSize; }
 	[[nodiscard]] QBindable<QSizeF> bindableConstraintSize() { return &this->bConstraintSize; }
@@ -58,6 +64,7 @@ signals:
 	void captureSourceChanged();
 	void paintCursorsChanged();
 	void liveChanged();
+	void toneMapHdrChanged();
 	void hasContentChanged();
 	void sourceSizeChanged();
 	void constraintSizeChanged();
@@ -78,6 +85,16 @@ private:
 	void updateImplicitSize();
 	void watchWindow(QQuickWindow* window);
 	void queueSceneUpdate();
+	void releaseHiddenCapture();
+
+#ifdef QS_TEST
+public:
+	void syncSessionForTesting() { this->syncSession(); }
+	void installHandleForTesting(qs::windows::capture::CaptureHandle* handle);
+	[[nodiscard]] bool wantsFrameForTesting() const { return this->wantFrame; }
+	[[nodiscard]] static int activeRenderImportCountForTesting();
+private:
+#endif
 
 	// clang-format off
 	Q_OBJECT_BINDABLE_PROPERTY(ScreencopyView, bool, bHasContent, &ScreencopyView::hasContentChanged);
@@ -90,6 +107,7 @@ private:
 	toplevel::Toplevel* toplevel = nullptr;
 	bool mPaintCursors = false;
 	bool mLive = false;
+	bool mToneMapHdr = false;
 	bool completed = false;
 	bool wantFrame = false;
 	bool mHasFrame = false;

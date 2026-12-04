@@ -1,10 +1,16 @@
 #pragma once
 
+#include <functional>
 #include <memory>
 
 #include <objectarray.h>
+#include <qcoreapplication.h>
+#include <qelapsedtimer.h>
 #include <qlist.h>
+#include <qthread.h>
+#include <servprov.h>
 
+#include "native_desktop_accessor.hpp"
 #include "native_desktop_interfaces.hpp"
 
 // Synthetic, stack-owned COM fixtures. Release counts ownership without
@@ -13,6 +19,25 @@ namespace erm625 {
 using namespace qs::windows::native_desktop;
 
 inline void fault() { RaiseException(EXCEPTION_ACCESS_VIOLATION, 0, 0, nullptr); }
+
+// Poll faster than QTest's QTRY_* while keeping each call site's timeout.
+inline bool waitUntil(const std::function<bool()>& predicate, int timeoutMs) {
+	QElapsedTimer elapsed;
+	elapsed.start();
+	for (;;) {
+		if (predicate()) return true;
+		if (elapsed.elapsed() >= timeoutMs) return predicate();
+		QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
+		QThread::msleep(1);
+	}
+}
+
+// Keep retries timer-driven, with only 40 ms left in the 30 s recovery window.
+inline constexpr qint64 RECOVERY_TEST_AGE = 30000 - 40;
+
+inline void fastRecovery() {
+	qs::windows::setNativeDesktopRecoveryAgeForTest([] { return RECOVERY_TEST_AGE; });
+}
 
 // A fake COM call blocks only its worker. Tests release it before destroying
 // stack-owned fake interfaces. No Explorer object or window is involved.
@@ -44,11 +69,14 @@ struct FakeCom: Interface {
 		*out = nullptr;
 		return E_NOINTERFACE;
 	}
-	ULONG STDMETHODCALLTYPE AddRef() override { return ++this->refs; }
+	ULONG STDMETHODCALLTYPE AddRef() override {
+		return static_cast<ULONG>(InterlockedIncrement(reinterpret_cast<volatile LONG*>(&this->refs)));
+	}
 	ULONG STDMETHODCALLTYPE Release() override {
 		if (this->beforeRelease) this->beforeRelease();
-		++this->releases;
-		const auto remaining = --this->refs;
+		InterlockedIncrement(reinterpret_cast<volatile LONG*>(&this->releases));
+		const auto remaining =
+		    static_cast<ULONG>(InterlockedDecrement(reinterpret_cast<volatile LONG*>(&this->refs)));
 		if (this->faultOnRelease) fault();
 		return remaining;
 	}
@@ -91,6 +119,7 @@ struct FakeManager: FakeCom<DesktopManager> {
 	bool faultOnCurrent = false;
 	bool faultOnCanMove = false;
 	bool faultOnMove = false;
+	bool canMove = true;
 	int canMoves = 0;
 	int moves = 0;
 	HRESULT moveResult = S_OK;
@@ -100,19 +129,22 @@ struct FakeManager: FakeCom<DesktopManager> {
 	ApplicationView* expectedView = nullptr;
 	FakeDesktop* current = nullptr;
 	FakeDesktop* created = nullptr;
-	std::function<void()> beforeEnumeration, beforeSwitch, beforeCreate, beforeMove;
+	FakeDesktop* lastMovedDesktop = nullptr;
+	std::function<void()> beforeEnumeration, beforeSwitch, beforeCreate, beforeCanMove, beforeMove;
 	HRESULT STDMETHODCALLTYPE GetCount(UINT* out) override { return this->array.GetCount(out); }
-	HRESULT STDMETHODCALLTYPE MoveViewToDesktop(ApplicationView* view, Desktop*) override {
+	HRESULT STDMETHODCALLTYPE MoveViewToDesktop(ApplicationView* view, Desktop* desktop) override {
 		if (this->beforeMove) this->beforeMove();
 		++this->moves;
+		this->lastMovedDesktop = static_cast<FakeDesktop*>(desktop);
 		if (this->faultOnMove) fault();
 		return view == this->expectedView ? this->moveResult : E_INVALIDARG;
 	}
 	HRESULT STDMETHODCALLTYPE CanViewMoveDesktops(ApplicationView* view, BOOL* out) override {
+		if (this->beforeCanMove) this->beforeCanMove();
 		++this->canMoves;
 		if (this->faultOnCanMove) fault();
 		if (view != this->expectedView) return E_INVALIDARG;
-		*out = TRUE;
+		*out = this->canMove ? TRUE : FALSE;
 		return S_OK;
 	}
 	HRESULT STDMETHODCALLTYPE GetCurrentDesktop(Desktop** out) override {
@@ -176,9 +208,81 @@ struct FakeViews: FakeCom<ViewCollection> {
 		return S_OK;
 	}
 };
+struct FakePinnedApps: FakeCom<PinnedApps> {
+	ApplicationView* expectedView = nullptr;
+	BOOL pinned = FALSE;
+	int queries = 0;
+	int pins = 0;
+	int unpins = 0;
+	HRESULT queryResult = S_OK;
+	HRESULT pinResult = S_OK;
+	HRESULT unpinResult = S_OK;
+	bool faultOnQuery = false;
+	bool faultOnPin = false;
+	bool faultOnUnpin = false;
+	std::function<void()> beforeQuery;
+	std::function<void()> beforePin;
+	std::function<void()> beforeUnpin;
+	HRESULT STDMETHODCALLTYPE IsAppIdPinned(PCWSTR, BOOL*) override { return E_NOTIMPL; }
+	HRESULT STDMETHODCALLTYPE PinAppID(PCWSTR) override { return E_NOTIMPL; }
+	HRESULT STDMETHODCALLTYPE UnpinAppID(PCWSTR) override { return E_NOTIMPL; }
+	HRESULT STDMETHODCALLTYPE IsViewPinned(ApplicationView* view, BOOL* out) override {
+		if (this->beforeQuery) this->beforeQuery();
+		++this->queries;
+		if (this->faultOnQuery) fault();
+		if (FAILED(this->queryResult)) return this->queryResult;
+		if (view != this->expectedView) return E_INVALIDARG;
+		*out = this->pinned;
+		return this->queryResult;
+	}
+	HRESULT STDMETHODCALLTYPE PinView(ApplicationView* view) override {
+		if (this->beforePin) this->beforePin();
+		++this->pins;
+		if (this->faultOnPin) fault();
+		if (view != this->expectedView) return E_INVALIDARG;
+		if (this->pinResult == S_OK) this->pinned = TRUE;
+		return this->pinResult;
+	}
+	HRESULT STDMETHODCALLTYPE UnpinView(ApplicationView* view) override {
+		if (this->beforeUnpin) this->beforeUnpin();
+		++this->unpins;
+		if (this->faultOnUnpin) fault();
+		if (view != this->expectedView) return E_INVALIDARG;
+		if (this->unpinResult == S_OK) this->pinned = FALSE;
+		return this->unpinResult;
+	}
+};
+struct FakePinnedAppsShell: FakeCom<IServiceProvider> {
+	FakePinnedApps* pinnedApps = nullptr;
+	HRESULT result = S_OK;
+	int queries = 0;
+	bool faultOnQuery = false;
+	bool writeBogusOnFail = false;
+	std::function<void()> beforeQuery;
+	HRESULT STDMETHODCALLTYPE QueryService(REFGUID, REFIID, void** out) override {
+		if (this->beforeQuery) this->beforeQuery();
+		++this->queries;
+		if (this->writeBogusOnFail) {
+			// Deliberately write a non-owning pointer on failure or SEH so the
+			// caller must not adopt or Release it without a successful return.
+			*out = this->pinnedApps;
+		}
+		if (this->faultOnQuery) fault();
+		if (FAILED(this->result) || !this->pinnedApps) {
+			if (!this->writeBogusOnFail) *out = nullptr;
+			return FAILED(this->result) ? this->result : E_NOINTERFACE;
+		}
+		this->pinnedApps->AddRef();
+		*out = this->pinnedApps;
+		return S_OK;
+	}
+};
 struct FakePublic: FakeCom<IVirtualDesktopManager> {
 	bool faultOnRead = false;
 	std::function<void()> beforeQuery, beforeMove;
+	std::atomic<HRESULT> moveResult {S_OK};
+	std::atomic<int> moves {0};
+	std::atomic<int> activeMoves {0};
 	GUID desktopId {};
 	BOOL onCurrent = TRUE;
 	HRESULT STDMETHODCALLTYPE IsWindowOnCurrentVirtualDesktop(HWND, BOOL* out) override {
@@ -194,9 +298,16 @@ struct FakePublic: FakeCom<IVirtualDesktopManager> {
 		return S_OK;
 	}
 	HRESULT STDMETHODCALLTYPE MoveWindowToDesktop(HWND, REFGUID id) override {
+		this->activeMoves.fetch_add(1, std::memory_order_acq_rel);
+		struct ActiveGuard {
+			std::atomic<int>& count;
+			~ActiveGuard() { this->count.fetch_sub(1, std::memory_order_release); }
+		} guard {this->activeMoves};
 		if (this->beforeMove) this->beforeMove();
-		this->desktopId = id;
-		return S_OK;
+		this->moves.fetch_add(1, std::memory_order_relaxed);
+		const auto hr = this->moveResult.load(std::memory_order_acquire);
+		if (SUCCEEDED(hr)) this->desktopId = id;
+		return hr;
 	}
 };
 
@@ -216,8 +327,9 @@ struct Fixture {
 	void clearFaults() {
 		this->manager.publishSwitch = this->manager.publishCreation = false;
 		this->manager.switchResult = this->manager.moveResult = S_OK;
+		this->manager.canMove = TRUE;
 		this->manager.beforeEnumeration = this->manager.beforeSwitch = {};
-		this->manager.beforeCreate = this->manager.beforeMove = {};
+		this->manager.beforeCreate = this->manager.beforeCanMove = this->manager.beforeMove = {};
 		this->manager.beforeRelease = this->manager.array.beforeRelease = {};
 		this->one.beforeRelease = this->two.beforeRelease = this->three.beforeRelease = {};
 		this->views.beforeRelease = this->views.view.beforeRelease = {};

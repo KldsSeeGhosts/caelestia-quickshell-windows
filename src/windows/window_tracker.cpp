@@ -32,6 +32,8 @@
 #include "activation_policy.hpp"
 #include "desktopentry_backend.hpp"
 #include "fullscreen_geometry.hpp"
+#include "hyprland/dispatch_refusals.hpp"
+#include "native_desktop_accessor.hpp"
 #include "process_image_name.hpp"
 #include "redact.hpp"
 #include "startup.hpp"
@@ -243,7 +245,9 @@ TrackedWindow::TrackedWindow(WindowTracker* tracker, HWND hwnd)
     : QObject(tracker)
     , tracker(tracker)
     , mHwnd(hwnd)
-    , fullscreenOwner(this->fullscreenOps, hwnd) {}
+    , fullscreenOwner(this->fullscreenOps, hwnd) {
+	QObject::connect(this, &TrackedWindow::exePathChanged, this, &TrackedWindow::imagePathChanged);
+}
 
 TrackedWindow::~TrackedWindow() { this->releaseFullscreenOwnership(); }
 
@@ -289,7 +293,7 @@ void TrackedWindow::refreshIdentity() {
 	auto processName = QFileInfo(exe).fileName();
 	if (processName.isEmpty()) processName = processImageNameFromSnapshot(pid);
 
-	auto appId = shouldQueryWindowPropertyStore(
+	auto aumid = shouldQueryWindowPropertyStore(
 	                 processName,
 	                 className,
 	                 [this] { return windowResponding(this->mHwnd); },
@@ -300,10 +304,11 @@ void TrackedWindow::refreshIdentity() {
 	               : QString();
 
 	if (process != nullptr) {
-		if (appId.isEmpty()) appId = appUserModelIdOf(process);
+		if (aumid.isEmpty()) aumid = appUserModelIdOf(process);
 		CloseHandle(process);
 	}
 
+	auto appId = aumid;
 	if (appId.isEmpty() && !exe.isEmpty()) appId = appIdFromImageName(QFileInfo(exe).fileName());
 
 	// A window with no application id never reaches the task list, so the
@@ -316,6 +321,8 @@ void TrackedWindow::refreshIdentity() {
 	Qt::beginPropertyUpdateGroup();
 	this->bPid = pid;
 	this->bExePath = exe;
+	this->bAumid = aumid;
+	this->bElevated = isMoreElevated(this->mHwnd);
 	this->bAppId = appId;
 	Qt::endPropertyUpdateGroup();
 }
@@ -444,17 +451,44 @@ void TrackedWindow::refreshDesktop(bool askShell) {
 	this->bDesktop = static_cast<qint32>(desktops->windowDesktopIndex(this->mHwnd));
 }
 
+bool TrackedWindow::hasCurrentOwner() const {
+	DWORD process = 0;
+	auto thread = GetWindowThreadProcessId(this->mHwnd, &process);
+	return window_action_detail::trackedOwnerMatches(
+	    IsWindow(this->mHwnd),
+	    process,
+	    thread,
+	    this->mFrameProcessId,
+	    this->mFrameThreadId
+	);
+}
+
+bool TrackedWindow::ensureCurrentOwner(const QString& action) {
+	if (this->hasCurrentOwner()) return true;
+	this->reportActionRefused(action, window_action_detail::trackedOwnerFailureReason(false));
+	return false;
+}
+
 bool TrackedWindow::activate() {
-	auto* desktops = this->tracker->desktops();
-	auto desktop = desktops->windowDesktopIndex(this->mHwnd);
+	return this->activateImpl(true, activationSourceForCurrentState());
+}
 
-	// switchTo() returns false without switching when the accessor is not
-	// loaded, so there is no completion event to wait for here.
-	if (desktop != -1 && desktop != desktops->currentIndex()) {
-		desktops->switchTo(desktop);
+bool TrackedWindow::activateOnCurrentDesktop(ActivationSource source) {
+	return this->activateImpl(false, source);
+}
+
+bool TrackedWindow::activateImpl(bool switchDesktop, ActivationSource source) {
+	if (!this->ensureCurrentOwner(QStringLiteral("activate"))) return false;
+	if (switchDesktop) {
+		auto* desktops = this->tracker->desktops();
+		auto desktop = desktops->windowDesktopIndex(this->mHwnd);
+
+		// switchTo() returns false without switching when the accessor is not
+		// loaded, so there is no completion event to wait for here.
+		if (desktop != -1 && desktop != desktops->currentIndex()) {
+			desktops->switchTo(desktop);
+		}
 	}
-
-	auto source = activationSourceForCurrentState();
 
 	if (IsIconic(this->mHwnd)) {
 		SetLastError(ERROR_SUCCESS);
@@ -485,18 +519,61 @@ bool TrackedWindow::activate() {
 	return true;
 }
 
+void TrackedWindow::reportActionRefused(const QString& action, const QString& reason) {
+	auto elevated = isMoreElevated(this->mHwnd);
+	this->bElevated = elevated;
+	this->reportActionRefused(action, reason, elevated);
+}
+
+void TrackedWindow::reportActionFailure(const QString& action, DWORD error) {
+	auto elevated = isMoreElevated(this->mHwnd);
+	if (!window_action_detail::shouldReportFailure(error, elevated)) return;
+	this->reportActionRefused(action, window_action_detail::refusalReason(error, elevated));
+}
+
 void TrackedWindow::close() {
-	if (PostMessageW(this->mHwnd, WM_CLOSE, 0, 0)) return;
-	if (GetLastError() != ERROR_ACCESS_DENIED) return;
-	PostMessageW(this->mHwnd, WM_SYSCOMMAND, SC_CLOSE, 0);
+	if (!this->ensureCurrentOwner(QStringLiteral("close"))) return;
+	SetLastError(ERROR_SUCCESS);
+	if (PostMessageW(this->mHwnd, WM_CLOSE, 0, 0)) {
+		this->clearActionError();
+		return;
+	}
+	auto error = GetLastError();
+	if (error == ERROR_ACCESS_DENIED) {
+		SetLastError(ERROR_SUCCESS);
+		if (PostMessageW(this->mHwnd, WM_SYSCOMMAND, SC_CLOSE, 0)) {
+			this->clearActionError();
+			return;
+		}
+		error = GetLastError();
+	}
+	this->reportActionFailure(QStringLiteral("close"), error);
 }
 
 void TrackedWindow::setMinimized(bool minimized) {
-	PostMessageW(this->mHwnd, WM_SYSCOMMAND, minimized ? SC_MINIMIZE : SC_RESTORE, 0);
+	if (!this->ensureCurrentOwner(QStringLiteral("minimize"))) return;
+	SetLastError(ERROR_SUCCESS);
+	if (PostMessageW(this->mHwnd, WM_SYSCOMMAND, minimized ? SC_MINIMIZE : SC_RESTORE, 0)) {
+		this->clearActionError();
+		return;
+	}
+	this->reportActionFailure(
+	    minimized ? QStringLiteral("minimize") : QStringLiteral("restore"),
+	    GetLastError()
+	);
 }
 
 void TrackedWindow::setMaximized(bool maximized) {
-	PostMessageW(this->mHwnd, WM_SYSCOMMAND, maximized ? SC_MAXIMIZE : SC_RESTORE, 0);
+	if (!this->ensureCurrentOwner(QStringLiteral("maximize"))) return;
+	SetLastError(ERROR_SUCCESS);
+	if (PostMessageW(this->mHwnd, WM_SYSCOMMAND, maximized ? SC_MAXIMIZE : SC_RESTORE, 0)) {
+		this->clearActionError();
+		return;
+	}
+	this->reportActionFailure(
+	    maximized ? QStringLiteral("maximize") : QStringLiteral("restore"),
+	    GetLastError()
+	);
 }
 
 void TrackedWindow::setFullscreen(bool fullscreen) {
@@ -504,10 +581,23 @@ void TrackedWindow::setFullscreen(bool fullscreen) {
 }
 
 void TrackedWindow::fullscreenOn(QScreen* screen) {
+	if (!this->ensureCurrentOwner(QStringLiteral("fullscreen"))) return;
 	if (screen == nullptr) {
-		if (this->fullscreenOwner.release() == fullscreen_ownership::Release::Failed) {
+		this->fullscreenOps.resetAccessDenied();
+		auto release = this->fullscreenOwner.release();
+		if (release == fullscreen_ownership::Release::Failed) {
 			qCWarning(logTracker) << "Could not restore optional fullscreen for" << this->addressHex();
+			auto reason = window_action_detail::fullscreenFailureReason(
+			    this->fullscreenOps.accessDenied(),
+			    IsWindow(this->mHwnd),
+			    isMoreElevated(this->mHwnd)
+			);
+			if (!reason.isEmpty()) this->reportActionRefused(QStringLiteral("fullscreen"), reason);
+			return;
 		}
+		if (release == fullscreen_ownership::Release::Restored
+		    || release == fullscreen_ownership::Release::NotOwned)
+			this->clearActionError();
 		return;
 	}
 
@@ -515,16 +605,164 @@ void TrackedWindow::fullscreenOn(QScreen* screen) {
 	auto rects = monitorRects(monitorForScreen(screen));
 	if (!rects.valid) return;
 	auto rect = toRECT(rects.monitor);
-	(void) this->fullscreenOwner.enter(rect, this->bFullscreen.value());
+	this->fullscreenOps.resetAccessDenied();
+	if (this->fullscreenOwner.enter(rect, this->bFullscreen.value())) {
+		this->clearActionError();
+	} else {
+		auto reason = window_action_detail::fullscreenFailureReason(
+		    this->fullscreenOps.accessDenied(),
+		    IsWindow(this->mHwnd),
+		    isMoreElevated(this->mHwnd)
+		);
+		if (!reason.isEmpty()) this->reportActionRefused(QStringLiteral("fullscreen"), reason);
+	}
 }
 
-bool TrackedWindow::moveToDesktop(qsizetype index) {
-	if (!this->tracker->desktops()->moveWindow(this->mHwnd, index)) return false;
-	this->refreshDesktop(true);
-	return true;
+bool TrackedWindow::isTrackedAndOwned() const {
+	return this->tracker != nullptr && this->tracker->windowFor(this->mHwnd) == this
+	    && this->hasCurrentOwner();
+}
+
+bool TrackedWindow::moveToDesktop(
+    qsizetype index,
+    quint64 existingMoveSequence,
+    std::function<void(quint64, GUID)> onConfirmedSuccess,
+    std::optional<GUID> requestedTargetId
+) {
+	const auto actionOrder = this->mActionOrder;
+	quint64 moveSequence = existingMoveSequence;
+	if (moveSequence != 0) {
+		if (actionOrder->latestMoveSequence != moveSequence
+		    || actionOrder->lastActionErrorSequence >= moveSequence)
+		{
+			return false;
+		}
+	} else {
+		moveSequence = this->beginMoveRequest();
+	}
+	if (!this->isTrackedAndOwned()) {
+		if (this->tracker->windowFor(this->mHwnd) == this) {
+			this->reportActionRefusedWithSequence(
+			    moveSequence,
+			    QStringLiteral("move"),
+			    qs::hyprland::ipc::moveRefusalReason(QStringLiteral("invalid-window"), false),
+			    false
+			);
+		} else {
+			this->tracker->reportActionRefusalWithSequence(
+			    moveSequence,
+			    QStringLiteral("move"),
+			    qs::hyprland::ipc::moveRefusalReason(QStringLiteral("invalid-window"), false),
+			    false,
+			    actionOrder
+			);
+		}
+		return false;
+	}
+	quint64 pendingSequence = 0;
+	bool pendingRegistered = false;
+	auto pendingOutcome = std::make_shared<std::optional<bool>>();
+	auto targetDesktop = std::make_shared<GUID>(GUID {});
+	QString failureCode;
+	QPointer<TrackedWindow> self(this);
+	QPointer<WindowTracker> guardedTracker(this->tracker);
+	auto finishConfirmed = [self,
+	                        actionOrder,
+	                        targetDesktop,
+	                        onConfirmedSuccess = std::move(onConfirmedSuccess)](
+	                           quint64 confirmedSequence
+	                       ) {
+		if (!self || !self->isTrackedAndOwned()
+		    || actionOrder->latestMoveSequence != confirmedSequence)
+		{
+			return;
+		}
+		self->refreshDesktop(true);
+		if (!self || !self->isTrackedAndOwned()
+		    || actionOrder->latestMoveSequence != confirmedSequence)
+		{
+			return;
+		}
+		if (onConfirmedSuccess) onConfirmedSuccess(confirmedSequence, *targetDesktop);
+	};
+	bool abortedBeforeMove = false;
+	bool lostWindowDuringRecovery = false;
+	const auto accepted = this->tracker->desktops()->moveWindow(
+	    this->mHwnd,
+	    index,
+	    &pendingSequence,
+	    &failureCode,
+	    [self,
+	     guardedTracker,
+	     actionOrder,
+	     moveSequence,
+	     pendingOutcome,
+	     finishConfirmed,
+	     &pendingRegistered](quint64 sequence) {
+		    if (!self || !guardedTracker || sequence == 0) return;
+		    if (actionOrder->latestMoveSequence != moveSequence
+		        || actionOrder->lastActionErrorSequence >= moveSequence)
+		    {
+			    return;
+		    }
+		    guardedTracker->notePendingUserMove(
+		        sequence, self.data(), moveSequence, pendingOutcome, finishConfirmed
+		    );
+		    pendingRegistered = true;
+	    },
+	    [self, actionOrder, moveSequence, &abortedBeforeMove, &lostWindowDuringRecovery] {
+		    if (actionOrder->latestMoveSequence != moveSequence
+		        || actionOrder->lastActionErrorSequence >= moveSequence)
+		    {
+			    abortedBeforeMove = true;
+			    return false;
+		    }
+		    if (!self || !self->isTrackedAndOwned()) {
+			    lostWindowDuringRecovery = true;
+			    return false;
+		    }
+		    return true;
+	    },
+	    targetDesktop.get(),
+	    requestedTargetId
+	);
+	if (abortedBeforeMove) return false;
+	if (lostWindowDuringRecovery) {
+		failureCode = QStringLiteral("invalid-window");
+		if (guardedTracker && guardedTracker->desktops() != nullptr) {
+			guardedTracker->desktops()->refuseCommand(QStringLiteral("move"), failureCode);
+		}
+	}
+	if (!self) {
+		if (!accepted && guardedTracker && actionOrder->latestMoveSequence == moveSequence
+		    && actionOrder->lastActionErrorSequence < moveSequence
+		    && guardedTracker->lastActionErrorSequence() < moveSequence)
+		{
+			guardedTracker->reportActionRefusalWithSequence(
+			    moveSequence,
+			    QStringLiteral("move"),
+			    qs::hyprland::ipc::moveRefusalReason(failureCode, false),
+			    false,
+			    actionOrder
+			);
+		}
+		return false;
+	}
+	return this->finishMoveRequest(
+	    accepted,
+	    pendingSequence,
+	    pendingRegistered,
+	    *pendingOutcome,
+	    failureCode,
+	    moveSequence,
+	    [](const TrackedWindow* window) { return window->hasCurrentOwner(); },
+	    [](HWND hwnd) { return isMoreElevated(hwnd); },
+	    finishConfirmed
+	);
 }
 
 void TrackedWindow::moveTo(const QPoint& logical) {
+	if (!this->ensureCurrentOwner(QStringLiteral("move"))) return;
 	auto* screen = QGuiApplication::screenAt(logical);
 	if (screen == nullptr) screen = this->bScreen.value();
 	if (screen == nullptr) return;
@@ -545,20 +783,27 @@ void TrackedWindow::moveTo(const QPoint& logical) {
 		frame = raw;
 	}
 
-	SetWindowPos(
-	    this->mHwnd,
-	    nullptr,
-	    physical.x() - (frame.left - raw.left),
-	    physical.y() - (frame.top - raw.top),
-	    0,
-	    0,
-	    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS
-	);
+	SetLastError(ERROR_SUCCESS);
+	if (SetWindowPos(
+	        this->mHwnd,
+	        nullptr,
+	        physical.x() - (frame.left - raw.left),
+	        physical.y() - (frame.top - raw.top),
+	        0,
+	        0,
+	        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS
+	    ))
+	{
+		this->clearActionError();
+		return;
+	}
+	this->reportActionFailure(QStringLiteral("move"), GetLastError());
 }
 
 namespace {
 WindowTracker* trackerInstance = nullptr;
 } // namespace
+
 
 WindowTracker* WindowTracker::instance() {
 	static auto* instance = new WindowTracker(); // NOLINT
@@ -623,6 +868,13 @@ WindowTracker::WindowTracker() {
 			if (IsWindow(hwnd)) this->candidates.insert(hwnd);
 		this->onDesktopsChanged();
 	});
+
+	QObject::connect(
+	    this->mDesktops,
+	    &VirtualDesktops::moveWindowCompleted,
+	    this,
+	    &WindowTracker::onMoveWindowCompleted
+	);
 
 	QObject::connect(this->mDesktops, &VirtualDesktops::currentChanged, this, [this]() {
 		for (auto* window: this->mWindows) {
@@ -811,7 +1063,11 @@ void WindowTracker::onEvent(DWORD event, HWND hwnd, DWORD time, quint64 sequence
 		break;
 	case EVENT_SYSTEM_MOVESIZESTART:
 	case EVENT_SYSTEM_MOVESIZEEND:
-		if (tracked) this->moveSize(hwnd, event == EVENT_SYSTEM_MOVESIZESTART, false);
+		if (tracked) {
+			this->moveSize(
+			    hwnd, event == EVENT_SYSTEM_MOVESIZESTART, MoveSizeOperation::Inferred
+			);
+		}
 		return;
 	default: return;
 	}
@@ -819,14 +1075,14 @@ void WindowTracker::onEvent(DWORD event, HWND hwnd, DWORD time, quint64 sequence
 	this->schedule();
 }
 
-void WindowTracker::moveSize(HWND hwnd, bool started, bool super) {
+void WindowTracker::moveSize(HWND hwnd, bool started, MoveSizeOperation operation) {
 	auto* window = this->byHwnd.value(hwnd);
 	if (window == nullptr) return;
 	this->dirty[hwnd].state = true;
 
 	if (started) {
 		this->moving.insert(hwnd);
-		emit this->moveSizeStarted(window, super);
+		emit this->moveSizeStarted(window, operation);
 	} else {
 		this->moving.remove(hwnd);
 		emit this->moveSizeEnded(window);
@@ -835,9 +1091,9 @@ void WindowTracker::moveSize(HWND hwnd, bool started, bool super) {
 	this->schedule();
 }
 
-void WindowTracker::noteMoveSize(HWND hwnd, bool started) {
+void WindowTracker::noteMoveSize(HWND hwnd, bool started, MoveSizeOperation operation) {
 	// Synthetic move-size event, not queued and never a foreground event.
-	this->moveSize(hwnd, started, true);
+	this->moveSize(hwnd, started, operation);
 }
 
 void WindowTracker::schedule() {
@@ -1113,6 +1369,22 @@ void WindowTracker::onScreensChanged() {
 	this->updateScreens();
 	for (auto* window: this->mWindows) this->dirty[window->hwnd()].state = true;
 	this->schedule();
+}
+
+void WindowTracker::onMoveWindowCompleted(
+    quint64 sequence,
+    quintptr rawHwnd,
+    bool succeeded,
+    const QString& code
+) {
+	this->completePendingUserMove(
+	    sequence,
+	    rawHwnd,
+	    succeeded,
+	    code,
+	    [](const TrackedWindow* window) { return window->hasCurrentOwner(); },
+	    [](HWND hwnd) { return isMoreElevated(hwnd); }
+	);
 }
 
 void WindowTracker::onDesktopsChanged() {

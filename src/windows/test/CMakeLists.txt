@@ -4,7 +4,7 @@ project(qs_windows_panel_animation_test LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-find_package(Qt6 6.11 REQUIRED COMPONENTS Gui GuiPrivate Quick QuickPrivate Qml Test)
+find_package(Qt6 6.11 REQUIRED COMPONENTS Gui GuiPrivate Quick QuickPrivate QuickControls2 Qml Test Widgets)
 qt_standard_project_setup(REQUIRES 6.11)
 
 set(QS_WINDOWS_SRC "${CMAKE_CURRENT_SOURCE_DIR}/..")
@@ -31,7 +31,7 @@ find_program(QS_SDK_MT NAMES mt.exe
 # it cannot pull unrelated platform implementations across a fake boundary.
 set(QS_SHARED_TEST_SOURCES
 	../core/redact ../core/model ../core/qmlscreen ../core/instanceinfo
-	activation_policy window_selectors transition_trace util screen_identity
+	activation_policy window_selectors transition_trace input_timing util screen_identity process_launch launch_request
 	tiling_scope tiling_layout tiling_persistence system_surface fullscreen_occluders
 	layer_rules panel_effects panel_animation startup input_settle
 	capture_device capture_format capture_texture
@@ -57,18 +57,24 @@ foreach(source IN LISTS QS_SHARED_TEST_SOURCES)
 	target_compile_definitions(${library} PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
 	# All consumers of these sources use precisely this test seam. Stubs remain
 	# executable-local. Never reuse these archives in a production target.
-	if(source MATCHES "^(native_desktop_accessor|virtual_desktops|desktop_host|system/network)$")
+	if(source MATCHES "^(native_desktop_accessor|virtual_desktops|desktop_host|system/network|process_launch)$")
 		target_compile_definitions(${library} PRIVATE QS_TEST)
 	elseif(source STREQUAL "tiling")
 		target_compile_definitions(${library} PRIVATE QS_TILING_FAKE_DESKTOP)
+	elseif(source STREQUAL "util")
+		target_link_libraries(${library} PRIVATE fixture_input_timing)
 	endif()
 	target_include_directories(${library} PRIVATE "${QS_WINDOWS_SRC}" "${QS_WINDOWS_SRC}/../core")
 	target_link_libraries(${library} PRIVATE Qt6::GuiPrivate Qt6::QuickPrivate Qt6::Qml)
 	set_property(GLOBAL APPEND PROPERTY QS_SHARED_TEST_PATHS "${path}")
 	set_property(GLOBAL APPEND PROPERTY QS_SHARED_TEST_LIBRARIES "${library}")
 endforeach()
+# runLauncher is a compatibility facade over the bounded scheduler. Keep that
+# dependency transitive for every native fixture that links fixture_util.
+target_link_libraries(fixture_util PUBLIC fixture_launch_request)
+target_link_libraries(fixture_launch_request PRIVATE ole32)
 
-function(qs_add_test_executable target)
+function(qs_route_test_sources local_sources shared_libraries)
 	get_property(paths GLOBAL PROPERTY QS_SHARED_TEST_PATHS)
 	get_property(libraries GLOBAL PROPERTY QS_SHARED_TEST_LIBRARIES)
 	set(sources "")
@@ -86,6 +92,12 @@ function(qs_add_test_executable target)
 		endif()
 	endforeach()
 	list(REMOVE_DUPLICATES shared)
+	set(${local_sources} "${sources}" PARENT_SCOPE)
+	set(${shared_libraries} "${shared}" PARENT_SCOPE)
+endfunction()
+
+function(qs_add_test_executable target)
+	qs_route_test_sources(sources shared ${ARGN})
 	qt_add_executable(${target} ${sources})
 	target_link_libraries(${target} PRIVATE ${shared})
 	add_custom_command(TARGET ${target} POST_BUILD
@@ -111,23 +123,7 @@ option(QS_TESTS_PCH "Precompile shared Qt headers for portable fixture objects" 
 
 function(qs_add_portable_suite suite)
 	set(target "qs_suite_${suite}")
-	get_property(paths GLOBAL PROPERTY QS_SHARED_TEST_PATHS)
-	get_property(libraries GLOBAL PROPERTY QS_SHARED_TEST_LIBRARIES)
-	set(sources "")
-	set(shared "")
-	foreach(source IN LISTS ARGN)
-		get_filename_component(path "${source}" ABSOLUTE)
-		# Also move explicitly listed matching headers to the archive's automoc.
-		string(REGEX REPLACE "[.]hpp$" ".cpp" path "${path}")
-		list(FIND paths "${path}" index)
-		if(index EQUAL -1)
-			list(APPEND sources "${source}")
-		else()
-			list(GET libraries ${index} library)
-			list(APPEND shared "${library}")
-		endif()
-	endforeach()
-	list(REMOVE_DUPLICATES shared)
+	qs_route_test_sources(sources shared ${ARGN})
 	set(main_source "${suite}_test.cpp")
 	if(NOT main_source IN_LIST sources)
 		message(FATAL_ERROR "Portable suite '${suite}' needs ${main_source} in its sources")
@@ -157,6 +153,46 @@ function(qs_add_portable_suite suite)
 		target_precompile_headers(${target} PRIVATE
 			<qcoreapplication.h> <qstring.h> <qtest.h>)
 	endif()
+endfunction()
+
+# Each named fixture starts with <name>_test.cpp. List extra sources and
+# settings here; only the archives above can replace an explicit source.
+# Runtime tier assignment stays separate from how a fixture is linked.
+function(qs_windows_test kind name)
+	cmake_parse_arguments(PARSE_ARGV 2 T "WIN32_DEFS;WINDOWS_INCLUDE" ""
+		"SOURCES;DEFINITIONS;INCLUDES;LIBRARIES;ENVIRONMENT")
+	if(T_UNPARSED_ARGUMENTS OR T_KEYWORDS_MISSING_VALUES)
+		message(FATAL_ERROR "Invalid fixture arguments for '${name}': ${ARGN}")
+	endif()
+	if(kind STREQUAL "PORTABLE")
+		if(T_ENVIRONMENT)
+			message(FATAL_ERROR "Set portable fixture '${name}' environment after runner registration")
+		endif()
+		set(target "qs_suite_${name}")
+		qs_add_portable_suite(${name} "${name}_test.cpp" ${T_SOURCES})
+	elseif(kind STREQUAL "EXECUTABLE")
+		set(target "${name}_test")
+		qs_add_test_executable(${target} "${name}_test.cpp" ${T_SOURCES})
+		add_test(NAME ${name} COMMAND ${target})
+		if(T_ENVIRONMENT)
+			set_tests_properties(${name} PROPERTIES ENVIRONMENT "${T_ENVIRONMENT}")
+		endif()
+	else()
+		message(FATAL_ERROR "Unknown fixture kind '${kind}' for '${name}'")
+	endif()
+	if(T_WIN32_DEFS)
+		list(APPEND T_DEFINITIONS NOMINMAX WIN32_LEAN_AND_MEAN)
+	endif()
+	if(T_WINDOWS_INCLUDE)
+		list(PREPEND T_INCLUDES "${QS_WINDOWS_SRC}")
+	endif()
+	if(T_DEFINITIONS)
+		target_compile_definitions(${target} PRIVATE ${T_DEFINITIONS})
+	endif()
+	if(T_INCLUDES)
+		target_include_directories(${target} PRIVATE ${T_INCLUDES})
+	endif()
+	target_link_libraries(${target} PRIVATE ${T_LIBRARIES})
 endfunction()
 
 # Links the named portable suite object libraries into one domain executable
@@ -195,55 +231,53 @@ target_compile_definitions(qs_portable_common PRIVATE NOMINMAX WIN32_LEAN_AND_ME
 target_include_directories(qs_portable_common PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(qs_portable_common PRIVATE Qt6::Core)
 
-qs_add_portable_suite(wallpaper_target
-	wallpaper_target_test.cpp
-	${QS_WINDOWS_SRC}/system/wallpaper_worker.cpp
+qs_windows_test(PORTABLE wallpaper_target WIN32_DEFS
+	SOURCES ${QS_WINDOWS_SRC}/system/wallpaper_worker.cpp
+	DEFINITIONS QS_TEST
+	LIBRARIES Qt6::Gui Qt6::Test ole32 user32
 )
-target_compile_definitions(qs_suite_wallpaper_target PRIVATE QS_TEST NOMINMAX WIN32_LEAN_AND_MEAN)
-target_link_libraries(qs_suite_wallpaper_target PRIVATE Qt6::Gui Qt6::Test ole32 user32)
 # wallpaper_worker.cpp corrupts the process heap at teardown when clang-cl
 # compiles it against the suite precompiled header (verified: the same object
 # without PCH exits cleanly and every TestWallpaperTarget slot passes).
 # Keep that one translation unit out of PCH.
 set_source_files_properties(${QS_WINDOWS_SRC}/system/wallpaper_worker.cpp PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
 
-qs_add_portable_suite(screen_identity
-	screen_identity_test.cpp
-	${QS_WINDOWS_SRC}/screen_identity.cpp
-	${QS_WINDOWS_SRC}/../core/qmlscreen.cpp
-	${QS_WINDOWS_SRC}/../core/redact.cpp
+qs_windows_test(PORTABLE screen_identity WIN32_DEFS
+	SOURCES
+		${QS_WINDOWS_SRC}/screen_identity.cpp
+		${QS_WINDOWS_SRC}/../core/qmlscreen.cpp
+		${QS_WINDOWS_SRC}/../core/redact.cpp
+	LIBRARIES Qt6::GuiPrivate Qt6::Qml Qt6::Test user32
 )
-target_compile_definitions(qs_suite_screen_identity PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
-target_link_libraries(qs_suite_screen_identity PRIVATE Qt6::GuiPrivate Qt6::Qml Qt6::Test user32)
 
 # The monitor keeps a QPointer to its QScreen because a hot-unplug destroys the
 # screen before the topology timer removes the monitor. This fixture destroys a
 # fake screen and calls both readers; without the guard they dereference freed
 # memory. No HyprlandIpc singleton is constructed, so no desktop is observed.
-qs_add_portable_suite(hyprland_monitor
-	hyprland_monitor_test.cpp
-	hyprland_monitor_test_stubs.cpp
-	${QS_WINDOWS_SRC}/hyprland/monitor.cpp
-	${QS_WINDOWS_SRC}/hyprland/monitor.hpp
-	${QS_WINDOWS_SRC}/hyprland/workspace.hpp
-	${QS_WINDOWS_SRC}/../core/model.cpp
-	${QS_WINDOWS_SRC}/../core/redact.cpp
-	${QS_WINDOWS_SRC}/fullscreen_occluders.cpp
-	${QS_WINDOWS_SRC}/screen_identity.cpp
-	${QS_WINDOWS_SRC}/activation_policy.cpp
-	${QS_WINDOWS_SRC}/util.cpp
-)
-target_compile_definitions(qs_suite_hyprland_monitor PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
-target_include_directories(qs_suite_hyprland_monitor PRIVATE ${QS_WINDOWS_SRC})
-target_link_libraries(qs_suite_hyprland_monitor PRIVATE
-	Qt6::GuiPrivate Qt6::Qml Qt6::Test user32 dwmapi advapi32 ole32
+qs_windows_test(PORTABLE hyprland_monitor WIN32_DEFS WINDOWS_INCLUDE
+	SOURCES
+		hyprland_monitor_test_stubs.cpp
+		${QS_WINDOWS_SRC}/hyprland/monitor.cpp
+		${QS_WINDOWS_SRC}/hyprland/monitor.hpp
+		${QS_WINDOWS_SRC}/hyprland/workspace.hpp
+		${QS_WINDOWS_SRC}/../core/model.cpp
+		${QS_WINDOWS_SRC}/../core/redact.cpp
+		${QS_WINDOWS_SRC}/fullscreen_occluders.cpp
+		${QS_WINDOWS_SRC}/screen_identity.cpp
+		${QS_WINDOWS_SRC}/activation_policy.cpp
+		${QS_WINDOWS_SRC}/util.cpp
+	LIBRARIES Qt6::GuiPrivate Qt6::Qml Qt6::Test user32 dwmapi advapi32 ole32
 )
 
-qs_add_portable_suite(panel_animation
-	panel_animation_test.cpp
-	${QS_WINDOWS_SRC}/panel_animation.cpp
-	${QS_WINDOWS_SRC}/panel_effects.cpp
-	${QS_WINDOWS_SRC}/layer_rules.cpp
+qs_windows_test(PORTABLE panel_animation WINDOWS_INCLUDE
+	SOURCES
+		${QS_WINDOWS_SRC}/panel_animation.cpp
+		${QS_WINDOWS_SRC}/panel_effects.cpp
+		${QS_WINDOWS_SRC}/layer_rules.cpp
+	DEFINITIONS
+		QS_WINDOWS_SHADER_SOURCE="${QS_WINDOWS_SRC}/shaders/panel_effect.frag"
+		QS_WINDOWS_SHADER_QSB="${QS_WINDOWS_SRC}/shaders/panel_effect.frag.qsb"
+	LIBRARIES Qt6::Quick Qt6::Qml Qt6::Test Qt6::GuiPrivate
 )
 
 qt_add_resources(qs_suite_panel_animation "panel-effects"
@@ -252,46 +286,30 @@ qt_add_resources(qs_suite_panel_animation "panel-effects"
 	FILES ${QS_WINDOWS_SRC}/shaders/panel_effect.frag.qsb
 )
 
-target_include_directories(qs_suite_panel_animation PRIVATE ${QS_WINDOWS_SRC})
-target_compile_definitions(qs_suite_panel_animation PRIVATE
-	QS_WINDOWS_SHADER_SOURCE="${QS_WINDOWS_SRC}/shaders/panel_effect.frag"
-	QS_WINDOWS_SHADER_QSB="${QS_WINDOWS_SRC}/shaders/panel_effect.frag.qsb"
+qs_windows_test(PORTABLE screenshot_jobs
+	SOURCES
+		${QS_WINDOWS_SRC}/system/screenshot_jobs.cpp
+		${QS_WINDOWS_SRC}/../core/redact.cpp
+	INCLUDES ${QS_WINDOWS_SRC}/system
+	LIBRARIES Qt6::Gui Qt6::Test
 )
-target_link_libraries(qs_suite_panel_animation PRIVATE Qt6::Quick Qt6::Qml Qt6::Test Qt6::GuiPrivate)
-
-qs_add_portable_suite(screenshot_jobs
-	screenshot_jobs_test.cpp
-	${QS_WINDOWS_SRC}/system/screenshot_jobs.cpp
-	${QS_WINDOWS_SRC}/../core/redact.cpp
-)
-
-target_include_directories(qs_suite_screenshot_jobs PRIVATE ${QS_WINDOWS_SRC}/system)
-target_link_libraries(qs_suite_screenshot_jobs PRIVATE Qt6::Gui Qt6::Test)
 
 # The listing runs on a worker and answers through listDirFinished. An offline
 # file stands in for a cloud placeholder: it is still listed, marked onDisk
 # false, so the UI can skip its thumbnail until it is opened.
-qs_add_portable_suite(fs_utils
-	fs_utils_test.cpp
-	${QS_WINDOWS_SRC}/system/fs_utils.cpp
+qs_windows_test(PORTABLE fs_utils WIN32_DEFS
+	SOURCES ${QS_WINDOWS_SRC}/system/fs_utils.cpp
+	INCLUDES ${QS_WINDOWS_SRC}/system
+	LIBRARIES Qt6::Core Qt6::Qml Qt6::Test
 )
-target_compile_definitions(qs_suite_fs_utils PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
-target_include_directories(qs_suite_fs_utils PRIVATE ${QS_WINDOWS_SRC}/system)
-target_link_libraries(qs_suite_fs_utils PRIVATE Qt6::Core Qt6::Qml Qt6::Test)
 
 find_package(Qt6 REQUIRED COMPONENTS Network)
-qs_add_portable_suite(ipc_limits ipc_limits_test.cpp)
-target_link_libraries(qs_suite_ipc_limits PRIVATE Qt6::Core Qt6::Network Qt6::Test)
+qs_windows_test(PORTABLE ipc_limits LIBRARIES Qt6::Core Qt6::Network Qt6::Test)
 
 # The crash handler relaunch switch. Only the environment contract is read:
 # no crash is triggered and no process is started.
-qs_add_portable_suite(crash_relaunch_policy crash_relaunch_policy_test.cpp)
-target_compile_definitions(qs_suite_crash_relaunch_policy PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
-target_include_directories(qs_suite_crash_relaunch_policy PRIVATE ${QS_WINDOWS_SRC})
-target_link_libraries(qs_suite_crash_relaunch_policy PRIVATE Qt6::Core Qt6::Test)
-qs_add_portable_suite(crash_retention crash_retention_test.cpp)
-target_compile_definitions(qs_suite_crash_retention PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
-target_link_libraries(qs_suite_crash_retention PRIVATE Qt6::Core Qt6::Test)
+qs_windows_test(PORTABLE crash_relaunch_policy WIN32_DEFS WINDOWS_INCLUDE LIBRARIES Qt6::Core Qt6::Test)
+qs_windows_test(PORTABLE crash_retention WIN32_DEFS LIBRARIES Qt6::Core Qt6::Test)
 # Compile the production integration too, without starting a shell or linking
 # the command handlers' generation/runtime dependencies into this fixture.
 add_library(ipc_compile_check OBJECT ${QS_WINDOWS_SRC}/../ipc/ipc.cpp)
@@ -300,122 +318,211 @@ target_link_libraries(ipc_compile_check PRIVATE Qt6::Quick Qt6::Network)
 # Capture color policy: one explicit 8-bit SDR format through the WGC frame
 # pool, the shared texture and the Qt consumer, with the tested SDR fallback.
 # No capture session and no desktop is observed.
-qs_add_test_executable(capture_format_test
-	capture_format_test.cpp
-	${QS_WINDOWS_SRC}/capture_format.cpp
-	${QS_WINDOWS_SRC}/capture_texture.cpp
+qs_windows_test(EXECUTABLE capture_format WIN32_DEFS WINDOWS_INCLUDE
+	SOURCES
+		${QS_WINDOWS_SRC}/capture_format.cpp
+		${QS_WINDOWS_SRC}/capture_texture.cpp
+	LIBRARIES Qt6::Gui Qt6::GuiPrivate Qt6::Quick Qt6::QuickPrivate Qt6::Test d3d11 windowsapp ole32
+	ENVIRONMENT QT_QPA_PLATFORM=offscreen
 )
-target_compile_definitions(capture_format_test PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
-target_include_directories(capture_format_test PRIVATE ${QS_WINDOWS_SRC})
-target_link_libraries(capture_format_test PRIVATE
-	Qt6::Gui Qt6::GuiPrivate Qt6::Quick Qt6::QuickPrivate Qt6::Test d3d11 windowsapp ole32
-)
-add_test(NAME capture_format COMMAND capture_format_test)
-set_tests_properties(capture_format PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 
 # Capture device recovery: a removal reported by the device or by a capture call
 # releases the device, and the next request creates one. The factory and the
 # removal probe are injected, so no GPU reset is needed.
-qs_add_test_executable(capture_device_test
-	capture_device_test.cpp
-	${QS_WINDOWS_SRC}/capture_device.cpp
+qs_windows_test(EXECUTABLE capture_device WIN32_DEFS WINDOWS_INCLUDE
+	SOURCES ${QS_WINDOWS_SRC}/capture_device.cpp
+	LIBRARIES Qt6::Core Qt6::Test d3d11 windowsapp ole32
+	ENVIRONMENT QT_QPA_PLATFORM=offscreen
 )
-target_compile_definitions(capture_device_test PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
-target_include_directories(capture_device_test PRIVATE ${QS_WINDOWS_SRC})
-target_link_libraries(capture_device_test PRIVATE
-	Qt6::Core Qt6::Test d3d11 windowsapp ole32
+
+# Synthetic FP16 frames through the production shader on D3D11 WARP.
+qs_windows_test(EXECUTABLE capture_color WIN32_DEFS WINDOWS_INCLUDE
+	SOURCES ${QS_WINDOWS_SRC}/capture_color.cpp
+	LIBRARIES Qt6::Gui Qt6::Test d3d11 dxgi user32
 )
-add_test(NAME capture_device COMMAND capture_device_test)
-set_tests_properties(capture_device PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 
 # The real VideoNode from video_wallpaper.cpp, compiled in as one unit because
 # the node lives in an unnamed namespace. A never-shown render-control window
 # supplies the Direct3D 11 scene graph; synthetic shared frames replace the
 # decoder. A replaced import must survive the swap. No media or desktop is used.
-qs_add_test_executable(video_node_test
-	video_node_test.cpp
-	${QS_WINDOWS_SRC}/video_wallpaper.hpp
-	${QS_WINDOWS_SRC}/capture.cpp
-	${QS_WINDOWS_SRC}/capture_device.cpp
-	${QS_WINDOWS_SRC}/capture_format.cpp
-	${QS_WINDOWS_SRC}/capture_texture.cpp
-	${QS_WINDOWS_SRC}/../core/redact.cpp
+qs_windows_test(EXECUTABLE video_node WIN32_DEFS WINDOWS_INCLUDE
+	SOURCES
+		${QS_WINDOWS_SRC}/video_wallpaper.hpp
+		${QS_WINDOWS_SRC}/capture.cpp
+		${QS_WINDOWS_SRC}/capture.hpp
+		${QS_WINDOWS_SRC}/capture_color.cpp
+		${QS_WINDOWS_SRC}/capture_device.cpp
+		${QS_WINDOWS_SRC}/capture_format.cpp
+		${QS_WINDOWS_SRC}/capture_texture.cpp
+		${QS_WINDOWS_SRC}/../core/redact.cpp
+	INCLUDES ${CMAKE_CURRENT_BINARY_DIR} ${CMAKE_CURRENT_BINARY_DIR}/video_node_moc
+	LIBRARIES
+		Qt6::Gui Qt6::GuiPrivate Qt6::Quick Qt6::QuickPrivate Qt6::Qml Qt6::Test d3d11 windowsapp ole32
+		dxgi user32 mfplat mf mfuuid oleaut32
+	ENVIRONMENT QT_QPA_PLATFORM=offscreen QT_QUICK_BACKEND=rhi
 )
 qt_generate_moc(${QS_WINDOWS_SRC}/video_wallpaper.cpp
 	${CMAKE_CURRENT_BINARY_DIR}/video_wallpaper.moc TARGET video_node_test)
-target_sources(video_node_test PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/video_wallpaper.moc)
-target_compile_definitions(video_node_test PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
-target_include_directories(video_node_test PRIVATE ${QS_WINDOWS_SRC} ${CMAKE_CURRENT_BINARY_DIR})
-target_link_libraries(video_node_test PRIVATE
-	Qt6::Gui Qt6::GuiPrivate Qt6::Quick Qt6::QuickPrivate Qt6::Qml Qt6::Test
-	d3d11 windowsapp ole32 mfplat mf mfuuid oleaut32
+file(MAKE_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/video_node_moc)
+qt_generate_moc(${QS_WINDOWS_SRC}/capture.cpp
+	${CMAKE_CURRENT_BINARY_DIR}/video_node_moc/capture.moc TARGET video_node_test)
+qt_generate_moc(${QS_WINDOWS_SRC}/capture.hpp
+	${CMAKE_CURRENT_BINARY_DIR}/video_node_moc/moc_capture.cpp TARGET video_node_test)
+target_sources(video_node_test PRIVATE
+	${CMAKE_CURRENT_BINARY_DIR}/video_wallpaper.moc
+	${CMAKE_CURRENT_BINARY_DIR}/video_node_moc/capture.moc
+	${CMAKE_CURRENT_BINARY_DIR}/video_node_moc/moc_capture.cpp
 )
-add_test(NAME video_node COMMAND video_node_test)
-set_tests_properties(video_node PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QUICK_BACKEND=rhi")
 
 # The redaction helper itself: salted, per-process and opaque.
-qs_add_portable_suite(redaction
-	redaction_test.cpp
-	${QS_WINDOWS_SRC}/../core/redact.cpp
+qs_windows_test(PORTABLE redaction WIN32_DEFS WINDOWS_INCLUDE
+	SOURCES ${QS_WINDOWS_SRC}/../core/redact.cpp
+	LIBRARIES Qt6::Core Qt6::Test
 )
-target_compile_definitions(qs_suite_redaction PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
-target_include_directories(qs_suite_redaction PRIVATE ${QS_WINDOWS_SRC})
-target_link_libraries(qs_suite_redaction PRIVATE Qt6::Core Qt6::Test)
 
 # The central log-sink scrubber: profile paths and the account name never reach
 # a sink verbatim.
-qs_add_portable_suite(log_scrub
-	log_scrub_test.cpp
-	${QS_WINDOWS_SRC}/../core/logscrub.cpp
+qs_windows_test(PORTABLE log_scrub WIN32_DEFS
+	SOURCES ${QS_WINDOWS_SRC}/../core/logscrub.cpp
+	INCLUDES ${QS_WINDOWS_SRC}/../core
+	LIBRARIES Qt6::Core Qt6::Test
 )
-target_compile_definitions(qs_suite_log_scrub PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
-target_include_directories(qs_suite_log_scrub PRIVATE ${QS_WINDOWS_SRC}/../core)
-target_link_libraries(qs_suite_log_scrub PRIVATE Qt6::Core Qt6::Test)
 
 # Source guard: no MAC-like literal or raw user/device/app identifier may be
 # streamed to a log from src/windows, src/core or src/io. Snippet fixtures pin
 # the identifiers the audit found, so a new unsafe log statement fails the
 # backend suite without a live desktop.
 get_filename_component(QS_BACKEND_SRC "${QS_WINDOWS_SRC}/../.." ABSOLUTE)
-qs_add_portable_suite(log_redaction_guard log_redaction_guard_test.cpp)
-qs_add_portable_suite(supervisor_protocol supervisor_protocol_test.cpp)
-target_link_libraries(qs_suite_supervisor_protocol PRIVATE Qt6::Test)
-target_compile_definitions(qs_suite_log_redaction_guard PRIVATE
-	NOMINMAX WIN32_LEAN_AND_MEAN
-	QS_WINDOWS_SRC="${QS_WINDOWS_SRC}"
-	QS_BACKEND_SRC="${QS_BACKEND_SRC}"
+qs_windows_test(PORTABLE log_redaction_guard WIN32_DEFS
+	DEFINITIONS QS_WINDOWS_SRC="${QS_WINDOWS_SRC}" QS_BACKEND_SRC="${QS_BACKEND_SRC}"
+	LIBRARIES Qt6::Core Qt6::Test
 )
-target_link_libraries(qs_suite_log_redaction_guard PRIVATE Qt6::Core Qt6::Test)
+qs_windows_test(PORTABLE supervisor_protocol LIBRARIES Qt6::Test)
 
-qs_add_portable_suite(tiling_layout
-	tiling_layout_test.cpp
-	${QS_WINDOWS_SRC}/tiling_layout.cpp
-	${QS_WINDOWS_SRC}/tiling_persistence.cpp
+qs_windows_test(PORTABLE tiling_layout WINDOWS_INCLUDE
+	SOURCES
+		${QS_WINDOWS_SRC}/tiling_layout.cpp
+		${QS_WINDOWS_SRC}/tiling_persistence.cpp
+	LIBRARIES Qt6::Core Qt6::Test
 )
-
-target_include_directories(qs_suite_tiling_layout PRIVATE ${QS_WINDOWS_SRC})
-target_link_libraries(qs_suite_tiling_layout PRIVATE Qt6::Core Qt6::Test)
 
 # Workspace/resize/pin argument parsing and the pin dispatch seam. No HWND,
 # tracker, tiler or desktop access. Monitor-focus selection and activation
 # fixtures also use only a command-local monitor view and fake tracked windows.
-qs_add_portable_suite(dispatcher
-	dispatcher_test.cpp
-	${QS_WINDOWS_SRC}/hyprland/dispatcher_args.hpp
-	${QS_WINDOWS_SRC}/hyprland/pin_support.hpp
-	${QS_WINDOWS_SRC}/hyprland/monitor_focus.hpp
-	${QS_WINDOWS_SRC}/hyprland/window_cycle.hpp
+qs_windows_test(PORTABLE dispatcher WIN32_DEFS WINDOWS_INCLUDE
+	SOURCES
+		${QS_WINDOWS_SRC}/hyprland/dispatcher_args.hpp
+		${QS_WINDOWS_SRC}/hyprland/pin_support.hpp
+		${QS_WINDOWS_SRC}/hyprland/monitor_focus.hpp
+		${QS_WINDOWS_SRC}/hyprland/window_cycle.hpp
+	LIBRARIES Qt6::Core Qt6::Test
 )
 
-target_compile_definitions(qs_suite_dispatcher PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
-target_include_directories(qs_suite_dispatcher PRIVATE ${QS_WINDOWS_SRC})
-target_link_libraries(qs_suite_dispatcher PRIVATE Qt6::Core Qt6::Test)
+# Command parsing, clean launch fallback, elevation and packaged app metadata.
+# These slots never create or shell-execute a child process.
+qs_windows_test(PORTABLE process_launch WIN32_DEFS WINDOWS_INCLUDE
+	SOURCES
+		${QS_WINDOWS_SRC}/process_launch.cpp
+		${QS_WINDOWS_SRC}/launch_request.cpp
+	DEFINITIONS QS_TEST
+	LIBRARIES Qt6::Core Qt6::Test ole32 oleaut32 shell32
+)
 
-# Compile the native dispatcher too: the pure fixture above deliberately does
-# not link its platform singletons or execute any real activation.
-add_library(dispatcher_compile_check OBJECT ${QS_WINDOWS_SRC}/hyprland/dispatcher.cpp)
+# Launch admission, duplicate refusal, queue expiry and helper replacement use
+# blocked in-process gates plus copies of this fixture as controlled child
+# processes. They never call Explorer or ShellExecute.
+qs_windows_test(PORTABLE launch_request WIN32_DEFS WINDOWS_INCLUDE
+	SOURCES
+		${QS_WINDOWS_SRC}/launch_request.cpp
+		${QS_WINDOWS_SRC}/process_launch.cpp
+	LIBRARIES Qt6::Core Qt6::Test ole32 oleaut32 shell32 windowsapp runtimeobject
+)
+
+qs_windows_test(PORTABLE app_actions WIN32_DEFS WINDOWS_INCLUDE
+	SOURCES
+		app_actions_test_stubs.cpp
+		${QS_WINDOWS_SRC}/system/app_actions.cpp
+		${QS_WINDOWS_SRC}/system/app_actions.hpp
+		${QS_WINDOWS_SRC}/../core/desktopentry.hpp
+		${QS_WINDOWS_SRC}/../core/model.cpp
+		${QS_WINDOWS_SRC}/../core/redact.cpp
+	DEFINITIONS QS_TEST
+	LIBRARIES Qt6::Core Qt6::Gui Qt6::Quick Qt6::Qml Qt6::Test shell32 ole32 user32 advapi32
+)
+
+qs_windows_test(PORTABLE dispatch_refusal WIN32_DEFS WINDOWS_INCLUDE
+	SOURCES
+		${QS_WINDOWS_SRC}/hyprland/dispatcher_actions.cpp
+		${QS_WINDOWS_SRC}/window_action_refusal.cpp
+		${QS_WINDOWS_SRC}/window_tracker.hpp
+	DEFINITIONS QS_TEST
+	LIBRARIES Qt6::Core Qt6::Gui Qt6::Test user32
+)
+
+qs_windows_test(PORTABLE hyprland_qml WIN32_DEFS WINDOWS_INCLUDE
+	SOURCES
+		hyprland_qml_test_stubs.cpp
+		${QS_WINDOWS_SRC}/hyprland/qml.cpp
+		${QS_WINDOWS_SRC}/hyprland/qml.hpp
+		${QS_WINDOWS_SRC}/hyprland/connection.hpp
+		${QS_WINDOWS_SRC}/hyprland/monitor.hpp
+		${QS_WINDOWS_SRC}/hyprland/workspace.hpp
+		${QS_WINDOWS_SRC}/hyprland/pin_support.hpp
+		${QS_WINDOWS_SRC}/accessor_state.hpp
+		${QS_WINDOWS_SRC}/window_tracker.hpp
+		${QS_WINDOWS_SRC}/window_action_refusal.cpp
+		${QS_WINDOWS_SRC}/screen_identity.cpp
+		${QS_WINDOWS_SRC}/../core/model.cpp
+		${QS_WINDOWS_SRC}/../core/qmlscreen.cpp
+		${QS_WINDOWS_SRC}/../core/redact.cpp
+	DEFINITIONS QS_TEST
+	LIBRARIES Qt6::Core Qt6::Gui Qt6::Qml Qt6::Test user32
+)
+
+# Compile the native dispatcher and toplevel adaptors too: the pure fixture
+# above deliberately does not link their platform singletons or execute activation.
+add_library(dispatcher_compile_check OBJECT
+	${QS_WINDOWS_SRC}/hyprland/dispatcher.cpp
+	${QS_WINDOWS_SRC}/hyprland/dispatcher_actions.cpp
+)
 target_compile_definitions(dispatcher_compile_check PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
 target_link_libraries(dispatcher_compile_check PRIVATE Qt6::Quick Qt6::Qml)
+
+add_library(toplevel_compile_check OBJECT
+	${QS_WINDOWS_SRC}/wayland/toplevel.cpp
+	${QS_WINDOWS_SRC}/hyprland/hyprland_toplevel.cpp
+	${QS_WINDOWS_SRC}/hyprland/qml.cpp
+)
+target_compile_definitions(toplevel_compile_check PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+target_include_directories(toplevel_compile_check PRIVATE ${QS_WINDOWS_SRC})
+target_link_libraries(toplevel_compile_check PRIVATE Qt6::Quick Qt6::Qml)
+
+add_library(process_launch_compile_check OBJECT ${QS_WINDOWS_SRC}/process_launch.cpp)
+target_compile_definitions(process_launch_compile_check PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+target_link_libraries(process_launch_compile_check PRIVATE Qt6::Core)
+
+add_library(app_actions_compile_check OBJECT ${QS_WINDOWS_SRC}/system/app_actions.cpp)
+target_compile_definitions(app_actions_compile_check PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+target_include_directories(app_actions_compile_check PRIVATE ${QS_WINDOWS_SRC})
+target_link_libraries(app_actions_compile_check PRIVATE Qt6::Quick Qt6::Qml)
+
+# Compile the real launch translation unit with the generated build constant
+# supplied by the test build. It is not linked into a fixture.
+find_package(CLI11 CONFIG QUIET)
+set(CLI11_INCLUDE_DIR "" CACHE PATH "Directory containing CLI/CLI.hpp (header-only CLI11)")
+if (NOT TARGET CLI11::CLI11 AND CLI11_INCLUDE_DIR)
+	add_library(CLI11::CLI11 INTERFACE IMPORTED)
+	target_include_directories(CLI11::CLI11 INTERFACE "${CLI11_INCLUDE_DIR}")
+endif()
+if (TARGET CLI11::CLI11)
+	file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/launch-build/build.hpp" "#pragma once\n#define CRASH_HANDLER 0\n")
+	add_library(launch_compile_check OBJECT ${QS_WINDOWS_SRC}/../launch/launch.cpp)
+	target_compile_definitions(launch_compile_check PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+	target_include_directories(launch_compile_check PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/launch-build")
+	target_link_libraries(launch_compile_check PRIVATE Qt6::Quick Qt6::QuickControls2 Qt6::Widgets Qt6::Qml CLI11::CLI11)
+else()
+	message(WARNING "CLI11 was not found; launch_compile_check is disabled")
+endif()
 
 # Compile the native persistence integration, but never run it. Runtime
 # tiling fixtures below keep the full Win32/desktop boundary replaced.
@@ -424,194 +531,127 @@ target_compile_definitions(tiling_compile_check PRIVATE NOMINMAX WIN32_LEAN_AND_
 target_link_libraries(tiling_compile_check PRIVATE Qt6::Quick Qt6::Qml)
 
 # Policy and telemetry seams only: no HWND, no tracker, no desktop access.
-qs_add_portable_suite(tiling_observability
-	tiling_observability_test.cpp
-	${QS_WINDOWS_SRC}/tiling_scope.cpp
-	${QS_WINDOWS_SRC}/window_selectors.cpp
+qs_windows_test(PORTABLE tiling_observability WIN32_DEFS WINDOWS_INCLUDE
+	SOURCES
+		${QS_WINDOWS_SRC}/tiling_scope.cpp
+		${QS_WINDOWS_SRC}/window_selectors.cpp
+	LIBRARIES Qt6::Core Qt6::Test
 )
-
-target_compile_definitions(qs_suite_tiling_observability PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
-target_include_directories(qs_suite_tiling_observability PRIVATE ${QS_WINDOWS_SRC})
-target_link_libraries(qs_suite_tiling_observability PRIVATE Qt6::Core Qt6::Test)
 
 # Real manager and layout engine, compiled against the fake desktop boundary.
 # Never link native window_tracker/virtual_desktops/util into this executable.
-qs_add_portable_suite(tiling_manager
-	${QS_WINDOWS_SRC}/tiling_persistence.cpp
-	tiling_manager_test.cpp
-	${QS_WINDOWS_SRC}/tiling.cpp
-	${QS_WINDOWS_SRC}/transition_trace.cpp
-	${QS_WINDOWS_SRC}/../core/redact.cpp
-	${QS_WINDOWS_SRC}/tiling.hpp
-	${QS_WINDOWS_SRC}/tiling_scope.cpp
-	${QS_WINDOWS_SRC}/window_selectors.cpp
-	${QS_WINDOWS_SRC}/tiling_layout.cpp
-)
-target_compile_definitions(qs_suite_tiling_manager PRIVATE
-	QS_TILING_FAKE_DESKTOP NOMINMAX WIN32_LEAN_AND_MEAN)
-target_include_directories(qs_suite_tiling_manager PRIVATE ${QS_WINDOWS_SRC})
-# The two-monitor fixture adds a QScreen through the QPA test interface.
-target_link_libraries(qs_suite_tiling_manager PRIVATE Qt6::Gui Qt6::GuiPrivate Qt6::Qml Qt6::Test)
+# Manager tests use a QPA test screen, drag tests cover preview and commit,
+# and reload tests check the process-lifetime manager across QQmlEngines.
+foreach(suite IN ITEMS tiling_manager tiling_drag tiling_reload)
+	qs_windows_test(PORTABLE ${suite} WIN32_DEFS WINDOWS_INCLUDE
+		SOURCES
+			${QS_WINDOWS_SRC}/tiling_persistence.cpp
+			${QS_WINDOWS_SRC}/tiling.cpp
+			${QS_WINDOWS_SRC}/transition_trace.cpp
+			${QS_WINDOWS_SRC}/../core/redact.cpp
+			${QS_WINDOWS_SRC}/tiling.hpp
+			${QS_WINDOWS_SRC}/tiling_scope.cpp
+			${QS_WINDOWS_SRC}/window_selectors.cpp
+			${QS_WINDOWS_SRC}/tiling_layout.cpp
+		DEFINITIONS QS_TILING_FAKE_DESKTOP
+		LIBRARIES Qt6::Gui Qt6::GuiPrivate Qt6::Qml Qt6::Test
+	)
+endforeach()
 
-# Drag and drop of tiled windows: drop plan, preview geometry and commit,
-# against the same fake desktop boundary as tiling_manager_test.
-qs_add_portable_suite(tiling_drag
-	${QS_WINDOWS_SRC}/tiling_persistence.cpp
-	tiling_drag_test.cpp
-	${QS_WINDOWS_SRC}/tiling.cpp
-	${QS_WINDOWS_SRC}/transition_trace.cpp
-	${QS_WINDOWS_SRC}/../core/redact.cpp
-	${QS_WINDOWS_SRC}/tiling.hpp
-	${QS_WINDOWS_SRC}/tiling_scope.cpp
-	${QS_WINDOWS_SRC}/window_selectors.cpp
-	${QS_WINDOWS_SRC}/tiling_layout.cpp
-)
-target_compile_definitions(qs_suite_tiling_drag PRIVATE
-	QS_TILING_FAKE_DESKTOP NOMINMAX WIN32_LEAN_AND_MEAN)
-target_include_directories(qs_suite_tiling_drag PRIVATE ${QS_WINDOWS_SRC})
-target_link_libraries(qs_suite_tiling_drag PRIVATE Qt6::Gui Qt6::GuiPrivate Qt6::Qml Qt6::Test)
-
-# Reload lifecycle over real QQmlEngines: each engine's `Tiling` singleton is
-# one facade generation, and the process-lifetime manager must keep serving the
-# newest one. Offscreen only; the fake desktop is the same boundary.
-qs_add_portable_suite(tiling_reload
-	${QS_WINDOWS_SRC}/tiling_persistence.cpp
-	tiling_reload_test.cpp
-	${QS_WINDOWS_SRC}/tiling.cpp
-	${QS_WINDOWS_SRC}/transition_trace.cpp
-	${QS_WINDOWS_SRC}/../core/redact.cpp
-	${QS_WINDOWS_SRC}/tiling.hpp
-	${QS_WINDOWS_SRC}/tiling_scope.cpp
-	${QS_WINDOWS_SRC}/window_selectors.cpp
-	${QS_WINDOWS_SRC}/tiling_layout.cpp
-)
-target_compile_definitions(qs_suite_tiling_reload PRIVATE
-	QS_TILING_FAKE_DESKTOP NOMINMAX WIN32_LEAN_AND_MEAN)
-target_include_directories(qs_suite_tiling_reload PRIVATE ${QS_WINDOWS_SRC})
-target_link_libraries(qs_suite_tiling_reload PRIVATE Qt6::Gui Qt6::GuiPrivate Qt6::Qml Qt6::Test)
-
-qs_add_portable_suite(pw_audio_control
-	pw_audio_control_test.cpp
-	${QS_WINDOWS_SRC}/services/pipewire/pw_node.cpp
-	${QS_WINDOWS_SRC}/services/pipewire/pw_types.cpp
-	${QS_WINDOWS_SRC}/services/pipewire/policy_config.cpp
-	${QS_WINDOWS_SRC}/../core/redact.cpp
+qs_windows_test(PORTABLE pw_audio_control WIN32_DEFS
+	SOURCES
+		${QS_WINDOWS_SRC}/services/pipewire/pw_node.cpp
+		${QS_WINDOWS_SRC}/services/pipewire/pw_types.cpp
+		${QS_WINDOWS_SRC}/services/pipewire/policy_config.cpp
+		${QS_WINDOWS_SRC}/../core/redact.cpp
+	INCLUDES ${QS_WINDOWS_SRC}/services/pipewire
+	LIBRARIES Qt6::Qml Qt6::Test ole32
 )
 
-target_compile_definitions(qs_suite_pw_audio_control PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
-target_include_directories(qs_suite_pw_audio_control PRIVATE ${QS_WINDOWS_SRC}/services/pipewire)
-target_link_libraries(qs_suite_pw_audio_control PRIVATE Qt6::Qml Qt6::Test ole32)
-
-qs_add_portable_suite(upower_status
-	upower_status_test.cpp
-	${QS_WINDOWS_SRC}/services/upower/device.cpp
+qs_windows_test(PORTABLE upower_status WIN32_DEFS
+	SOURCES ${QS_WINDOWS_SRC}/services/upower/device.cpp
+	INCLUDES ${QS_WINDOWS_SRC}/services/upower
+	LIBRARIES Qt6::Qml Qt6::Test
 )
-
-target_compile_definitions(qs_suite_upower_status PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
-target_include_directories(qs_suite_upower_status PRIVATE ${QS_WINDOWS_SRC}/services/upower)
-target_link_libraries(qs_suite_upower_status PRIVATE Qt6::Qml Qt6::Test)
 
 # Pairing request args, completion ordering and radio results use fakes through
 # production seams. The full backend is compiled, but no backend thread starts
 # and no WinRT device is touched at runtime.
-qs_add_portable_suite(bt_pairing_policy
-	bt_pairing_policy_test.cpp
-	${QS_WINDOWS_SRC}/bluetooth/pairing_policy.cpp
-	${QS_WINDOWS_SRC}/bluetooth/device.cpp
-	${QS_WINDOWS_SRC}/bluetooth/adapter.cpp
-	${QS_WINDOWS_SRC}/bluetooth/bluetooth.cpp
-	${QS_WINDOWS_SRC}/bluetooth/bt_backend.cpp
-	${QS_WINDOWS_SRC}/bluetooth/bt_worker.cpp
-	${QS_WINDOWS_SRC}/bluetooth/ks_audio.cpp
-	${QS_WINDOWS_SRC}/bluetooth/device_class.cpp
-	${QS_WINDOWS_SRC}/startup.cpp
-	${QS_WINDOWS_SRC}/../core/redact.cpp
-	${QS_WINDOWS_SRC}/../core/model.cpp
-)
-
-target_compile_definitions(qs_suite_bt_pairing_policy PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
-target_include_directories(qs_suite_bt_pairing_policy PRIVATE
-	${QS_WINDOWS_SRC}
-	${QS_WINDOWS_SRC}/bluetooth
-	${QS_WINDOWS_SRC}/../core
-)
-target_link_libraries(qs_suite_bt_pairing_policy PRIVATE
-	Qt6::Quick
-	Qt6::Qml
-	Qt6::Test
-	windowsapp
-	runtimeobject
-	ole32
-	uuid
+qs_windows_test(PORTABLE bt_pairing_policy WIN32_DEFS WINDOWS_INCLUDE
+	SOURCES
+		${QS_WINDOWS_SRC}/bluetooth/pairing_policy.cpp
+		${QS_WINDOWS_SRC}/bluetooth/device.cpp
+		${QS_WINDOWS_SRC}/bluetooth/adapter.cpp
+		${QS_WINDOWS_SRC}/bluetooth/bluetooth.cpp
+		${QS_WINDOWS_SRC}/bluetooth/bt_backend.cpp
+		${QS_WINDOWS_SRC}/bluetooth/bt_worker.cpp
+		${QS_WINDOWS_SRC}/bluetooth/ks_audio.cpp
+		${QS_WINDOWS_SRC}/bluetooth/device_class.cpp
+		${QS_WINDOWS_SRC}/startup.cpp
+		${QS_WINDOWS_SRC}/../core/redact.cpp
+		${QS_WINDOWS_SRC}/../core/model.cpp
+	INCLUDES ${QS_WINDOWS_SRC}/bluetooth ${QS_WINDOWS_SRC}/../core
+	LIBRARIES Qt6::Quick Qt6::Qml Qt6::Test windowsapp runtimeobject ole32 uuid
 )
 
 # No DLL and no keyboard hook: the test injects a fake accessor table and a
 # recording chord sender. Production code must refuse desktop control without
 # the accessor instead of synthesizing a Ctrl+Win chord.
-qs_add_portable_suite(virtual_desktops
-	virtual_desktops_test.cpp
-	${QS_WINDOWS_SRC}/native_desktop_accessor.cpp
-	${QS_WINDOWS_SRC}/services/message_window.cpp
-	${QS_WINDOWS_SRC}/virtual_desktops.cpp
-	${QS_WINDOWS_SRC}/../core/redact.cpp
-	${QS_WINDOWS_SRC}/accessor_state.hpp
-	${QS_WINDOWS_SRC}/desktop_index.hpp
-	${QS_WINDOWS_SRC}/hyprland/pin_support.hpp
+qs_windows_test(PORTABLE virtual_desktops WIN32_DEFS WINDOWS_INCLUDE
+	SOURCES
+		${QS_WINDOWS_SRC}/native_desktop_accessor.cpp
+		${QS_WINDOWS_SRC}/services/message_window.cpp
+		${QS_WINDOWS_SRC}/virtual_desktops.cpp
+		${QS_WINDOWS_SRC}/../core/redact.cpp
+		${QS_WINDOWS_SRC}/accessor_state.hpp
+		${QS_WINDOWS_SRC}/desktop_index.hpp
+		${QS_WINDOWS_SRC}/hyprland/pin_support.hpp
+	DEFINITIONS QS_TEST
+	LIBRARIES Qt6::Gui Qt6::Qml Qt6::Test ole32
 )
-
-target_compile_definitions(qs_suite_virtual_desktops PRIVATE QS_TEST NOMINMAX WIN32_LEAN_AND_MEAN)
-target_include_directories(qs_suite_virtual_desktops PRIVATE ${QS_WINDOWS_SRC})
-target_link_libraries(qs_suite_virtual_desktops PRIVATE Qt6::Gui Qt6::Qml Qt6::Test ole32)
 
 # Exercise the real core runtime-path implementation in separate processes so
 # each failure case gets fresh directory state and an isolated working folder.
-qs_add_portable_suite(runtime_paths
-	runtime_paths_test.cpp
-	${QS_WINDOWS_SRC}/../core/paths.cpp
-	${QS_WINDOWS_SRC}/../core/instanceinfo.cpp
-	${QS_WINDOWS_SRC}/../core/winfilelock.cpp
+qs_windows_test(PORTABLE runtime_paths WIN32_DEFS
+	SOURCES
+		${QS_WINDOWS_SRC}/../core/paths.cpp
+		${QS_WINDOWS_SRC}/../core/instanceinfo.cpp
+		${QS_WINDOWS_SRC}/../core/winfilelock.cpp
+	LIBRARIES Qt6::Core Qt6::Test
 )
-target_compile_definitions(qs_suite_runtime_paths PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
-target_link_libraries(qs_suite_runtime_paths PRIVATE Qt6::Core Qt6::Test)
 
-qs_add_portable_suite(lazyloader
-	lazyloader_test.cpp lazyloader_test_stubs.cpp
-	${QS_WINDOWS_SRC}/../core/lazyloader.cpp
-	${QS_WINDOWS_SRC}/../core/incubator.cpp
-	${QS_WINDOWS_SRC}/../core/reload.hpp
+qs_windows_test(PORTABLE lazyloader
+	SOURCES
+		lazyloader_test_stubs.cpp
+		${QS_WINDOWS_SRC}/../core/lazyloader.cpp
+		${QS_WINDOWS_SRC}/../core/incubator.cpp
+		${QS_WINDOWS_SRC}/../core/reload.hpp
+	LIBRARIES Qt6::QuickPrivate Qt6::Qml Qt6::Test
 )
-target_link_libraries(qs_suite_lazyloader PRIVATE Qt6::QuickPrivate Qt6::Qml Qt6::Test)
 
 # A console-only copy of the fixture is the daemon child. It never starts qs,
 # initializes GUI providers or touches the desktop.
-qs_add_test_executable(daemon_handshake_test
-	daemon_handshake_test.cpp
-	${QS_WINDOWS_SRC}/../launch/daemon_win.cpp
+qs_windows_test(EXECUTABLE daemon_handshake WIN32_DEFS
+	SOURCES ${QS_WINDOWS_SRC}/../launch/daemon_win.cpp
+	LIBRARIES Qt6::Core Qt6::Test
+	ENVIRONMENT QT_QPA_PLATFORM=offscreen
 )
-target_compile_definitions(daemon_handshake_test PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
-target_link_libraries(daemon_handshake_test PRIVATE Qt6::Core Qt6::Test)
-add_test(NAME daemon_handshake COMMAND daemon_handshake_test)
-set_tests_properties(daemon_handshake PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 
 enable_testing()
 
-qs_add_test_executable(appbar_call_test appbar_call_test.cpp)
-target_compile_definitions(appbar_call_test PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
-target_link_libraries(appbar_call_test PRIVATE Qt6::Gui Qt6::Test user32)
-add_test(NAME appbar_call COMMAND appbar_call_test)
-set_tests_properties(appbar_call PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+qs_windows_test(EXECUTABLE appbar_call WIN32_DEFS
+	LIBRARIES Qt6::Gui Qt6::Test user32
+	ENVIRONMENT QT_QPA_PLATFORM=offscreen
+)
 
-qs_add_test_executable(tray_hook_test
-	tray_hook_test.cpp
-	${QS_WINDOWS_SRC}/services/systray/hook.cpp
-	${QS_WINDOWS_SRC}/services/systray/tray_reorder.cpp
-	${QS_WINDOWS_SRC}/util.cpp
+qs_windows_test(EXECUTABLE tray_hook WIN32_DEFS
+	SOURCES
+		${QS_WINDOWS_SRC}/services/systray/hook.cpp
+		${QS_WINDOWS_SRC}/services/systray/tray_reorder.cpp
+		${QS_WINDOWS_SRC}/util.cpp
+	DEFINITIONS QS_TRAY_HOOK_TEST
+	LIBRARIES Qt6::GuiPrivate Qt6::Qml Qt6::Test user32 shell32 gdi32 advapi32 dwmapi ole32
 )
-target_compile_definitions(tray_hook_test PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN QS_TRAY_HOOK_TEST)
-target_link_libraries(tray_hook_test PRIVATE
-	Qt6::GuiPrivate Qt6::Qml Qt6::Test user32 shell32 gdi32 advapi32 dwmapi ole32
-)
-add_test(NAME tray_hook COMMAND tray_hook_test)
 
 # The tray host watches each icon owner's process instead of polling every
 # 10 s. The helper owns a window and dies without NIM_DELETE, so the fixture
@@ -620,285 +660,246 @@ qs_add_test_executable(tray_owner_helper tray_owner_helper.cpp)
 target_compile_definitions(tray_owner_helper PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
 target_link_libraries(tray_owner_helper PRIVATE user32)
 
-qs_add_test_executable(tray_host_test
-	tray_host_test.cpp
-	${QS_WINDOWS_SRC}/services/systray/host.cpp
-	${QS_WINDOWS_SRC}/services/systray/item.cpp
-	${QS_WINDOWS_SRC}/supervisor_bridge.cpp
-	${QS_WINDOWS_SRC}/../core/imageprovider.cpp
+qs_windows_test(EXECUTABLE tray_host WIN32_DEFS WINDOWS_INCLUDE
+	SOURCES
+		${QS_WINDOWS_SRC}/services/systray/host.cpp
+		${QS_WINDOWS_SRC}/services/systray/item.cpp
+		${QS_WINDOWS_SRC}/supervisor_bridge.cpp
+		${QS_WINDOWS_SRC}/../core/imageprovider.cpp
+	DEFINITIONS QS_TEST QS_TRAY_HOST_TEST
+	LIBRARIES Qt6::Gui Qt6::GuiPrivate Qt6::Quick Qt6::Qml Qt6::Test user32 shell32 version
+	ENVIRONMENT QT_QPA_PLATFORM=offscreen
 )
 add_dependencies(tray_host_test tray_owner_helper)
-target_compile_definitions(tray_host_test PRIVATE
-	QS_TEST QS_TRAY_HOST_TEST NOMINMAX WIN32_LEAN_AND_MEAN
-)
-target_include_directories(tray_host_test PRIVATE ${QS_WINDOWS_SRC})
-target_link_libraries(tray_host_test PRIVATE
-	Qt6::Gui Qt6::GuiPrivate Qt6::Quick Qt6::Qml Qt6::Test user32 shell32 version
-)
-add_test(NAME tray_host COMMAND tray_host_test)
-set_tests_properties(tray_host PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 
-qs_add_test_executable(tray_notify_test
-	tray_notify_test.cpp
-	${QS_WINDOWS_SRC}/services/systray/seed.cpp
+qs_windows_test(EXECUTABLE tray_notify WIN32_DEFS WINDOWS_INCLUDE
+	SOURCES ${QS_WINDOWS_SRC}/services/systray/seed.cpp
+	LIBRARIES Qt6::Gui Qt6::Test user32 ole32
+	ENVIRONMENT QT_QPA_PLATFORM=offscreen
 )
-target_compile_definitions(tray_notify_test PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
-target_include_directories(tray_notify_test PRIVATE ${QS_WINDOWS_SRC})
-target_link_libraries(tray_notify_test PRIVATE Qt6::Gui Qt6::Test user32 ole32)
-add_test(NAME tray_notify COMMAND tray_notify_test)
-set_tests_properties(tray_notify PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 
 # Production manager/window-callback routing with fake platform registration
 # and shell services. Never installs a hook or injects desktop input.
-qs_add_portable_suite(hotkeys_routing
-	hotkeys_routing_test.cpp
-	${QS_WINDOWS_SRC}/hotkeys.hpp
-	${QS_WINDOWS_SRC}/input_mask.hpp
-	${QS_WINDOWS_SRC}/system/keyboard.hpp
-	${QS_WINDOWS_SRC}/input_settle.cpp
-	${QS_WINDOWS_SRC}/activation_policy.cpp
-	${QS_WINDOWS_SRC}/../core/redact.cpp
+qs_windows_test(PORTABLE hotkeys_routing WIN32_DEFS WINDOWS_INCLUDE
+	SOURCES
+		${QS_WINDOWS_SRC}/hotkeys.hpp
+		${QS_WINDOWS_SRC}/input_mask.hpp
+		${QS_WINDOWS_SRC}/system/keyboard.hpp
+		${QS_WINDOWS_SRC}/input_settle.cpp
+		${QS_WINDOWS_SRC}/activation_policy.cpp
+		${QS_WINDOWS_SRC}/process_launch.cpp
+		${QS_WINDOWS_SRC}/../core/redact.cpp
+	LIBRARIES Qt6::Quick Qt6::Qml Qt6::Test user32 ole32 oleaut32 shell32
 )
-target_compile_definitions(qs_suite_hotkeys_routing PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
-target_include_directories(qs_suite_hotkeys_routing PRIVATE ${QS_WINDOWS_SRC})
-target_link_libraries(qs_suite_hotkeys_routing PRIVATE Qt6::Quick Qt6::Qml Qt6::Test user32)
 
 # Target selection, read-only KLID/name resolution and switch result codes.
 # The production name source is included with ActivateKeyboardLayout renamed,
 # so a regression that activates a layout fails the read-only assertion.
-qs_add_test_executable(keyboard_layout_test
-	keyboard_layout_test.cpp
-	${QS_WINDOWS_SRC}/system/registry_util.cpp
-)
-target_compile_definitions(keyboard_layout_test PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
-target_include_directories(keyboard_layout_test PRIVATE ${QS_WINDOWS_SRC})
-target_link_libraries(keyboard_layout_test PRIVATE
-	Qt6::Core Qt6::Test ole32 oleaut32 shlwapi advapi32 dwmapi user32 uuid
-)
-add_test(NAME keyboard_layout COMMAND keyboard_layout_test)
-
-qs_add_portable_suite(keyboard_hook
-	keyboard_hook_test.cpp
-	${QS_WINDOWS_SRC}/input_mask.hpp
-)
-target_compile_definitions(qs_suite_keyboard_hook PRIVATE QS_TEST NOMINMAX WIN32_LEAN_AND_MEAN)
-target_link_libraries(qs_suite_keyboard_hook PRIVATE
-	Qt6::Gui Qt6::GuiPrivate Qt6::Qml Qt6::Test user32 advapi32
+qs_windows_test(EXECUTABLE keyboard_layout WIN32_DEFS WINDOWS_INCLUDE
+	SOURCES ${QS_WINDOWS_SRC}/system/registry_util.cpp
+	LIBRARIES Qt6::Core Qt6::Test ole32 oleaut32 shlwapi advapi32 dwmapi user32 uuid
 )
 
-qs_add_test_executable(native_lifetime_test
-	native_lifetime_test.cpp
-	${QS_WINDOWS_SRC}/services/message_window.cpp
+qs_windows_test(PORTABLE keyboard_hook WIN32_DEFS
+	SOURCES
+		${QS_WINDOWS_SRC}/input_mask.hpp
+		${QS_WINDOWS_SRC}/input_timing.cpp
+	DEFINITIONS QS_ELEVATED_HELPER_CLIENT QS_TEST
+	LIBRARIES Qt6::Gui Qt6::GuiPrivate Qt6::Qml Qt6::Test user32 advapi32
 )
-target_compile_definitions(native_lifetime_test PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
-target_link_libraries(native_lifetime_test PRIVATE Qt6::Core Qt6::Test user32)
-add_test(NAME native_lifetime COMMAND native_lifetime_test)
 
-qs_add_test_executable(input_region_test input_region_test.cpp)
-target_compile_definitions(input_region_test PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
-target_link_libraries(input_region_test PRIVATE Qt6::Gui Qt6::Test user32 gdi32)
-add_test(NAME input_region COMMAND input_region_test)
-
-qs_add_portable_suite(mpris_status
-	mpris_status_test.cpp
-	${QS_WINDOWS_SRC}/services/mpris/backend_status.hpp
+# Opt-in content-free input timing instrumentation: exercises the real hook
+# callback, hook recovery state machine, foreground attach/detach escalation,
+# and GUI heartbeat monitor against fake Win32 calls and a synthetic clock.
+qs_windows_test(PORTABLE input_timing WIN32_DEFS WINDOWS_INCLUDE
+	SOURCES
+		${QS_WINDOWS_SRC}/input_timing.cpp
+		${QS_WINDOWS_SRC}/input_mask.hpp
+		${QS_WINDOWS_SRC}/activation_policy.cpp
+	DEFINITIONS QS_TEST
+	LIBRARIES
+		fixture_launch_request Qt6::Gui Qt6::GuiPrivate Qt6::Qml Qt6::Test user32 advapi32 dwmapi ole32
 )
-target_include_directories(qs_suite_mpris_status PRIVATE ${QS_WINDOWS_SRC}/services/mpris)
-target_link_libraries(qs_suite_mpris_status PRIVATE Qt6::Core Qt6::Test)
+
+qs_windows_test(PORTABLE input_settings WIN32_DEFS
+	SOURCES
+		${QS_WINDOWS_SRC}/input_mask.hpp
+		${QS_WINDOWS_SRC}/system/input_settings.hpp
+	DEFINITIONS QS_TEST
+	LIBRARIES
+		fixture_activation_policy fixture_input_timing fixture_launch_request fixture_window_selectors
+		Qt6::Gui Qt6::GuiPrivate Qt6::Qml Qt6::Test user32 advapi32 dwmapi ole32
+)
+
+qs_windows_test(EXECUTABLE native_lifetime WIN32_DEFS
+	SOURCES ${QS_WINDOWS_SRC}/services/message_window.cpp
+	LIBRARIES Qt6::Core Qt6::Test user32
+)
+
+qs_windows_test(EXECUTABLE input_region WIN32_DEFS
+	LIBRARIES Qt6::Gui Qt6::Test user32 gdi32
+)
+
+qs_windows_test(PORTABLE mpris_status
+	SOURCES ${QS_WINDOWS_SRC}/services/mpris/backend_status.hpp
+	INCLUDES ${QS_WINDOWS_SRC}/services/mpris
+	LIBRARIES Qt6::Core Qt6::Test
+)
 
 # Notification-mirror consent fixtures. The WinRT listener, app activation and
 # window lookup are faked through the ToastListenerSeam / NotificationServer
 # test seams, so nothing here prompts, activates an app or removes a real
 # Windows notification. The link shims in the test replace the platform
 # singletons the notification sources reference.
-qs_add_test_executable(notification_mirror_consent_test
-	notification_mirror_consent_test.cpp
-	${QS_WINDOWS_SRC}/services/notifications/notification.cpp
-	${QS_WINDOWS_SRC}/services/notifications/notify_send.cpp
-	${QS_WINDOWS_SRC}/services/notifications/server.cpp
-	${QS_WINDOWS_SRC}/services/notifications/session_bus_lock.cpp
-	${QS_WINDOWS_SRC}/services/notifications/toast_mirror.cpp
-	${QS_WINDOWS_SRC}/services/notifications/toast_worker.cpp
-	${QS_WINDOWS_SRC}/../core/redact.cpp
-	${CMAKE_CURRENT_SOURCE_DIR}/../../core/instanceinfo.cpp
-	${CMAKE_CURRENT_SOURCE_DIR}/../../core/model.cpp
-	${CMAKE_CURRENT_SOURCE_DIR}/../../core/retainable.cpp
-)
 # QS_NOTIFICATION_TEST_SEAMS compiles the bus class/mutex override into the
 # server sources of this target only. No production target defines it, so a
 # release build has no way to redirect where notification content is forwarded.
-target_compile_definitions(notification_mirror_consent_test PRIVATE
-	NOMINMAX WIN32_LEAN_AND_MEAN QS_NOTIFICATION_TEST_SEAMS
+qs_windows_test(EXECUTABLE notification_mirror_consent WIN32_DEFS WINDOWS_INCLUDE
+	SOURCES
+		${QS_WINDOWS_SRC}/services/notifications/notification.cpp
+		${QS_WINDOWS_SRC}/services/notifications/notify_send.cpp
+		${QS_WINDOWS_SRC}/services/notifications/server.cpp
+		${QS_WINDOWS_SRC}/services/notifications/session_bus_lock.cpp
+		${QS_WINDOWS_SRC}/services/notifications/toast_mirror.cpp
+		${QS_WINDOWS_SRC}/services/notifications/toast_worker.cpp
+		${QS_WINDOWS_SRC}/../core/redact.cpp
+		${CMAKE_CURRENT_SOURCE_DIR}/../../core/instanceinfo.cpp
+		${CMAKE_CURRENT_SOURCE_DIR}/../../core/model.cpp
+		${CMAKE_CURRENT_SOURCE_DIR}/../../core/retainable.cpp
+	DEFINITIONS QS_NOTIFICATION_TEST_SEAMS
+	LIBRARIES Qt6::Quick Qt6::Qml Qt6::Gui Qt6::Test windowsapp runtimeobject
 )
-target_include_directories(notification_mirror_consent_test PRIVATE ${QS_WINDOWS_SRC})
-target_link_libraries(notification_mirror_consent_test PRIVATE
-	Qt6::Quick Qt6::Qml Qt6::Gui Qt6::Test windowsapp runtimeobject
-)
-add_test(NAME notification_mirror_consent COMMAND notification_mirror_consent_test)
 
-qs_add_portable_suite(mpris_art_cache
-	mpris_art_cache_test.cpp
-	${QS_WINDOWS_SRC}/services/mpris/art_cache.cpp
-	${QS_WINDOWS_SRC}/../core/redact.cpp
+qs_windows_test(PORTABLE mpris_art_cache WIN32_DEFS
+	SOURCES
+		${QS_WINDOWS_SRC}/services/mpris/art_cache.cpp
+		${QS_WINDOWS_SRC}/../core/redact.cpp
+	INCLUDES ${QS_WINDOWS_SRC}/services/mpris
+	LIBRARIES Qt6::Gui Qt6::Test windowsapp runtimeobject
 )
-target_compile_definitions(qs_suite_mpris_art_cache PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
-target_include_directories(qs_suite_mpris_art_cache PRIVATE ${QS_WINDOWS_SRC}/services/mpris)
-target_link_libraries(qs_suite_mpris_art_cache PRIVATE Qt6::Gui Qt6::Test windowsapp runtimeobject)
 
 # Media app identity is resolved at runtime: a packaged inbox AUMID through
 # AppInfo, a desktop executable through its AppsFolder item or version
 # resources. The executable AUMID and window fallback cases run the real alias
 # lookup against the real desktop entry scan. The fixture only reads shell
 # metadata; it never starts a session.
-qs_add_test_executable(mpris_app_identity_test
-	mpris_app_identity_test.cpp
-	${QS_WINDOWS_SRC}/desktopentry_backend.cpp
-	${QS_WINDOWS_SRC}/../core/redact.cpp
-	${QS_WINDOWS_SRC}/services/mpris/app_identity.cpp
+qs_windows_test(EXECUTABLE mpris_app_identity WIN32_DEFS
+	SOURCES
+		${QS_WINDOWS_SRC}/desktopentry_backend.cpp
+		${QS_WINDOWS_SRC}/process_launch.cpp
+		${QS_WINDOWS_SRC}/launch_request.cpp
+		${QS_WINDOWS_SRC}/../core/redact.cpp
+		${QS_WINDOWS_SRC}/services/mpris/app_identity.cpp
+	INCLUDES ${QS_WINDOWS_SRC}/services/mpris
+	LIBRARIES Qt6::Core Qt6::Gui Qt6::Qml Qt6::Test shell32 ole32 windowsapp runtimeobject
 )
-target_compile_definitions(mpris_app_identity_test PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
-target_include_directories(mpris_app_identity_test PRIVATE ${QS_WINDOWS_SRC}/services/mpris)
-target_link_libraries(mpris_app_identity_test PRIVATE
-	Qt6::Core Qt6::Gui Qt6::Qml Qt6::Test shell32 ole32 windowsapp runtimeobject
-)
-add_test(NAME mpris_app_identity COMMAND mpris_app_identity_test)
 
-qs_add_portable_suite(transition_trace transition_trace_test.cpp ${QS_WINDOWS_SRC}/transition_trace.cpp)
-target_compile_definitions(qs_suite_transition_trace PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
-target_link_libraries(qs_suite_transition_trace PRIVATE Qt6::Core Qt6::Test)
+qs_windows_test(PORTABLE transition_trace WIN32_DEFS
+	SOURCES ${QS_WINDOWS_SRC}/transition_trace.cpp
+	LIBRARIES Qt6::Core Qt6::Test
+)
 
 # Pure system-surface classification over Windows window metadata. The fixture
 # uses the real class and style observations but never needs the live desktop,
 # a foreground change or an AppBar registration.
-qs_add_test_executable(system_surface_test
-	system_surface_test.cpp
-	${QS_WINDOWS_SRC}/system_surface.cpp
-	${QS_WINDOWS_SRC}/window_selectors.cpp
+qs_windows_test(EXECUTABLE system_surface WIN32_DEFS WINDOWS_INCLUDE
+	SOURCES
+		${QS_WINDOWS_SRC}/system_surface.cpp
+		${QS_WINDOWS_SRC}/window_selectors.cpp
+	LIBRARIES Qt6::Core Qt6::Test user32 dwmapi
 )
-target_compile_definitions(system_surface_test PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
-target_include_directories(system_surface_test PRIVATE ${QS_WINDOWS_SRC})
-target_link_libraries(system_surface_test PRIVATE Qt6::Core Qt6::Test user32 dwmapi)
-add_test(NAME system_surface COMMAND system_surface_test)
 
 # The foreground observer's raw event stream. The fixture supplies a fake
 # tracker and fake window identities, so no hook, foreground change or live
 # desktop is needed; the production observer source is still compiled as-is.
-qs_add_portable_suite(foreground_observer
-	foreground_observer_test.cpp
-	${QS_WINDOWS_SRC}/foreground_observer.cpp
-	${QS_WINDOWS_SRC}/foreground_observer.hpp
-	${QS_WINDOWS_SRC}/window_tracker.hpp
+qs_windows_test(PORTABLE foreground_observer WIN32_DEFS WINDOWS_INCLUDE
+	SOURCES
+		${QS_WINDOWS_SRC}/foreground_observer.cpp
+		${QS_WINDOWS_SRC}/foreground_observer.hpp
+		${QS_WINDOWS_SRC}/window_tracker.hpp
+	LIBRARIES Qt6::Core Qt6::Gui Qt6::Qml Qt6::Test user32
 )
-target_compile_definitions(qs_suite_foreground_observer PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
-target_include_directories(qs_suite_foreground_observer PRIVATE ${QS_WINDOWS_SRC})
-target_link_libraries(qs_suite_foreground_observer PRIVATE Qt6::Core Qt6::Gui Qt6::Qml Qt6::Test user32)
 
 # The activation policy's pure handoff decision and a source guard over the
 # activation path. No window, foreground change, input or timer is involved.
-qs_add_portable_suite(activation_policy
-	activation_policy_test.cpp
-	${QS_WINDOWS_SRC}/activation_policy.cpp
+qs_windows_test(PORTABLE activation_policy WIN32_DEFS WINDOWS_INCLUDE
+	SOURCES ${QS_WINDOWS_SRC}/activation_policy.cpp
+	DEFINITIONS QS_WINDOWS_SRC="${QS_WINDOWS_SRC}"
+	LIBRARIES Qt6::Core Qt6::Test user32
 )
-target_compile_definitions(qs_suite_activation_policy PRIVATE
-	NOMINMAX WIN32_LEAN_AND_MEAN
-	QS_WINDOWS_SRC="${QS_WINDOWS_SRC}"
-)
-target_include_directories(qs_suite_activation_policy PRIVATE ${QS_WINDOWS_SRC})
-target_link_libraries(qs_suite_activation_policy PRIVATE Qt6::Core Qt6::Test user32)
 
 # Pure pending-open state machine for ABN_FULLSCREENAPP. No HWND, tracker,
 # panel or desktop state is needed.
-qs_add_portable_suite(fullscreen_app_state fullscreen_app_state_test.cpp)
-target_compile_definitions(qs_suite_fullscreen_app_state PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
-target_include_directories(qs_suite_fullscreen_app_state PRIVATE ${QS_WINDOWS_SRC})
-target_link_libraries(qs_suite_fullscreen_app_state PRIVATE Qt6::Core Qt6::Test)
+qs_windows_test(PORTABLE fullscreen_app_state WIN32_DEFS WINDOWS_INCLUDE LIBRARIES Qt6::Core Qt6::Test)
 
-qs_add_portable_suite(panel_topmost panel_topmost_test.cpp)
-target_include_directories(qs_suite_panel_topmost PRIVATE ${QS_WINDOWS_SRC})
-target_link_libraries(qs_suite_panel_topmost PRIVATE Qt6::Core Qt6::Test)
+qs_windows_test(PORTABLE panel_topmost WINDOWS_INCLUDE LIBRARIES Qt6::Core Qt6::Test)
 
-qs_add_portable_suite(panel_focus_style panel_focus_style_test.cpp)
-target_include_directories(qs_suite_panel_focus_style PRIVATE ${QS_WINDOWS_SRC})
-target_link_libraries(qs_suite_panel_focus_style PRIVATE Qt6::Core Qt6::Test)
+qs_windows_test(PORTABLE panel_focus_style WINDOWS_INCLUDE LIBRARIES Qt6::Core Qt6::Test)
 
-qs_add_portable_suite(power_profiles
-	power_profiles_test.cpp
-	${QS_WINDOWS_SRC}/services/upower/powerprofiles.cpp
+qs_windows_test(PORTABLE power_profiles WIN32_DEFS
+	SOURCES ${QS_WINDOWS_SRC}/services/upower/powerprofiles.cpp
+	INCLUDES ${QS_WINDOWS_SRC}/services/upower
+	LIBRARIES Qt6::Qml Qt6::Test
 )
 
-target_compile_definitions(qs_suite_power_profiles PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
-target_include_directories(qs_suite_power_profiles PRIVATE ${QS_WINDOWS_SRC}/services/upower)
-target_link_libraries(qs_suite_power_profiles PRIVATE Qt6::Qml Qt6::Test)
+qs_windows_test(PORTABLE brightness_route WIN32_DEFS
+	SOURCES
+		${QS_WINDOWS_SRC}/screen_identity.cpp
+		${QS_WINDOWS_SRC}/system/brightness.cpp
+		${QS_WINDOWS_SRC}/system/gamma.cpp
+		${QS_WINDOWS_SRC}/../core/redact.cpp
+	LIBRARIES Qt6::Gui Qt6::Qml Qt6::Test user32 gdi32 dxva2 wbemuuid ole32 oleaut32 powrprof
+)
 
-qs_add_portable_suite(brightness_route
-	brightness_route_test.cpp
-	${QS_WINDOWS_SRC}/screen_identity.cpp
-	${QS_WINDOWS_SRC}/system/brightness.cpp
-	${QS_WINDOWS_SRC}/system/gamma.cpp
-	${QS_WINDOWS_SRC}/../core/redact.cpp
-)
-target_compile_definitions(qs_suite_brightness_route PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
-target_link_libraries(qs_suite_brightness_route PRIVATE
-	Qt6::Gui Qt6::Qml Qt6::Test user32 gdi32 dxva2 wbemuuid ole32 oleaut32
-)
+# Portable refusal policy for privileged window actions. The fixture checks the
+# structured reason and silence rules without owning or messaging a real window.
+qs_windows_test(PORTABLE window_action WIN32_DEFS WINDOWS_INCLUDE LIBRARIES Qt6::Gui Qt6::Test user32)
 
 # Two synthetic monitors with the same vendor/model label. Brightness and gamma
 # route by the persistent target identity, never by the label. The fixture
 # injects the native brightness backend and gamma calls.
-qs_add_portable_suite(display_identity
-	display_identity_test.cpp
-	${QS_WINDOWS_SRC}/screen_identity.cpp
-	${QS_WINDOWS_SRC}/system/brightness.cpp
-	${QS_WINDOWS_SRC}/system/gamma.cpp
-	${QS_WINDOWS_SRC}/../core/qmlscreen.cpp
-	${QS_WINDOWS_SRC}/../core/redact.cpp
-)
-target_compile_definitions(qs_suite_display_identity PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
-target_link_libraries(qs_suite_display_identity PRIVATE
-	Qt6::Gui Qt6::GuiPrivate Qt6::Qml Qt6::Test user32 gdi32 dxva2 wbemuuid ole32 oleaut32
+qs_windows_test(PORTABLE display_identity WIN32_DEFS
+	SOURCES
+		${QS_WINDOWS_SRC}/screen_identity.cpp
+		${QS_WINDOWS_SRC}/system/brightness.cpp
+		${QS_WINDOWS_SRC}/system/gamma.cpp
+		${QS_WINDOWS_SRC}/../core/qmlscreen.cpp
+		${QS_WINDOWS_SRC}/../core/redact.cpp
+	LIBRARIES
+		Qt6::Gui Qt6::GuiPrivate Qt6::Qml Qt6::Test user32 gdi32 dxva2 wbemuuid ole32 oleaut32 powrprof
 )
 
 # The real gamma state machine runs with injected Create/Get/Set/Delete calls.
 # The fixture never instantiates the native brightness backend or a QML shell.
+
+set(QS_DESKTOP_HOST_FIXTURE_SOURCES
+	${QS_WINDOWS_SRC}/desktop_host.cpp
+	${QS_WINDOWS_SRC}/desktop_host.hpp
+	${QS_WINDOWS_SRC}/activation_policy.cpp
+	${QS_WINDOWS_SRC}/util.cpp
+	${QS_WINDOWS_SRC}/appbar.hpp
+)
 
 # The #220 handback and the #214 visibility rule against temporary windows, in
 # three processes: this test is the shell, a copy owns the host window and
 # another owns the wallpaper window and restacks, hides and shows it, so
 # isOwnProcessWindow() sees a real external owner and the host-scoped hooks are
 # as blind as in production. Nothing touches Explorer's Progman/WorkerW.
-qs_add_test_executable(desktop_zorder_test
-	desktop_zorder_test.cpp
-	${QS_WINDOWS_SRC}/desktop_host.cpp
-	${QS_WINDOWS_SRC}/desktop_host.hpp
-	${QS_WINDOWS_SRC}/activation_policy.cpp
-	${QS_WINDOWS_SRC}/util.cpp
-	${QS_WINDOWS_SRC}/appbar.hpp
+qs_windows_test(EXECUTABLE desktop_zorder WIN32_DEFS WINDOWS_INCLUDE
+	SOURCES ${QS_DESKTOP_HOST_FIXTURE_SOURCES}
+	DEFINITIONS QS_TEST
+	LIBRARIES Qt6::Gui Qt6::GuiPrivate Qt6::Qml Qt6::Test user32 advapi32 dwmapi ole32
+	ENVIRONMENT QT_QPA_PLATFORM=offscreen
 )
-target_compile_definitions(desktop_zorder_test PRIVATE QS_TEST NOMINMAX WIN32_LEAN_AND_MEAN)
-target_include_directories(desktop_zorder_test PRIVATE ${QS_WINDOWS_SRC})
-target_link_libraries(desktop_zorder_test PRIVATE
-	Qt6::Gui Qt6::GuiPrivate Qt6::Qml Qt6::Test user32 advapi32 dwmapi ole32
-)
-add_test(NAME desktop_zorder COMMAND desktop_zorder_test)
-set_tests_properties(desktop_zorder PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 
 # Owns a private desktop and never switches to it. No input-desktop windows,
 # Explorer lookup or desktop-wide hooks are used.
-qs_add_test_executable(desktop_underlay_test
-	desktop_underlay_test.cpp
-	${QS_WINDOWS_SRC}/desktop_host.cpp
-	${QS_WINDOWS_SRC}/desktop_host.hpp
-	${QS_WINDOWS_SRC}/activation_policy.cpp
-	${QS_WINDOWS_SRC}/util.cpp
-	${QS_WINDOWS_SRC}/appbar.hpp
+qs_windows_test(EXECUTABLE desktop_underlay WIN32_DEFS WINDOWS_INCLUDE
+	SOURCES ${QS_DESKTOP_HOST_FIXTURE_SOURCES}
+	DEFINITIONS QS_TEST
+	LIBRARIES Qt6::Gui Qt6::GuiPrivate Qt6::Qml Qt6::Test user32 gdi32 advapi32 dwmapi ole32
+	ENVIRONMENT QT_QPA_PLATFORM=offscreen
 )
-target_compile_definitions(desktop_underlay_test PRIVATE QS_TEST NOMINMAX WIN32_LEAN_AND_MEAN)
-target_include_directories(desktop_underlay_test PRIVATE ${QS_WINDOWS_SRC})
-target_link_libraries(desktop_underlay_test PRIVATE
-	Qt6::Gui Qt6::GuiPrivate Qt6::Qml Qt6::Test user32 gdi32 advapi32 dwmapi ole32
-)
-add_test(NAME desktop_underlay COMMAND desktop_underlay_test)
-set_tests_properties(desktop_underlay PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 
 # #214 P2: a hidden WinPanelWindow keeps its QQuickWindow and HWND
 # (deleteOnInvisible is false), and a later host replacement re-embeds it.
@@ -906,192 +907,151 @@ set_tests_properties(desktop_underlay PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=of
 # production panel graph, so it needs a native HWND and runs on the Windows QPA
 # instead of the offscreen one. The stubs keep the QML engine, desktop accessor
 # and drag paths out of the fixture. Nothing touches Explorer's desktop.
-set(QS_PANEL_REEMBED_TEST_SOURCES
-	panel_hidden_reembed_test.cpp
-	panel_hidden_reembed_test_stubs.cpp
-	${QS_WINDOWS_SRC}/panel_window.cpp
-	${QS_WINDOWS_SRC}/panel_window.hpp
-	${QS_WINDOWS_SRC}/appbar.cpp
-	${QS_WINDOWS_SRC}/supervisor_bridge.cpp
-	${QS_WINDOWS_SRC}/appbar.hpp
-	${QS_WINDOWS_SRC}/blur.cpp
-	${QS_WINDOWS_SRC}/blur.hpp
-	${QS_WINDOWS_SRC}/blur_shapes.cpp
-	${QS_WINDOWS_SRC}/input_mask.cpp
-	${QS_WINDOWS_SRC}/input_mask.hpp
-	${QS_WINDOWS_SRC}/panel_animation.cpp
-	${QS_WINDOWS_SRC}/panel_animation.hpp
-	${QS_WINDOWS_SRC}/panel_effects.cpp
-	${QS_WINDOWS_SRC}/panel_effects.hpp
-	${QS_WINDOWS_SRC}/panel_topmost.hpp
-	${QS_WINDOWS_SRC}/layer_rules.cpp
-	${QS_WINDOWS_SRC}/fullscreen_occluders.cpp
-	${QS_WINDOWS_SRC}/screen_identity.cpp
-	${QS_WINDOWS_SRC}/screen_identity.hpp
-	${QS_WINDOWS_SRC}/startup.cpp
-	${QS_WINDOWS_SRC}/system_surface.cpp
-	${QS_WINDOWS_SRC}/system_surface.hpp
-	${QS_WINDOWS_SRC}/transition_trace.cpp
-	${QS_WINDOWS_SRC}/virtual_desktops.cpp
-	${QS_WINDOWS_SRC}/virtual_desktops.hpp
-	${QS_WINDOWS_SRC}/window_tracker.cpp
-	${QS_WINDOWS_SRC}/window_tracker.hpp
-	${QS_WINDOWS_SRC}/window_selectors.cpp
-	${QS_WINDOWS_SRC}/window_selectors.hpp
-	${QS_WINDOWS_SRC}/native_desktop_accessor.cpp
-	${QS_WINDOWS_SRC}/native_desktop_accessor.hpp
-	${QS_WINDOWS_SRC}/accessor_state.hpp
-	${QS_WINDOWS_SRC}/services/message_window.cpp
-	${QS_WINDOWS_SRC}/services/message_window.hpp
-	${QS_WINDOWS_SRC}/desktop_host.cpp
-	${QS_WINDOWS_SRC}/desktop_host.hpp
-	${QS_WINDOWS_SRC}/activation_policy.cpp
-	${QS_WINDOWS_SRC}/util.cpp
-	${QS_WINDOWS_SRC}/../core/reload.hpp
-	${QS_WINDOWS_SRC}/../core/qmlscreen.cpp
-	${QS_WINDOWS_SRC}/../core/qmlscreen.hpp
-	${QS_WINDOWS_SRC}/../core/region.cpp
-	${QS_WINDOWS_SRC}/../core/types.cpp
-	${QS_WINDOWS_SRC}/../core/redact.cpp
-	${QS_WINDOWS_SRC}/../window/proxywindow.cpp
-	${QS_WINDOWS_SRC}/../window/proxywindow.hpp
-	${QS_WINDOWS_SRC}/../window/windowinterface.cpp
-	${QS_WINDOWS_SRC}/../window/windowinterface.hpp
-	${QS_WINDOWS_SRC}/../window/panelinterface.cpp
-	${QS_WINDOWS_SRC}/../window/panelinterface.hpp
+qs_windows_test(EXECUTABLE panel_hidden_reembed WIN32_DEFS WINDOWS_INCLUDE
+	SOURCES
+		panel_hidden_reembed_test_stubs.cpp
+		${QS_WINDOWS_SRC}/panel_window.cpp
+		${QS_WINDOWS_SRC}/panel_window.hpp
+		${QS_WINDOWS_SRC}/appbar.cpp
+		${QS_WINDOWS_SRC}/supervisor_bridge.cpp
+		${QS_WINDOWS_SRC}/appbar.hpp
+		${QS_WINDOWS_SRC}/blur.cpp
+		${QS_WINDOWS_SRC}/blur.hpp
+		${QS_WINDOWS_SRC}/blur_shapes.cpp
+		${QS_WINDOWS_SRC}/input_mask.cpp
+		${QS_WINDOWS_SRC}/input_mask.hpp
+		${QS_WINDOWS_SRC}/panel_animation.cpp
+		${QS_WINDOWS_SRC}/panel_animation.hpp
+		${QS_WINDOWS_SRC}/panel_effects.cpp
+		${QS_WINDOWS_SRC}/panel_effects.hpp
+		${QS_WINDOWS_SRC}/panel_pin_state.hpp
+		${QS_WINDOWS_SRC}/panel_topmost.hpp
+		${QS_WINDOWS_SRC}/layer_rules.cpp
+		${QS_WINDOWS_SRC}/fullscreen_occluders.cpp
+		${QS_WINDOWS_SRC}/screen_identity.cpp
+		${QS_WINDOWS_SRC}/screen_identity.hpp
+		${QS_WINDOWS_SRC}/startup.cpp
+		${QS_WINDOWS_SRC}/system_surface.cpp
+		${QS_WINDOWS_SRC}/system_surface.hpp
+		${QS_WINDOWS_SRC}/transition_trace.cpp
+		${QS_WINDOWS_SRC}/virtual_desktops.cpp
+		${QS_WINDOWS_SRC}/virtual_desktops.hpp
+		${QS_WINDOWS_SRC}/window_tracker.cpp
+		${QS_WINDOWS_SRC}/window_action_refusal.cpp
+		${QS_WINDOWS_SRC}/window_tracker.hpp
+		${QS_WINDOWS_SRC}/window_selectors.cpp
+		${QS_WINDOWS_SRC}/window_selectors.hpp
+		${QS_WINDOWS_SRC}/native_desktop_accessor.cpp
+		${QS_WINDOWS_SRC}/native_desktop_accessor.hpp
+		${QS_WINDOWS_SRC}/accessor_state.hpp
+		${QS_WINDOWS_SRC}/services/message_window.cpp
+		${QS_WINDOWS_SRC}/services/message_window.hpp
+		${QS_WINDOWS_SRC}/desktop_host.cpp
+		${QS_WINDOWS_SRC}/desktop_host.hpp
+		${QS_WINDOWS_SRC}/activation_policy.cpp
+		${QS_WINDOWS_SRC}/util.cpp
+		${QS_WINDOWS_SRC}/../core/reload.hpp
+		${QS_WINDOWS_SRC}/../core/qmlscreen.cpp
+		${QS_WINDOWS_SRC}/../core/qmlscreen.hpp
+		${QS_WINDOWS_SRC}/../core/region.cpp
+		${QS_WINDOWS_SRC}/../core/types.cpp
+		${QS_WINDOWS_SRC}/../core/redact.cpp
+		${QS_WINDOWS_SRC}/../window/proxywindow.cpp
+		${QS_WINDOWS_SRC}/../window/proxywindow.hpp
+		${QS_WINDOWS_SRC}/../window/windowinterface.cpp
+		${QS_WINDOWS_SRC}/../window/windowinterface.hpp
+		${QS_WINDOWS_SRC}/../window/panelinterface.cpp
+		${QS_WINDOWS_SRC}/../window/panelinterface.hpp
+	DEFINITIONS QS_TEST
+	INCLUDES ${QS_WINDOWS_SRC}/.. ${QS_WINDOWS_SRC}/../core ${QS_WINDOWS_SRC}/../window
+	LIBRARIES
+		Qt6::Gui Qt6::GuiPrivate Qt6::Qml Qt6::Quick Qt6::QuickPrivate Qt6::Test user32 advapi32 dwmapi
+		ole32 oleaut32 shell32 shlwapi gdi32 windowsapp runtimeobject CoreMessaging
+	ENVIRONMENT QT_QPA_PLATFORM=windows
 )
-qs_add_test_executable(panel_hidden_reembed_test ${QS_PANEL_REEMBED_TEST_SOURCES})
-target_compile_definitions(panel_hidden_reembed_test PRIVATE QS_TEST NOMINMAX WIN32_LEAN_AND_MEAN)
-target_include_directories(panel_hidden_reembed_test PRIVATE
-	${QS_WINDOWS_SRC}
-	${QS_WINDOWS_SRC}/..
-	${QS_WINDOWS_SRC}/../core
-	${QS_WINDOWS_SRC}/../window
-)
-target_link_libraries(panel_hidden_reembed_test PRIVATE
-	Qt6::Gui Qt6::GuiPrivate Qt6::Qml Qt6::Quick Qt6::QuickPrivate Qt6::Test
-	user32 advapi32 dwmapi ole32 oleaut32 shell32 shlwapi gdi32
-	windowsapp runtimeobject CoreMessaging
-)
-add_test(NAME panel_hidden_reembed COMMAND panel_hidden_reembed_test)
-set_tests_properties(panel_hidden_reembed PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=windows")
 
-qs_add_portable_suite(native_desktop_recovery
-	native_desktop_recovery_test.cpp
-	${QS_WINDOWS_SRC}/native_desktop_accessor.cpp
+qs_windows_test(PORTABLE native_desktop_recovery WIN32_DEFS WINDOWS_INCLUDE
+	SOURCES ${QS_WINDOWS_SRC}/native_desktop_accessor.cpp
+	DEFINITIONS QS_TEST
+	LIBRARIES Qt6::Gui Qt6::Qml Qt6::Test ole32
 )
-target_compile_definitions(qs_suite_native_desktop_recovery PRIVATE QS_TEST NOMINMAX WIN32_LEAN_AND_MEAN)
-target_include_directories(qs_suite_native_desktop_recovery PRIVATE ${QS_WINDOWS_SRC})
-target_link_libraries(qs_suite_native_desktop_recovery PRIVATE Qt6::Gui Qt6::Qml Qt6::Test ole32)
 
-qs_add_portable_suite(pw_session_worker
-	pw_session_worker_test.cpp
-	${QS_WINDOWS_SRC}/services/pipewire/pw_session_worker.cpp
-	${QS_WINDOWS_SRC}/services/pipewire/pw_node.cpp
-	${QS_WINDOWS_SRC}/services/pipewire/pw_types.cpp
-	${QS_WINDOWS_SRC}/../core/redact.cpp
+qs_windows_test(PORTABLE pw_session_worker WIN32_DEFS
+	SOURCES
+		${QS_WINDOWS_SRC}/services/pipewire/pw_session_worker.cpp
+		${QS_WINDOWS_SRC}/services/pipewire/pw_node.cpp
+		${QS_WINDOWS_SRC}/services/pipewire/pw_types.cpp
+		${QS_WINDOWS_SRC}/../core/redact.cpp
+	INCLUDES ${QS_WINDOWS_SRC}/services/pipewire
+	LIBRARIES Qt6::Qml Qt6::Test ole32
 )
-target_compile_definitions(qs_suite_pw_session_worker PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
-target_include_directories(qs_suite_pw_session_worker PRIVATE ${QS_WINDOWS_SRC}/services/pipewire)
-target_link_libraries(qs_suite_pw_session_worker PRIVATE Qt6::Qml Qt6::Test ole32)
 
-qs_add_portable_suite(idle_request idle_request_test.cpp)
-target_compile_definitions(qs_suite_idle_request PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
-target_link_libraries(qs_suite_idle_request PRIVATE Qt6::Core Qt6::Test)
+qs_windows_test(PORTABLE idle_request WIN32_DEFS LIBRARIES Qt6::Core Qt6::Test)
 
-qs_add_portable_suite(desktop_embedding desktop_embedding_test.cpp)
-target_link_libraries(qs_suite_desktop_embedding PRIVATE Qt6::Core Qt6::Test)
+qs_windows_test(PORTABLE desktop_embedding LIBRARIES Qt6::Core Qt6::Test)
 
 # An app launch blocked forever must not keep the process alive after main
 # returns: launches use runLauncher's pool, which nothing waits for at exit.
-qs_add_portable_suite(launcher_exit
-	launcher_exit_test.cpp
-	${QS_WINDOWS_SRC}/util.cpp
-	${QS_WINDOWS_SRC}/activation_policy.cpp
-)
-target_compile_definitions(qs_suite_launcher_exit PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN
-	QS_WINDOWS_SRC="${QS_WINDOWS_SRC}"
-)
-target_include_directories(qs_suite_launcher_exit PRIVATE ${QS_WINDOWS_SRC})
-target_link_libraries(qs_suite_launcher_exit PRIVATE
-	Qt6::Gui Qt6::GuiPrivate Qt6::Qml Qt6::Test user32 advapi32 dwmapi ole32
+qs_windows_test(PORTABLE launcher_exit WIN32_DEFS WINDOWS_INCLUDE
+	SOURCES
+		${QS_WINDOWS_SRC}/util.cpp
+		${QS_WINDOWS_SRC}/activation_policy.cpp
+	DEFINITIONS QS_WINDOWS_SRC="${QS_WINDOWS_SRC}"
+	LIBRARIES Qt6::Gui Qt6::GuiPrivate Qt6::Qml Qt6::Test user32 advapi32 dwmapi ole32
 )
 
 # The key-release gate behind `displays off`: settles only on the last release,
 # cancels on new input, and ignores key repeat.
-qs_add_portable_suite(input_settle
-	input_settle_test.cpp
-	${QS_WINDOWS_SRC}/input_settle.cpp
+qs_windows_test(PORTABLE input_settle WIN32_DEFS WINDOWS_INCLUDE
+	SOURCES ${QS_WINDOWS_SRC}/input_settle.cpp
+	LIBRARIES Qt6::Core Qt6::Test
 )
-target_compile_definitions(qs_suite_input_settle PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
-target_include_directories(qs_suite_input_settle PRIVATE ${QS_WINDOWS_SRC})
-target_link_libraries(qs_suite_input_settle PRIVATE Qt6::Core Qt6::Test)
 
 # Explorer-hang guards: the bounded worker-stop contract keeps detached thread
 # state on the heap, and the property-store policy skips shell-owned or
 # unresponsive windows. No fixture window or live desktop is touched.
-qs_add_portable_suite(explorer_hang_hardening
-	explorer_hang_hardening_test.cpp
-	${QS_WINDOWS_SRC}/services/systray/seed.cpp
-)
-target_compile_definitions(qs_suite_explorer_hang_hardening PRIVATE
-	NOMINMAX WIN32_LEAN_AND_MEAN
-)
-target_include_directories(qs_suite_explorer_hang_hardening PRIVATE ${QS_WINDOWS_SRC})
-target_link_libraries(qs_suite_explorer_hang_hardening PRIVATE
-	Qt6::Core Qt6::Gui Qt6::Test user32 ole32
+qs_windows_test(PORTABLE explorer_hang_hardening WIN32_DEFS WINDOWS_INCLUDE
+	SOURCES ${QS_WINDOWS_SRC}/services/systray/seed.cpp
+	LIBRARIES Qt6::Core Qt6::Gui Qt6::Test user32 ole32
 )
 
 # Super-drag restore/placement waits: geometry decides completion, the deadline
 # only reports failure.
-qs_add_portable_suite(super_drag_wait super_drag_wait_test.cpp)
-target_compile_definitions(qs_suite_super_drag_wait PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
-target_include_directories(qs_suite_super_drag_wait PRIVATE ${QS_WINDOWS_SRC})
-target_link_libraries(qs_suite_super_drag_wait PRIVATE Qt6::Core Qt6::Test)
+qs_windows_test(PORTABLE super_drag_wait WIN32_DEFS WINDOWS_INCLUDE LIBRARIES Qt6::Core Qt6::Test)
 
 # Application id for a window whose process cannot be opened, such as the
 # deferred User Account Control request of consent.exe. Reads the process
 # snapshot only.
-qs_add_portable_suite(process_image_name process_image_name_test.cpp)
-target_compile_definitions(qs_suite_process_image_name PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
-target_include_directories(qs_suite_process_image_name PRIVATE ${QS_WINDOWS_SRC})
-target_link_libraries(qs_suite_process_image_name PRIVATE Qt6::Core Qt6::Test)
+qs_windows_test(PORTABLE process_image_name WIN32_DEFS WINDOWS_INCLUDE LIBRARIES Qt6::Core Qt6::Test)
 
 # WLAN interface routing: one explicit selection, privileged by connection
 # state, kept while it stays enumerated, and every notification filtered by its
 # GUID. Also the completed-refresh snapshot: the real Network state and networks
 # model, with the WLAN and connectivity backends stubbed and never started.
-qs_add_portable_suite(network_wifi_route
-	network_wifi_route_test.cpp
-	network_wifi_stubs.cpp
-	${QS_WINDOWS_SRC}/system/network.cpp
-	${QS_WINDOWS_SRC}/system/network.hpp
-	${QS_WINDOWS_SRC}/system/network_wifi.hpp
-	${QS_WINDOWS_SRC}/system/network_connectivity.hpp
-	${QS_WINDOWS_SRC}/system/network_wifi_item.cpp
-	${QS_WINDOWS_SRC}/system/network_wifi_item.hpp
-	${QS_WINDOWS_SRC}/../core/model.cpp
+qs_windows_test(PORTABLE network_wifi_route WIN32_DEFS WINDOWS_INCLUDE
+	SOURCES
+		network_wifi_stubs.cpp
+		${QS_WINDOWS_SRC}/system/network.cpp
+		${QS_WINDOWS_SRC}/system/network.hpp
+		${QS_WINDOWS_SRC}/system/network_wifi.hpp
+		${QS_WINDOWS_SRC}/system/network_connectivity.hpp
+		${QS_WINDOWS_SRC}/system/network_wifi_item.cpp
+		${QS_WINDOWS_SRC}/system/network_wifi_item.hpp
+		${QS_WINDOWS_SRC}/../core/model.cpp
+	DEFINITIONS QS_TEST
+	LIBRARIES Qt6::Gui Qt6::Qml Qt6::Test
 )
-target_compile_definitions(qs_suite_network_wifi_route PRIVATE
-	QS_TEST NOMINMAX WIN32_LEAN_AND_MEAN
-)
-target_include_directories(qs_suite_network_wifi_route PRIVATE ${QS_WINDOWS_SRC})
-target_link_libraries(qs_suite_network_wifi_route PRIVATE Qt6::Gui Qt6::Qml Qt6::Test)
 
-qs_add_portable_suite(fullscreen_ownership fullscreen_ownership_test.cpp)
-target_compile_definitions(qs_suite_fullscreen_ownership PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
-target_link_libraries(qs_suite_fullscreen_ownership PRIVATE Qt6::Core Qt6::Test user32)
+qs_windows_test(PORTABLE fullscreen_ownership WIN32_DEFS LIBRARIES Qt6::Core Qt6::Test user32)
 
-qs_add_portable_suite(display_transaction
-	display_transaction_test.cpp
-	display_transaction_stubs.cpp
-	${QS_WINDOWS_SRC}/system/displays.cpp
-	${QS_WINDOWS_SRC}/system/displays.hpp
+qs_windows_test(PORTABLE display_transaction WIN32_DEFS
+	SOURCES
+		display_transaction_stubs.cpp
+		${QS_WINDOWS_SRC}/system/displays.cpp
+		${QS_WINDOWS_SRC}/system/displays.hpp
+	DEFINITIONS QS_DISPLAYS_TEST
+	LIBRARIES Qt6::Gui Qt6::Qml Qt6::Test user32
 )
-target_compile_definitions(qs_suite_display_transaction PRIVATE
-	QS_DISPLAYS_TEST NOMINMAX WIN32_LEAN_AND_MEAN
-)
-target_link_libraries(qs_suite_display_transaction PRIVATE Qt6::Gui Qt6::Qml Qt6::Test user32)
 
 # The shared stub file provides InstanceInfo::CURRENT, BackgroundThreadPool and
 # ServiceMessageWindow fakes for both clipboard fixtures in one object library.
@@ -1099,72 +1059,55 @@ add_library(qs_stub_clipboard OBJECT clipboard_capture_test_stubs.cpp)
 target_compile_definitions(qs_stub_clipboard PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
 target_link_libraries(qs_stub_clipboard PRIVATE Qt6::Gui Qt6::Qml Qt6::Test user32 gdi32)
 
-qs_add_portable_suite(clipboard_capture
-	clipboard_capture_test.cpp
-	${QS_WINDOWS_SRC}/system/clipboard.cpp
-	${QS_WINDOWS_SRC}/system/clipboard.hpp
-	${QS_WINDOWS_SRC}/../core/redact.cpp
-)
-target_compile_definitions(qs_suite_clipboard_capture PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
-target_link_libraries(qs_suite_clipboard_capture PRIVATE Qt6::Gui Qt6::Qml Qt6::Test user32 gdi32)
+foreach(suite IN ITEMS clipboard_capture clipboard_writer)
+	qs_windows_test(PORTABLE ${suite} WIN32_DEFS
+		SOURCES
+			${QS_WINDOWS_SRC}/system/clipboard.cpp
+			${QS_WINDOWS_SRC}/system/clipboard.hpp
+			${QS_WINDOWS_SRC}/../core/redact.cpp
+		LIBRARIES Qt6::Gui Qt6::Qml Qt6::Test user32 gdi32
+	)
+endforeach()
 file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/clipboard-fixture-data")
 
-qs_add_portable_suite(clipboard_writer
-	clipboard_writer_test.cpp
-	${QS_WINDOWS_SRC}/system/clipboard.cpp
-	${QS_WINDOWS_SRC}/system/clipboard.hpp
-	${QS_WINDOWS_SRC}/../core/redact.cpp
+qs_windows_test(PORTABLE capture_dimensions WIN32_DEFS WINDOWS_INCLUDE
+	LIBRARIES Qt6::Gui Qt6::Test windowsapp ole32
 )
-target_compile_definitions(qs_suite_clipboard_writer PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
-target_link_libraries(qs_suite_clipboard_writer PRIVATE Qt6::Gui Qt6::Qml Qt6::Test user32 gdi32)
 
-qs_add_portable_suite(capture_dimensions capture_dimensions_test.cpp)
-target_compile_definitions(qs_suite_capture_dimensions PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
-target_include_directories(qs_suite_capture_dimensions PRIVATE ${QS_WINDOWS_SRC})
-target_link_libraries(qs_suite_capture_dimensions PRIVATE Qt6::Gui Qt6::Test windowsapp ole32)
+qs_windows_test(PORTABLE erm625_native_desktop_facade WIN32_DEFS WINDOWS_INCLUDE
+	SOURCES
+		${QS_WINDOWS_SRC}/virtual_desktops.cpp
+		${QS_WINDOWS_SRC}/virtual_desktops.hpp
+		${QS_WINDOWS_SRC}/native_desktop_accessor.cpp
+		${QS_WINDOWS_SRC}/accessor_state.hpp
+		${QS_WINDOWS_SRC}/services/message_window.cpp
+		${QS_WINDOWS_SRC}/../core/redact.cpp
+	DEFINITIONS QS_TEST
+	LIBRARIES Qt6::Gui Qt6::Qml Qt6::Test ole32
+)
 
-qs_add_portable_suite(erm625_native_desktop_facade
-	erm625_native_desktop_facade_test.cpp
-	${QS_WINDOWS_SRC}/virtual_desktops.cpp
-	${QS_WINDOWS_SRC}/virtual_desktops.hpp
-	${QS_WINDOWS_SRC}/native_desktop_accessor.cpp
-	${QS_WINDOWS_SRC}/accessor_state.hpp
-	${QS_WINDOWS_SRC}/services/message_window.cpp
-	${QS_WINDOWS_SRC}/../core/redact.cpp
+qs_windows_test(PORTABLE network_wifi_identity WIN32_DEFS WINDOWS_INCLUDE
+	SOURCES
+		network_wifi_native_stubs.cpp
+		network_wifi_stubs.cpp
+		${QS_WINDOWS_SRC}/system/network.cpp
+		${QS_WINDOWS_SRC}/system/network.hpp
+		${QS_WINDOWS_SRC}/system/network_wifi.cpp
+		${QS_WINDOWS_SRC}/system/network_wifi.hpp
+		${QS_WINDOWS_SRC}/system/network_connectivity.hpp
+		${QS_WINDOWS_SRC}/system/network_wifi_item.cpp
+		${QS_WINDOWS_SRC}/system/network_wifi_item.hpp
+		${QS_WINDOWS_SRC}/../core/model.cpp
+	DEFINITIONS QS_TEST QS_WIFI_NATIVE_FIXTURE
+	LIBRARIES Qt6::Gui Qt6::Qml Qt6::Test shell32
 )
-target_compile_definitions(qs_suite_erm625_native_desktop_facade PRIVATE QS_TEST NOMINMAX WIN32_LEAN_AND_MEAN)
-target_include_directories(qs_suite_erm625_native_desktop_facade PRIVATE ${QS_WINDOWS_SRC})
-target_link_libraries(qs_suite_erm625_native_desktop_facade PRIVATE Qt6::Gui Qt6::Qml Qt6::Test ole32)
-
-qs_add_portable_suite(network_wifi_identity
-	network_wifi_identity_test.cpp
-	network_wifi_native_stubs.cpp
-	network_wifi_stubs.cpp
-	${QS_WINDOWS_SRC}/system/network.cpp
-	${QS_WINDOWS_SRC}/system/network.hpp
-	${QS_WINDOWS_SRC}/system/network_wifi.cpp
-	${QS_WINDOWS_SRC}/system/network_wifi.hpp
-	${QS_WINDOWS_SRC}/system/network_connectivity.hpp
-	${QS_WINDOWS_SRC}/system/network_wifi_item.cpp
-	${QS_WINDOWS_SRC}/system/network_wifi_item.hpp
-	${QS_WINDOWS_SRC}/../core/model.cpp
-)
-target_compile_definitions(qs_suite_network_wifi_identity PRIVATE
-	QS_TEST QS_WIFI_NATIVE_FIXTURE NOMINMAX WIN32_LEAN_AND_MEAN
-)
-target_include_directories(qs_suite_network_wifi_identity PRIVATE ${QS_WINDOWS_SRC})
-target_link_libraries(qs_suite_network_wifi_identity PRIVATE Qt6::Gui Qt6::Qml Qt6::Test shell32)
 
 # The capture exclusion decision with fake Win32 calls. No window and no desktop.
-qs_add_portable_suite(capture_affinity capture_affinity_test.cpp)
-target_compile_definitions(qs_suite_capture_affinity PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
-target_include_directories(qs_suite_capture_affinity PRIVATE ${QS_WINDOWS_SRC})
-target_link_libraries(qs_suite_capture_affinity PRIVATE Qt6::Core Qt6::Test user32)
+qs_windows_test(PORTABLE capture_affinity WIN32_DEFS WINDOWS_INCLUDE
+	LIBRARIES Qt6::Core Qt6::Test user32
+)
 
-# The window stack snapshot's classification, frame mapping and QML conversion.
-# It never enumerates a desktop.
-qs_add_portable_suite(window_stack
-	window_stack_test.cpp
+set(QS_WINDOW_STACK_FIXTURE_SOURCES
 	${QS_WINDOWS_SRC}/window_stack.cpp
 	${QS_WINDOWS_SRC}/screen_identity.cpp
 	${QS_WINDOWS_SRC}/../core/redact.cpp
@@ -1173,39 +1116,44 @@ qs_add_portable_suite(window_stack
 	${QS_WINDOWS_SRC}/activation_policy.cpp
 	${QS_WINDOWS_SRC}/util.cpp
 )
-target_compile_definitions(qs_suite_window_stack PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
-target_include_directories(qs_suite_window_stack PRIVATE ${QS_WINDOWS_SRC})
-target_link_libraries(qs_suite_window_stack PRIVATE
-	Qt6::Gui Qt6::GuiPrivate Qt6::Qml Qt6::Test user32 advapi32 dwmapi ole32
+
+# The window stack snapshot's classification, frame mapping and QML conversion.
+# It never enumerates a desktop.
+qs_windows_test(PORTABLE window_stack WIN32_DEFS WINDOWS_INCLUDE
+	SOURCES ${QS_WINDOW_STACK_FIXTURE_SOURCES}
+	LIBRARIES Qt6::Gui Qt6::GuiPrivate Qt6::Qml Qt6::Test user32 advapi32 dwmapi ole32
 )
 
 # Capture exclusion and the window stack against real windows on a private
 # desktop that is never switched to: affinity round trips for top-level, layered
 # and child windows, and the enumeration order, restacking and exclusions.
-qs_add_test_executable(capture_native_test
-	capture_native_test.cpp
-	${QS_WINDOWS_SRC}/window_stack.cpp
-	${QS_WINDOWS_SRC}/screen_identity.cpp
-	${QS_WINDOWS_SRC}/../core/redact.cpp
-	${QS_WINDOWS_SRC}/system_surface.cpp
-	${QS_WINDOWS_SRC}/window_selectors.cpp
-	${QS_WINDOWS_SRC}/activation_policy.cpp
-	${QS_WINDOWS_SRC}/util.cpp
+qs_windows_test(EXECUTABLE capture_native WIN32_DEFS WINDOWS_INCLUDE
+	SOURCES ${QS_WINDOW_STACK_FIXTURE_SOURCES}
+	LIBRARIES Qt6::Gui Qt6::GuiPrivate Qt6::Qml Qt6::Test user32 gdi32 advapi32 dwmapi ole32
 )
-target_compile_definitions(capture_native_test PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
-target_include_directories(capture_native_test PRIVATE ${QS_WINDOWS_SRC})
-target_link_libraries(capture_native_test PRIVATE
-	Qt6::Gui Qt6::GuiPrivate Qt6::Qml Qt6::Test user32 gdi32 advapi32 dwmapi ole32
-)
-add_test(NAME capture_native COMMAND capture_native_test)
 
-qs_add_portable_suite(fileview_transaction
-	fileview_transaction_test.cpp
-	${QS_WINDOWS_SRC}/../io/fileview.cpp
-	${QS_WINDOWS_SRC}/../io/fileview.hpp
+qs_windows_test(PORTABLE fileview_transaction
+	SOURCES
+		${QS_WINDOWS_SRC}/../io/fileview.cpp
+		${QS_WINDOWS_SRC}/../io/fileview.hpp
+	DEFINITIONS QS_FILEVIEW_TEST
+	LIBRARIES Qt6::Qml Qt6::Test
 )
-target_compile_definitions(qs_suite_fileview_transaction PRIVATE QS_FILEVIEW_TEST)
-target_link_libraries(qs_suite_fileview_transaction PRIVATE Qt6::Qml Qt6::Test)
+
+qs_windows_test(PORTABLE elevated_helper WIN32_DEFS WINDOWS_INCLUDE
+	SOURCES
+		${QS_WINDOWS_SRC}/elevated_helper/native.cpp
+		${QS_WINDOWS_SRC}/elevated_helper/protocol.cpp
+	LIBRARIES Qt6::Core Qt6::Test user32 advapi32 dwmapi
+)
+
+qs_windows_test(EXECUTABLE elevated_helper_pipe WIN32_DEFS WINDOWS_INCLUDE
+	SOURCES
+		${QS_WINDOWS_SRC}/elevated_helper/client.hpp
+		${QS_WINDOWS_SRC}/elevated_helper/native.cpp
+		${QS_WINDOWS_SRC}/elevated_helper/protocol.cpp
+	LIBRARIES Qt6::Core Qt6::Test user32 advapi32 dwmapi
+)
 
 # Metaobjects for the tiling fake-desktop boundary, shared by every suite in
 # the portable_tiling domain runner instead of being generated per fixture.
@@ -1231,8 +1179,9 @@ qs_add_portable_runner(portable_core SUITES
 	dispatcher erm625_native_desktop_facade lazyloader runtime_paths
 )
 qs_add_portable_runner(portable_runtime SUITES
-	fs_utils ipc_limits input_settle super_drag_wait process_image_name
+	fs_utils ipc_limits input_settle super_drag_wait process_image_name window_action
 	idle_request fullscreen_ownership capture_affinity explorer_hang_hardening desktop_embedding
+	elevated_helper
 )
 qs_add_portable_runner(portable_tiling SUITES
 	tiling_layout tiling_observability tiling_manager tiling_drag tiling_reload
@@ -1262,8 +1211,12 @@ add_test(NAME clipboard_writer COMMAND portable_clipboard --suite clipboard_writ
 set_tests_properties(clipboard_capture clipboard_writer PROPERTIES
 	RESOURCE_LOCK clipboard-fixture-data)
 
+qs_add_portable_runner(portable_launch_request SUITES launch_request)
+qs_add_portable_runner(portable_app_actions SUITES app_actions)
+qs_add_portable_runner(portable_dispatch_refusal SUITES dispatch_refusal)
+qs_add_portable_runner(portable_hyprland_qml SUITES hyprland_qml)
 qs_add_portable_runner(portable_hooks SUITES
-	hotkeys_routing wallpaper_target fileview_transaction
+	hotkeys_routing process_launch wallpaper_target fileview_transaction
 )
 # The taskbar-filter variant runs only the suite slots that read
 # QS_WINDOWS_TASKBAR_SHORTCUT_FILTER; the remaining slots assert the same under
@@ -1285,6 +1238,11 @@ add_test(NAME keyboard_hook_taskbar_filter COMMAND portable_input
 	taskbarNewSequenceAndResetClearPendingMask
 	taskbarBindsWinWithoutClaimingTheirRelease
 )
+qs_add_portable_runner(portable_input_timing SUITES input_timing)
+qs_add_portable_runner(portable_input_settings SUITES input_settings)
+add_test(NAME input_mask COMMAND portable_input_settings --suite input_settings
+	hookTracksSwallowedButtons hookRecoversFromMissingButtonUp
+)
 qs_add_portable_runner(portable_network SUITES
 	network_wifi_identity native_desktop_recovery
 )
@@ -1293,10 +1251,134 @@ set_tests_properties(hotkeys_routing_taskbar_filter keyboard_hook_taskbar_filter
 	ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QS_WINDOWS_TASKBAR_SHORTCUT_FILTER=1")
 set_tests_properties(screen_identity hyprland_monitor panel_animation screenshot_jobs
 	lazyloader foreground_observer display_identity window_stack
-	erm625_native_desktop_facade capture_dimensions fileview_transaction
+	erm625_native_desktop_facade capture_dimensions fileview_transaction input_timing
 	PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 set_tests_properties(clipboard_capture clipboard_writer PROPERTIES ENVIRONMENT
 	"QS_CLIPBOARD_FIXTURE_ROOT=${CMAKE_CURRENT_BINARY_DIR}/clipboard-fixture-data;QT_QPA_PLATFORM=offscreen"
+)
+
+set(QS_PERF_WINDOW_FIXTURE_SOURCES
+		panel_hidden_reembed_test_stubs.cpp
+		${QS_WINDOWS_SRC}/panel_window.cpp
+		${QS_WINDOWS_SRC}/panel_window.hpp
+		${QS_WINDOWS_SRC}/appbar.cpp
+		${QS_WINDOWS_SRC}/supervisor_bridge.cpp
+		${QS_WINDOWS_SRC}/appbar.hpp
+		${QS_WINDOWS_SRC}/blur.cpp
+		${QS_WINDOWS_SRC}/blur.hpp
+		${QS_WINDOWS_SRC}/blur_shapes.cpp
+		${QS_WINDOWS_SRC}/input_mask.cpp
+		${QS_WINDOWS_SRC}/input_mask.hpp
+		${QS_WINDOWS_SRC}/panel_animation.cpp
+		${QS_WINDOWS_SRC}/panel_animation.hpp
+		${QS_WINDOWS_SRC}/panel_effects.cpp
+		${QS_WINDOWS_SRC}/panel_effects.hpp
+		${QS_WINDOWS_SRC}/panel_pin_state.hpp
+		${QS_WINDOWS_SRC}/panel_topmost.hpp
+		${QS_WINDOWS_SRC}/layer_rules.cpp
+		${QS_WINDOWS_SRC}/fullscreen_occluders.cpp
+		${QS_WINDOWS_SRC}/screen_identity.cpp
+		${QS_WINDOWS_SRC}/screen_identity.hpp
+		${QS_WINDOWS_SRC}/startup.cpp
+		${QS_WINDOWS_SRC}/system_surface.cpp
+		${QS_WINDOWS_SRC}/system_surface.hpp
+		${QS_WINDOWS_SRC}/transition_trace.cpp
+		${QS_WINDOWS_SRC}/virtual_desktops.cpp
+		${QS_WINDOWS_SRC}/virtual_desktops.hpp
+		${QS_WINDOWS_SRC}/window_tracker.cpp
+		${QS_WINDOWS_SRC}/window_action_refusal.cpp
+		${QS_WINDOWS_SRC}/window_tracker.hpp
+		${QS_WINDOWS_SRC}/window_selectors.cpp
+		${QS_WINDOWS_SRC}/window_selectors.hpp
+		${QS_WINDOWS_SRC}/native_desktop_accessor.cpp
+		${QS_WINDOWS_SRC}/native_desktop_accessor.hpp
+		${QS_WINDOWS_SRC}/accessor_state.hpp
+		${QS_WINDOWS_SRC}/services/message_window.cpp
+		${QS_WINDOWS_SRC}/services/message_window.hpp
+		${QS_WINDOWS_SRC}/desktop_host.cpp
+		${QS_WINDOWS_SRC}/desktop_host.hpp
+		${QS_WINDOWS_SRC}/activation_policy.cpp
+		${QS_WINDOWS_SRC}/util.cpp
+		${QS_WINDOWS_SRC}/../core/reload.hpp
+		${QS_WINDOWS_SRC}/../core/qmlscreen.cpp
+		${QS_WINDOWS_SRC}/../core/qmlscreen.hpp
+		${QS_WINDOWS_SRC}/../core/region.cpp
+		${QS_WINDOWS_SRC}/../core/types.cpp
+		${QS_WINDOWS_SRC}/../core/redact.cpp
+		${QS_WINDOWS_SRC}/../window/proxywindow.cpp
+		${QS_WINDOWS_SRC}/../window/proxywindow.hpp
+		${QS_WINDOWS_SRC}/../window/windowinterface.cpp
+		${QS_WINDOWS_SRC}/../window/windowinterface.hpp
+		${QS_WINDOWS_SRC}/../window/panelinterface.cpp
+		${QS_WINDOWS_SRC}/../window/panelinterface.hpp
+)
+set(QS_PERF_WINDOW_FIXTURE_INCLUDES ${QS_WINDOWS_SRC}/.. ${QS_WINDOWS_SRC}/../core ${QS_WINDOWS_SRC}/../window)
+set(QS_PERF_WINDOW_FIXTURE_LIBRARIES
+		Qt6::Gui Qt6::GuiPrivate Qt6::Qml Qt6::Quick Qt6::QuickPrivate Qt6::Test user32 advapi32 dwmapi
+		ole32 oleaut32 shell32 shlwapi gdi32 windowsapp runtimeobject CoreMessaging
+)
+
+qs_windows_test(EXECUTABLE appbar_exclusion WIN32_DEFS WINDOWS_INCLUDE
+	SOURCES ${QS_PERF_WINDOW_FIXTURE_SOURCES} ${QS_WINDOWS_SRC}/appbar_exclusion.cpp ${QS_WINDOWS_SRC}/appbar_exclusion.hpp
+	DEFINITIONS QS_TEST
+	INCLUDES ${QS_PERF_WINDOW_FIXTURE_INCLUDES}
+	LIBRARIES ${QS_PERF_WINDOW_FIXTURE_LIBRARIES}
+	ENVIRONMENT QT_QPA_PLATFORM=offscreen
+)
+
+qs_windows_test(EXECUTABLE screencopy_hidden_release WIN32_DEFS WINDOWS_INCLUDE
+	SOURCES
+		${QS_PERF_WINDOW_FIXTURE_SOURCES}
+		${QS_WINDOWS_SRC}/capture.cpp
+		${QS_WINDOWS_SRC}/capture.hpp
+		${QS_WINDOWS_SRC}/capture_color.cpp
+		${QS_WINDOWS_SRC}/capture_device.cpp
+		${QS_WINDOWS_SRC}/capture_format.cpp
+		${QS_WINDOWS_SRC}/capture_texture.cpp
+		${QS_WINDOWS_SRC}/wayland/screencopy_view.cpp
+		${QS_WINDOWS_SRC}/wayland/screencopy_view.hpp
+		${QS_WINDOWS_SRC}/wayland/toplevel.cpp
+		${QS_WINDOWS_SRC}/wayland/toplevel.hpp
+		${QS_WINDOWS_SRC}/../core/model.cpp
+	DEFINITIONS QS_TEST
+	INCLUDES ${QS_PERF_WINDOW_FIXTURE_INCLUDES} ${CMAKE_CURRENT_BINARY_DIR}/screencopy_moc
+	LIBRARIES ${QS_PERF_WINDOW_FIXTURE_LIBRARIES} d3d11 dxgi mfplat mf mfuuid
+	ENVIRONMENT QT_QPA_PLATFORM=offscreen
+)
+file(MAKE_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/screencopy_moc)
+qt_generate_moc(${QS_WINDOWS_SRC}/capture.cpp
+	${CMAKE_CURRENT_BINARY_DIR}/screencopy_moc/capture.moc TARGET screencopy_hidden_release_test)
+qt_generate_moc(${QS_WINDOWS_SRC}/capture.hpp
+	${CMAKE_CURRENT_BINARY_DIR}/screencopy_moc/moc_capture.cpp TARGET screencopy_hidden_release_test)
+target_sources(screencopy_hidden_release_test PRIVATE
+	${CMAKE_CURRENT_BINARY_DIR}/screencopy_moc/capture.moc
+	${CMAKE_CURRENT_BINARY_DIR}/screencopy_moc/moc_capture.cpp
+)
+
+qs_windows_test(EXECUTABLE capture_idle_release WIN32_DEFS WINDOWS_INCLUDE
+	SOURCES
+		${QS_WINDOWS_SRC}/capture_device.cpp
+		${QS_WINDOWS_SRC}/capture_format.cpp
+		${QS_WINDOWS_SRC}/capture_texture.cpp
+		${QS_WINDOWS_SRC}/capture_color.cpp
+		${QS_WINDOWS_SRC}/../core/redact.cpp
+	DEFINITIONS QS_TEST
+	INCLUDES ${QS_WINDOWS_SRC} ${CMAKE_CURRENT_BINARY_DIR}/capture_idle_moc
+	LIBRARIES Qt6::Gui Qt6::Qml Qt6::Quick Qt6::Test d3d11 windowsapp ole32 dxgi user32 runtimeobject
+	ENVIRONMENT QT_QPA_PLATFORM=offscreen
+)
+file(MAKE_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/capture_idle_moc)
+set_target_properties(capture_idle_release_test PROPERTIES AUTOMOC OFF)
+qt_generate_moc(capture_idle_release_test.cpp
+	${CMAKE_CURRENT_BINARY_DIR}/capture_idle_moc/capture_idle_release_test.moc TARGET capture_idle_release_test)
+qt_generate_moc(${QS_WINDOWS_SRC}/capture.cpp
+	${CMAKE_CURRENT_BINARY_DIR}/capture_idle_moc/capture.moc TARGET capture_idle_release_test)
+qt_generate_moc(${QS_WINDOWS_SRC}/capture.hpp
+	${CMAKE_CURRENT_BINARY_DIR}/capture_idle_moc/moc_capture.cpp TARGET capture_idle_release_test)
+target_sources(capture_idle_release_test PRIVATE
+	${CMAKE_CURRENT_BINARY_DIR}/capture_idle_moc/capture_idle_release_test.moc
+	${CMAKE_CURRENT_BINARY_DIR}/capture_idle_moc/capture.moc
+	${CMAKE_CURRENT_BINARY_DIR}/capture_idle_moc/moc_capture.cpp
 )
 
 # Runtime tiers. Every registered fixture belongs to exactly one tier, and
@@ -1314,31 +1396,32 @@ set(QS_TESTS_PORTABLE
 	supervisor_protocol
 	crash_relaunch_policy crash_retention
 	tiling_layout dispatcher virtual_desktops hotkeys_routing hotkeys_routing_taskbar_filter
-	keyboard_hook keyboard_hook_taskbar_filter
+	keyboard_hook keyboard_hook_taskbar_filter input_timing input_settings input_mask
 	bt_pairing_policy mpris_status mpris_art_cache pw_audio_control
 	upower_status tiling_observability tiling_manager tiling_drag tiling_reload
 	transition_trace foreground_observer activation_policy fullscreen_app_state
 	panel_topmost panel_focus_style power_profiles brightness_route display_identity
+	window_action
 	native_desktop_recovery pw_session_worker idle_request launcher_exit input_settle
-	super_drag_wait process_image_name explorer_hang_hardening
-	network_wifi_route runtime_paths lazyloader
+	super_drag_wait process_image_name explorer_hang_hardening process_launch launch_request
+	network_wifi_route runtime_paths lazyloader app_actions dispatch_refusal hyprland_qml
 	fullscreen_ownership display_transaction clipboard_capture clipboard_writer capture_dimensions
 	erm625_native_desktop_facade network_wifi_identity capture_affinity window_stack
-	fileview_transaction desktop_embedding
+	fileview_transaction desktop_embedding elevated_helper
 )
 set(QS_TESTS_NATIVE
-	appbar_call tray_hook tray_host tray_notify keyboard_layout native_lifetime
-	notification_mirror_consent desktop_underlay capture_native daemon_handshake input_region
+	appbar_call appbar_exclusion tray_hook tray_host tray_notify keyboard_layout native_lifetime
+	notification_mirror_consent desktop_underlay capture_native daemon_handshake elevated_helper_pipe input_region
 )
 # Additional hosted selection, not a replacement runtime tier. These fixtures
 # supply their own windows/services and need neither Explorer nor D3D hardware.
 # capture_native requires DWM composition for display-affinity round trips.
 set(QS_TESTS_HOSTED_NATIVE
-	appbar_call tray_hook tray_host tray_notify keyboard_layout native_lifetime
+	appbar_call appbar_exclusion tray_hook tray_host tray_notify keyboard_layout native_lifetime
 	notification_mirror_consent desktop_underlay daemon_handshake input_region
 )
 set(QS_TESTS_DESKTOP system_surface desktop_zorder panel_hidden_reembed)
-set(QS_TESTS_GPU capture_format capture_device video_node)
+set(QS_TESTS_GPU capture_format capture_device capture_color video_node capture_idle_release screencopy_hidden_release)
 set(QS_TESTS_MACHINE mpris_app_identity)
 
 get_property(QS_REGISTERED_TESTS DIRECTORY PROPERTY TESTS)

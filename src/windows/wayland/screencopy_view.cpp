@@ -1,5 +1,6 @@
 #include "screencopy_view.hpp"
 
+#include <atomic>
 #include <memory>
 
 #include <qt_windows.h>
@@ -36,6 +37,11 @@ Q_LOGGING_CATEGORY(logScreencopy, "quickshell.windows.screencopy", QtWarningMsg)
 
 constexpr int LIVE_FPS = 30;
 
+} // namespace
+
+namespace {
+std::atomic<int> activeCaptureImports = 0;
+
 class CaptureNode: public QSGSimpleTextureNode {
 public:
 	explicit CaptureNode(QQuickWindow* window): window(window) {
@@ -46,6 +52,7 @@ public:
 	~CaptureNode() override {
 		this->imported.release();
 		if (this->texture != nullptr) this->texture->Release();
+		if (this->importCounted) activeCaptureImports.fetch_sub(1, std::memory_order_relaxed);
 	}
 
 	Q_DISABLE_COPY_MOVE(CaptureNode);
@@ -73,42 +80,44 @@ public:
 
 		if (frame != this->reader.frame()) {
 			if (!this->reader.open(device, frame)) return true;
+			this->serial = 0;
+		}
 
-			if (this->texture == nullptr || this->size != frame->size || this->format != frame->format) {
-				this->imported.release();
-				if (this->texture != nullptr) this->texture->Release();
-				this->texture = nullptr;
+		if (this->texture == nullptr || this->size != frame->size || this->format != frame->format) {
+			D3D11_TEXTURE2D_DESC desc {};
+			desc.Width = static_cast<UINT>(frame->size.width());
+			desc.Height = static_cast<UINT>(frame->size.height());
+			desc.MipLevels = 1;
+			desc.ArraySize = 1;
+			desc.Format = frame->format;
+			desc.SampleDesc.Count = 1;
+			desc.Usage = D3D11_USAGE_DEFAULT;
+			desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
 
-				D3D11_TEXTURE2D_DESC desc {};
-				desc.Width = static_cast<UINT>(frame->size.width());
-				desc.Height = static_cast<UINT>(frame->size.height());
-				desc.MipLevels = 1;
-				desc.ArraySize = 1;
-				desc.Format = frame->format;
-				desc.SampleDesc.Count = 1;
-				desc.Usage = D3D11_USAGE_DEFAULT;
-				desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-
-				auto hr = device->CreateTexture2D(&desc, nullptr, &this->texture);
-				if (FAILED(hr)) {
-					qCWarning(logScreencopy) << "CreateTexture2D on the scene graph device failed:" << Qt::hex << hr;
-					return true;
-				}
-
-				if (!this->imported.create(this->window->rhi(), this->texture, frame->size, frame->format)) {
-					qCWarning(logScreencopy) << "Importing the capture texture failed for" << Qt::hex
-					                         << static_cast<quint32>(frame->format);
-					this->texture->Release();
-					this->texture = nullptr;
-					return true;
-				}
-
-				this->size = frame->size;
-				this->format = frame->format;
-				this->setTexture(this->imported.texture());
+			ID3D11Texture2D* texture = nullptr;
+			auto hr = device->CreateTexture2D(&desc, nullptr, &texture);
+			if (FAILED(hr)) {
+				qCWarning(logScreencopy) << "CreateTexture2D on the scene graph device failed:" << Qt::hex << hr;
+				return true;
 			}
 
-			this->serial = 0;
+			if (!this->imported.create(this->window->rhi(), texture, frame->size, frame->format)) {
+				qCWarning(logScreencopy) << "Importing the capture texture failed for" << Qt::hex
+				                         << static_cast<quint32>(frame->format);
+				texture->Release();
+				return true;
+			}
+
+			if (!this->importCounted) {
+				this->importCounted = true;
+				activeCaptureImports.fetch_add(1, std::memory_order_relaxed);
+			}
+
+			if (this->texture != nullptr) this->texture->Release();
+			this->texture = texture;
+			this->size = frame->size;
+			this->format = frame->format;
+			this->setTexture(this->imported.texture());
 		}
 
 		if (serial == this->serial || this->texture == nullptr) return true;
@@ -128,6 +137,7 @@ private:
 	DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
 	quint64 serial = 0;
 	bool warnedApi = false;
+	bool importCounted = false;
 };
 
 } // namespace
@@ -194,12 +204,25 @@ void ScreencopyView::setLive(bool live) {
 	this->mLive = live;
 
 	if (this->mHandle) {
-		this->mHandle->setLive(live);
-		if (live) this->wantFrame = true;
-		this->syncSession();
+		if (this->mToneMapHdr && qobject_cast<QuickshellScreenInfo*>(this->mCaptureSource)) {
+			this->createContext();
+		} else {
+			this->mHandle->setLive(live);
+			if (live) this->wantFrame = true;
+			this->syncSession();
+		}
 	}
 
 	emit this->liveChanged();
+}
+
+void ScreencopyView::setToneMapHdr(bool enabled) {
+	if (enabled == this->mToneMapHdr) return;
+	this->mToneMapHdr = enabled;
+	if (this->completed && !this->mLive
+	    && qobject_cast<QuickshellScreenInfo*>(this->mCaptureSource))
+		this->createContext();
+	emit this->toneMapHdrChanged();
 }
 
 void ScreencopyView::createContext() {
@@ -224,6 +247,7 @@ void ScreencopyView::createContext() {
 	options.cursor = this->mPaintCursors;
 	options.live = this->mLive;
 	options.maxFps = LIVE_FPS;
+	options.toneMapHdr = this->mToneMapHdr;
 
 	this->mHandle = new CaptureHandle(target, options, this);
 
@@ -265,6 +289,31 @@ void ScreencopyView::destroyContext(bool update) {
 	if (hadContext && update) this->update();
 }
 
+void ScreencopyView::releaseHiddenCapture() {
+	if (!this->mHandle) return;
+
+	const auto hadFrame = this->mHasFrame || this->mHandle->latestFrame() != nullptr;
+	this->mHandle->releaseLatestFrame();
+	if (!hadFrame) return;
+
+	this->mHasFrame = false;
+	this->bHasContent = false;
+	if (!this->mLive) this->wantFrame = true;
+	this->update();
+}
+
+#ifdef QS_TEST
+void ScreencopyView::installHandleForTesting(qs::windows::capture::CaptureHandle* handle) {
+	this->mHandle = handle;
+	if (handle != nullptr && handle->parent() == nullptr) handle->setParent(this);
+	this->completed = true;
+}
+
+int ScreencopyView::activeRenderImportCountForTesting() {
+	return activeCaptureImports.load(std::memory_order_relaxed);
+}
+#endif
+
 void ScreencopyView::captureFrame() {
 	if (!this->mHandle) {
 		qmlWarning(this) << "Cannot capture frame, as no recording context is ready.";
@@ -281,11 +330,14 @@ void ScreencopyView::syncSession() {
 
 	auto minimized = this->toplevel != nullptr && this->toplevel->minimized();
 	auto* window = this->window();
-	auto shown = this->isVisible() && window != nullptr && window->isVisible();
+	const auto hostMinimized = window != nullptr && (window->windowStates() & Qt::WindowMinimized) != 0;
+	auto shown = this->isVisible() && window != nullptr && window->isVisible() && !hostMinimized;
 	auto active = this->completed && shown && !minimized && (this->mLive || this->wantFrame);
 
 	if (active) this->mHandle->start();
 	else this->mHandle->stop();
+
+	if (!shown || minimized) this->releaseHiddenCapture();
 
 	this->bHasContent = this->mHasFrame && !minimized;
 }
@@ -327,6 +379,7 @@ void ScreencopyView::watchWindow(QQuickWindow* window) {
 
 	if (window) {
 		QObject::connect(window, &QWindow::visibleChanged, this, &ScreencopyView::syncSession);
+		QObject::connect(window, &QWindow::windowStateChanged, this, &ScreencopyView::syncSession);
 	}
 }
 
@@ -351,14 +404,19 @@ void ScreencopyView::queueSceneUpdate() {
 }
 
 QSGNode* ScreencopyView::updatePaintNode(QSGNode* oldNode, UpdatePaintNodeData* /*unused*/) {
-	if (!this->mHandle || !this->mHasFrame) {
+	auto* window = this->window();
+	const auto hostMinimized = window != nullptr && (window->windowStates() & Qt::WindowMinimized) != 0;
+	const auto shown = this->isVisible() && window != nullptr && window->isVisible() && !hostMinimized;
+	const auto minimized = this->toplevel != nullptr && this->toplevel->minimized();
+
+	if (!this->mHandle || !this->mHasFrame || !shown || minimized) {
 		delete oldNode;
 		this->queueSceneUpdate();
 		return nullptr;
 	}
 
 	auto* node = static_cast<CaptureNode*>(oldNode); // NOLINT
-	if (!node) node = new CaptureNode(this->window());
+	if (!node) node = new CaptureNode(window);
 
 	quint64 serial = 0;
 	auto frame = this->mHandle->latestFrame(&serial);

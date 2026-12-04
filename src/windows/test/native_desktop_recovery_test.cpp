@@ -5,7 +5,6 @@
 #include <qcoreapplication.h>
 #include <qelapsedtimer.h>
 #include <qtest.h>
-#include <qthread.h>
 
 #include "desktop_recovery.hpp"
 #include "erm625_desktop_fakes.hpp"
@@ -19,33 +18,6 @@ namespace qs::windows {
 DWORD testBuild = 26100;
 DWORD windowsBuild() { return testBuild; }
 } // namespace qs::windows
-
-namespace {
-
-// QTest's QTRY_* re-polls a satisfied predicate in ~60 ms quanta. These waits
-// poll at 1 ms instead; each keeps its original timeout budget and the
-// QCOMPARE/verify immediately after keeps the assertion identical.
-bool waitUntil(const std::function<bool()>& predicate, int timeoutMs) {
-	QElapsedTimer elapsed;
-	elapsed.start();
-	for (;;) {
-		if (predicate()) return true;
-		if (elapsed.elapsed() >= timeoutMs) return predicate();
-		QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
-		QThread::msleep(1);
-	}
-}
-
-// The production recovery window is 30 s with a 250 ms first retry. Anchoring
-// the injected age 40 ms before the deadline leaves every retry a real
-// timer-driven attempt, just scheduled 40 ms out instead of 250+ ms.
-constexpr qint64 RECOVERY_TEST_AGE = 30000 - 40;
-
-void fastRecovery() {
-	setNativeDesktopRecoveryAgeForTest([] { return RECOVERY_TEST_AGE; });
-}
-
-} // namespace
 
 class NativeDesktopRecoveryTest: public QObject {
 	Q_OBJECT;

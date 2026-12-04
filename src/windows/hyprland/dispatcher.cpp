@@ -2,8 +2,8 @@
 #include <limits>
 #include <optional>
 #include <string>
+#include <utility>
 
-#include <qdir.h>
 #include <qhash.h>
 #include <qlist.h>
 #include <qlogging.h>
@@ -18,6 +18,7 @@
 
 #include "../keyboard_hook.hpp"
 #include "../hotkeys.hpp"
+#include "../process_launch.hpp"
 #include "../redact.hpp"
 #include "../tiling.hpp"
 #include "../util.hpp"
@@ -25,13 +26,12 @@
 #include "../window_manager.hpp"
 #include "../window_tracker.hpp"
 #include "connection.hpp"
+#include "dispatch_refusals.hpp"
 #include "hyprland_toplevel.hpp"
 #include "monitor.hpp"
 #include "monitor_focus.hpp"
 #include "pin_support.hpp"
 #include "workspace.hpp"
-
-#include <shellapi.h>
 
 using namespace qs::windows;
 
@@ -98,77 +98,133 @@ WORD arrowKey(const QString& direction) {
 	return 0;
 }
 
-void launchCommandLine(const QString& line) {
-	auto commandLine = line.toStdWString();
-	auto home = QDir::toNativeSeparators(QDir::homePath()).toStdWString();
-
-	STARTUPINFOW startup {};
-	startup.cb = sizeof(startup);
-	PROCESS_INFORMATION process {};
-
-	auto ok = CreateProcessW(
-	    nullptr,
-	    commandLine.data(),
-	    nullptr,
-	    nullptr,
-	    FALSE,
-	    CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | CREATE_UNICODE_ENVIRONMENT,
-	    nullptr,
-	    home.c_str(),
-	    &startup,
-	    &process
-	);
-
-	if (ok) {
-		CloseHandle(process.hProcess);
-		CloseHandle(process.hThread);
-		return;
-	}
-
-	QString file;
-	QString params;
-
-	if (line.startsWith('"')) {
-		auto end = line.indexOf('"', 1);
-		file = line.mid(1, end - 1);
-		if (end != -1) params = line.mid(end + 1).trimmed();
-	} else {
-		auto space = line.indexOf(' ');
-		file = space == -1 ? line : line.left(space);
-		if (space != -1) params = line.mid(space + 1).trimmed();
-	}
-
-	auto wfile = file.toStdWString();
-	auto wparams = params.toStdWString();
-
-	auto result = ShellExecuteW(
-	    nullptr,
-	    L"open",
-	    wfile.c_str(),
-	    params.isEmpty() ? nullptr : wparams.c_str(),
-	    home.c_str(),
-	    SW_SHOWNORMAL
-	);
-
-	if (reinterpret_cast<INT_PTR>(result) <= 32) {
+qs::windows::process::LaunchResult launchCommandLine(
+    const QString& line,
+    const qs::windows::LaunchDeadline& deadline
+) {
+	const auto result = qs::windows::process::launchCommandWithin(line, {}, nullptr, deadline);
+	if (!result.started() && result.status != qs::windows::process::LaunchStatus::Cancelled
+	    && result.status != qs::windows::process::LaunchStatus::ElevationRequired)
+	{
 		qCWarning(logDispatch) << "exec failed for" << qs::windows::logId(line) << "error"
-		                       << reinterpret_cast<INT_PTR>(result);
+		                       << result.error;
 	}
+	return result;
 }
 
-void moveWindowTo(TrackedWindow* window, qsizetype index, bool follow) {
-	if (!window->moveToDesktop(index)) return;
+bool isNullDesktopGuid(const GUID& id) { return IsEqualGUID(id, GUID {}) != FALSE; }
 
-	auto* behavior = WorkspaceBehavior::instance();
-	if (!follow) {
-		behavior->expectFocus(VirtualDesktops::instance()->currentIndex());
+GUID desktopIdAt(const VirtualDesktops* desktops, qsizetype index) {
+	if (desktops == nullptr || index < 0 || index >= desktops->desktops().size()) return GUID {};
+	return desktops->desktops()[index].id;
+}
+
+void followMovedWindow(
+    const QPointer<VirtualDesktops>& guardedDesktops,
+    const QPointer<TrackedWindow>& guardedWindow,
+    qsizetype fallbackIndex,
+    bool follow,
+    quint64 moveSequence,
+    quint64 workspaceIntent,
+    qsizetype originIndex,
+    GUID originDesktopId,
+    GUID targetDesktopId,
+    ActivationSource activationSource
+) {
+	auto windowStillValid = [guardedWindow, moveSequence] {
+		return guardedWindow && guardedWindow->isTrackedAndOwned()
+		    && guardedWindow->latestMoveSequence() == moveSequence;
+	};
+	if (workspaceIntent == 0 || !guardedDesktops
+	    || guardedDesktops->workspaceIntentOrder() != workspaceIntent || !windowStillValid())
+	{
 		return;
 	}
 
-	behavior->prepareWarp(index, true);
-	if (!VirtualDesktops::instance()->switchTo(index)) return;
-	behavior->expectFocus(index);
-	window->activate();
+	auto* behavior = WorkspaceBehavior::instance();
+	const auto originStillActive = [&] {
+		const auto currentIndex = guardedDesktops->currentIndex();
+		if (currentIndex < 0 || currentIndex >= guardedDesktops->count()) return false;
+		const auto checkIndex = isNullDesktopGuid(originDesktopId) ? originIndex : currentIndex;
+		return guardedDesktops->isDesktopCurrentlyActive(checkIndex, originDesktopId);
+	};
+	if (!follow) {
+		if (!originStillActive()) return;
+		behavior->expectFocus(guardedDesktops->currentIndex(), activationSource);
+		return;
+	}
+
+	if (!originStillActive()) return;
+
+	qsizetype targetIndex = fallbackIndex;
+	if (!isNullDesktopGuid(targetDesktopId)) {
+		targetIndex = guardedDesktops->indexOf(targetDesktopId);
+		if (targetIndex < 0) return;
+	} else if (targetIndex < 0 || targetIndex >= guardedDesktops->count()) {
+		return;
+	}
+
+	(void)guardedDesktops->switchTo(
+	    targetIndex,
+	    windowStillValid,
+	    [guardedDesktops,
+	     windowStillValid,
+	     guardedWindow,
+	     targetDesktopId,
+	     activationSource](qsizetype observedIndex) {
+		    if (!windowStillValid() || !guardedDesktops) return;
+		    if (!guardedDesktops->isDesktopCurrentlyActive(observedIndex, targetDesktopId)) return;
+		    auto* workspaceBehavior = WorkspaceBehavior::instance();
+		    workspaceBehavior->prepareWarp(observedIndex, true);
+		    workspaceBehavior->expectFocus(observedIndex, activationSource);
+		    guardedWindow->activateOnCurrentDesktop(activationSource);
+	    },
+	    workspaceIntent,
+	    !isNullDesktopGuid(targetDesktopId) ? std::optional<GUID>(targetDesktopId) : std::nullopt,
+	    !isNullDesktopGuid(originDesktopId) ? std::optional<GUID>(originDesktopId) : std::nullopt
+	);
+}
+
+void moveWindowTo(
+    VirtualDesktops* desktops,
+    TrackedWindow* window,
+    qsizetype index,
+    bool follow,
+    quint64 existingMoveSequence,
+    quint64 workspaceIntent,
+    qsizetype originIndex,
+    GUID originDesktopId,
+    ActivationSource activationSource,
+    std::optional<GUID> requestedTargetId = std::nullopt
+) {
+	QPointer<VirtualDesktops> guardedDesktops(desktops);
+	QPointer<TrackedWindow> guardedWindow(window);
+	(void)window->moveToDesktop(
+	    index,
+	    existingMoveSequence,
+	    [guardedDesktops,
+	     guardedWindow,
+	     index,
+	     follow,
+	     workspaceIntent,
+	     originIndex,
+	     originDesktopId,
+	     activationSource](quint64 moveSequence, GUID targetDesktopId) {
+		    followMovedWindow(
+		        guardedDesktops,
+		        guardedWindow,
+		        index,
+		        follow,
+		        moveSequence,
+		        workspaceIntent,
+		        originIndex,
+		        originDesktopId,
+		        targetDesktopId,
+		        activationSource
+		    );
+	    },
+	    requestedTargetId
+	);
 }
 
 } // namespace
@@ -532,7 +588,10 @@ TrackedWindow* Dispatcher::resolveWindow(const QString& arg) const {
 
 void Dispatcher::focusWorkspace(const QString& arg) {
 	auto* desktops = this->ipc->desktops();
+	QPointer<VirtualDesktops> guardedDesktops(desktops);
+	const auto entryIntent = desktops->workspaceIntentOrder();
 	desktops->retryAccessor();
+	if (!guardedDesktops || guardedDesktops->workspaceIntentOrder() != entryIntent) return;
 	if (qEnvironmentVariable("CAELESTIA_WINDOWS_HYPR") != "1"
 	    || qEnvironmentVariable("CAELESTIA_WINDOWS_HYPR_DISPATCH") != "1"
 	    || !desktops->supports(DesktopOperation::Switch)) {
@@ -564,12 +623,20 @@ void Dispatcher::focusWorkspace(const QString& arg) {
 
 	auto* behavior = WorkspaceBehavior::instance();
 
-	if (index == desktops->currentIndex()) {
+	const auto initialTargetId = desktopIdAt(desktops, index);
+	if (desktops->isDesktopCurrentlyActive(index, initialTargetId)) {
 		auto previous = behavior->previousDesktop();
 		if (!behavior->backAndForth() || target.kind == WorkspaceTarget::Kind::Relative || previous < 0
 		    || previous == index)
 		{
-			desktops->switchTo(index);
+			const auto focusIntent = desktops->beginWorkspaceIntent();
+			desktops->switchTo(
+			    index,
+			    {},
+			    {},
+			    focusIntent,
+			    !isNullDesktopGuid(initialTargetId) ? std::optional<GUID>(initialTargetId) : std::nullopt
+			);
 			behavior->warpToActive();
 			return;
 		}
@@ -583,45 +650,90 @@ void Dispatcher::focusWorkspace(const QString& arg) {
 			return;
 		}
 
-		desktops->ensureCount(index + 1, [desktops, index](bool ok) {
-			if (!ok) return;
+		const auto focusIntent = desktops->beginWorkspaceIntent();
+		desktops->ensureCount(index + 1, [desktops = QPointer(desktops), index, focusIntent](bool ok) {
+			if (!ok || !desktops || desktops->workspaceIntentOrder() != focusIntent) return;
 			WorkspaceBehavior::instance()->prepareWarp(index);
 			WorkspaceBehavior::instance()->expectFocus(index);
-			desktops->switchTo(index);
+			desktops->switchTo(index, {}, {}, focusIntent);
 		});
 
 		return;
 	}
 
+	const auto targetId = desktopIdAt(desktops, index);
+	const auto focusIntent = desktops->beginWorkspaceIntent();
 	behavior->prepareWarp(index);
 	behavior->expectFocus(index);
-	desktops->switchTo(index);
+	desktops->switchTo(
+	    index,
+	    {},
+	    {},
+	    focusIntent,
+	    !isNullDesktopGuid(targetId) ? std::optional<GUID>(targetId) : std::nullopt
+	);
 }
 
 void Dispatcher::moveToWorkspace(TrackedWindow* window, const QString& arg, bool follow) {
 	auto* desktops = this->ipc->desktops();
+	auto* tracker = this->actionTracker();
+	QPointer<VirtualDesktops> guardedDesktops(desktops);
+	QPointer<WindowTracker> guardedTracker(tracker);
+	QPointer<TrackedWindow> guardedWindow(window);
+	const auto actionOrder = window != nullptr ? window->actionOrderState() : nullptr;
+	const auto moveSequence = window != nullptr
+	    ? window->beginMoveRequest()
+	    : (tracker != nullptr ? tracker->nextActionSequence() : 0);
+	const auto entryIntent = desktops->workspaceIntentOrder();
+	auto originIndex = desktops->currentIndex();
+	auto originDesktopId = desktopIdAt(desktops, originIndex);
+	const auto activationSource = qs::windows::activationSourceForCurrentState();
+	auto windowSuperseded = [&] {
+		return actionOrder != nullptr
+		    && (actionOrder->latestMoveSequence != moveSequence
+		        || actionOrder->lastActionErrorSequence >= moveSequence);
+	};
+	auto refuseImmediate = [this, guardedDesktops, moveSequence, actionOrder](
+	                           TrackedWindow* target, const QString& code
+	                       ) {
+		this->refuseImmediateMove(
+		    target,
+		    code,
+		    [guardedDesktops, code] {
+			    if (guardedDesktops) guardedDesktops->refuseCommand(QStringLiteral("move"), code);
+		    },
+		    moveSequence,
+		    actionOrder
+		);
+	};
 	desktops->retryAccessor();
+	if (!guardedDesktops || windowSuperseded()) return;
+	if (originIndex < 0 && guardedDesktops->workspaceIntentOrder() == entryIntent) {
+		originIndex = guardedDesktops->currentIndex();
+		originDesktopId = desktopIdAt(guardedDesktops.data(), originIndex);
+	}
 	if (qEnvironmentVariable("CAELESTIA_WINDOWS_HYPR") != "1"
 	    || qEnvironmentVariable("CAELESTIA_WINDOWS_HYPR_DISPATCH") != "1"
-	    || !desktops->supports(DesktopOperation::Move)) {
-		desktops->refuseCommand(QStringLiteral("move"),
-		    desktops->availability() == DesktopAvailability::Available
-		        ? QStringLiteral("operation-unsupported")
-		        : desktopAvailabilityReason(desktops->availability()));
+	    || !guardedDesktops->supports(DesktopOperation::Move))
+	{
+		const auto code = guardedDesktops->availability() == DesktopAvailability::Available
+		    ? QStringLiteral("operation-unsupported")
+		    : desktopAvailabilityReason(guardedDesktops->availability());
+		refuseImmediate(guardedWindow.data(), code);
 		this->unsupported(
 		    "movetoworkspace " + arg.trimmed() + " (dispatch disabled or native control unavailable)"
 		);
 		return;
 	}
 
-	if (window == nullptr) {
-		desktops->refuseCommand(QStringLiteral("move"), QStringLiteral("invalid-window"));
+	if (!guardedWindow || !guardedWindow->isTrackedAndOwned()) {
+		refuseImmediate(guardedWindow.data(), QStringLiteral("invalid-window"));
 		return;
 	}
 
 	auto target = parseWorkspaceTarget(arg);
 	if (target.kind == WorkspaceTarget::Kind::Special) {
-		desktops->refuseCommand(QStringLiteral("move"), QStringLiteral("operation-unsupported"));
+		refuseImmediate(guardedWindow.data(), QStringLiteral("operation-unsupported"));
 		this->unsupported("movetoworkspace " + arg.trimmed() + " (Windows has no special workspaces)");
 		return;
 	}
@@ -630,27 +742,101 @@ void Dispatcher::moveToWorkspace(TrackedWindow* window, const QString& arg, bool
 	auto index = this->resolveWorkspace(target, create);
 
 	if (index < 0) {
-		desktops->refuseCommand(QStringLiteral("move"), QStringLiteral("invalid-target"));
+		refuseImmediate(guardedWindow.data(), QStringLiteral("invalid-target"));
 		if (target.kind != WorkspaceTarget::Kind::Previous) {
 			this->unsupported("movetoworkspace " + arg.trimmed());
 		}
 		return;
 	}
 
-	if (index >= desktops->count()) {
+	if (index >= guardedDesktops->count()) {
 		if (!create) {
-			desktops->refuseCommand(QStringLiteral("move"), QStringLiteral("invalid-target"));
+			refuseImmediate(guardedWindow.data(), QStringLiteral("invalid-target"));
 			return;
 		}
 
-		desktops->ensureCount(index + 1, [window = QPointer(window), index, follow](bool ok) {
-			if (ok && window) moveWindowTo(window, index, follow);
-		});
+		const auto workspaceIntent = guardedDesktops->workspaceIntentOrder() == entryIntent
+		    ? guardedDesktops->beginWorkspaceIntent()
+		    : quint64(0);
+		guardedDesktops->ensureCountWithReason(
+		    index + 1,
+		    [tracker = guardedTracker,
+		     desktops = guardedDesktops,
+		     window = guardedWindow,
+		     actionOrder,
+		     moveSequence,
+		     workspaceIntent,
+		     originIndex,
+		     originDesktopId,
+		     activationSource,
+		     index,
+		     follow](bool ok, const QString& reason) {
+			    if (actionOrder
+			        && (actionOrder->latestMoveSequence != moveSequence
+			            || actionOrder->lastActionErrorSequence >= moveSequence))
+			    {
+				    return;
+			    }
+			    if (ok && window && window->isTrackedAndOwned()) {
+				    const auto effectiveIntent =
+				        (workspaceIntent != 0 && desktops
+				         && desktops->workspaceIntentOrder() == workspaceIntent)
+				            ? workspaceIntent
+				            : quint64(0);
+				    moveWindowTo(
+				        desktops.data(),
+				        window,
+				        index,
+				        follow,
+				        moveSequence,
+				        effectiveIntent,
+				        originIndex,
+				        originDesktopId,
+				        activationSource
+				    );
+				    return;
+			    }
+			    if (!ok) {
+				    Dispatcher::refuseDeferredMove(
+				        tracker.data(), moveSequence, actionOrder, reason, {}
+				    );
+				    return;
+			    }
+			    Dispatcher::refuseDeferredMove(
+			        tracker.data(),
+			        moveSequence,
+			        actionOrder,
+			        QStringLiteral("invalid-window"),
+			        [desktops] {
+				        if (desktops) {
+					        desktops->refuseCommand(
+					            QStringLiteral("move"), QStringLiteral("invalid-window")
+					        );
+				        }
+			        }
+			    );
+		    }
+		);
 
 		return;
 	}
 
-	moveWindowTo(window, index, follow);
+	const auto requestedTargetId = desktopIdAt(guardedDesktops.data(), index);
+	const auto workspaceIntent = guardedDesktops->workspaceIntentOrder() == entryIntent
+	    ? guardedDesktops->beginWorkspaceIntent()
+	    : quint64(0);
+	moveWindowTo(
+	    guardedDesktops.data(),
+	    guardedWindow.data(),
+	    index,
+	    follow,
+	    moveSequence,
+	    workspaceIntent,
+	    originIndex,
+	    originDesktopId,
+	    activationSource,
+	    !isNullDesktopGuid(requestedTargetId) ? std::optional<GUID>(requestedTargetId) : std::nullopt
+	);
 }
 
 void Dispatcher::fullscreen(TrackedWindow* window, int mode) {
@@ -668,25 +854,6 @@ void Dispatcher::fullscreen(TrackedWindow* window, int mode) {
 	}
 
 	window->setMaximized(!window->maximized());
-}
-
-void Dispatcher::pin(TrackedWindow* window, PinRequest request) {
-	if (window == nullptr) return;
-
-	auto* desktops = this->ipc->desktops();
-	auto result = dispatchPin(*desktops, window->hwnd(), request);
-	if (result == PinDispatchResult::Unsupported) {
-		this->unsupported("pin (needs VirtualDesktopAccessor.dll with pin exports)");
-		return;
-	}
-
-	if (result == PinDispatchResult::Failed) {
-		this->unsupported("pin (VirtualDesktopAccessor call failed)");
-		return;
-	}
-
-	// Pinned is now read from the accessor, so refresh the window's ipc object.
-	if (auto* toplevel = this->ipc->toplevelForWindow(window)) toplevel->markIpcObjectDirty();
 }
 
 void Dispatcher::focusMonitor(const QString& arg) {
@@ -884,17 +1051,6 @@ void Dispatcher::swapWindow(const QString& direction) {
 	tiling->swapDirection(*edge);
 }
 
-void Dispatcher::toggleFloating(TrackedWindow* window, const QString& action) {
-	auto* tiling = TilingManager::active();
-	if (tiling == nullptr) {
-		this->unsupported("togglefloating (without tiling)");
-		return;
-	}
-
-	if (window == nullptr) return;
-	tiling->setFloating(window, action == "float", action == "toggle");
-}
-
 void Dispatcher::toggleSplit() {
 	auto* tiling = TilingManager::active();
 	if (tiling == nullptr) {
@@ -1041,20 +1197,16 @@ void Dispatcher::exec(const QString& command) {
 		line.replace("%focused_window%", QString::number(active == nullptr ? 0 : active->pid()));
 	}
 
-	qs::windows::runLauncher([line]() { launchCommandLine(line); });
+	qs::windows::submitLaunchRequest(
+	    qs::windows::launchRequestKey(QStringLiteral("command"), line),
+	    [line](const qs::windows::LaunchDeadline& deadline) { return launchCommandLine(line, deadline); }
+	);
 }
 
 void Dispatcher::unknown(const QString& what) {
 	if (this->warned.contains(what)) return;
 	this->warned.insert(what);
 	qCWarning(logDispatch) << "Unknown dispatcher" << what << "(further uses are not logged)";
-}
-
-void Dispatcher::unsupported(const QString& what) {
-	if (this->warned.contains(what)) return;
-	this->warned.insert(what);
-	qCInfo(logDispatch) << "Dispatcher" << what
-	                    << "has no Windows equivalent; ignored (further uses are not logged)";
 }
 
 } // namespace qs::hyprland::ipc

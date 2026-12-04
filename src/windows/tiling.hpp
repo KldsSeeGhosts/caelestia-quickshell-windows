@@ -23,8 +23,10 @@
 #include <qtmetamacros.h>
 #include <qtypes.h>
 
+#include "move_size_operation.hpp"
 #include "tiling_layout.hpp"
 #include "tiling_persistence.hpp"
+#include "tiling_result.hpp"
 #include "tiling_scope.hpp"
 
 namespace qs::windows {
@@ -143,6 +145,7 @@ public:
 	bool focusMaster(TrackedWindow* window);
 	bool resizeTiled(TrackedWindow* window, qint32 dx, qint32 dy);
 	bool setFloating(TrackedWindow* window, bool floating, bool toggle);
+	FloatingChangeResult setFloatingDetailed(TrackedWindow* window, bool floating, bool toggle);
 
 	bool scrollColumns(TrackedWindow* window, qint32 delta);
 	bool scrollView(TrackedWindow* window, qint32 pixels);
@@ -232,6 +235,8 @@ private:
 		Layout* layout = nullptr;
 		Override override = Override::None;
 		bool elevated = false;
+		bool helperEligible = false;
+		[[nodiscard]] bool elevationBlocked() const { return elevated && !helperEligible; }
 		bool autoFloat = false;
 		bool waitingForConsoleFocus = false;
 		// A live Windows Terminal surface (CASCADIA_HOSTING_WINDOW_CLASS) can
@@ -300,6 +305,10 @@ private:
 		bool restoring = false;
 		qint64 restoreUntil = 0;
 		QPointer<QScreen> restoreScreen;
+		// A user-committed cross-monitor assignment whose first placement has
+		// not finished. Tracker updates can still describe the pre-move rectangle;
+		// while this names the layout's screen they cannot move the window back.
+		QPointer<QScreen> committedScreen;
 	};
 
 	// What releasing a dragged tiled window would do. The preview and the
@@ -330,8 +339,8 @@ private:
 		}
 	};
 
-	// A move-size loop is classified at its first location change: a resize
-	// changed the size of a window that was not maximized when it started.
+	// Native loops start Unknown and are classified from cursor and edge
+	// evidence; Super drags start with the operation their controller used.
 	enum class DragKind : quint8 { Unknown, Move, Resize };
 
 	struct Drag {
@@ -340,6 +349,7 @@ private:
 		QRect frame;
 		QPoint cursor;
 		QSize threshold;
+		qreal startDpi = 1.0;
 		// The cursor moved past the system drag threshold; the plan is shown.
 		bool active = false;
 		// A plan was shown at some point. Only a drag that never showed one
@@ -431,9 +441,14 @@ private:
 
 	void onActiveWindowChanged();
 	void onRectChanged(TrackedWindow* window);
-	void onMoveSizeStarted(TrackedWindow* window, bool super = false);
+	void onMoveSizeStarted(
+	    TrackedWindow* window, MoveSizeOperation operation = MoveSizeOperation::Inferred
+	);
 	void onMoveSizeEnded(TrackedWindow* window);
 	void onDragMoved(TrackedWindow* window);
+	[[nodiscard]] static DragKind classifyNativeDrag(
+	    const Drag& drag, const QRect& frame, const QPoint& cursor, qreal currentDpi
+	);
 	void onScreensChanged();
 	void verify();
 	void onDeadline();
@@ -460,6 +475,7 @@ private:
 	void swapWindows(Managed& a, Managed& b);
 	void moveToLayout(Managed& m, Layout* layout, TrackedWindow* target,
 	                  std::optional<Edge> side = std::nullopt);
+	void updateCommittedScreen(Managed& m, Layout* layout, const Layout* from);
 
 	WindowTracker* tracker = nullptr;
 	VirtualDesktops* desktops = nullptr;

@@ -6,8 +6,10 @@
 
 #include "../../core/model.hpp"
 #include "../../core/qmlscreen.hpp"
+#include "../tiling.hpp"
 #include "../virtual_desktops.hpp"
 #include "../window_stack.hpp"
+#include "../window_tracker.hpp"
 #include "connection.hpp"
 #include "monitor.hpp"
 #include "pin_support.hpp"
@@ -48,6 +50,25 @@ HyprlandIpcQml::HyprlandIpcQml(): pinSupport(HyprlandIpc::instance()->desktops()
 	    &PinSupport::desktopControlSupportedChanged,
 	    this,
 	    &HyprlandIpcQml::desktopControlSupportedChanged
+	);
+	auto* tracker = qs::windows::WindowTracker::instance();
+	QObject::connect(
+	    tracker,
+	    &qs::windows::WindowTracker::tilingActiveChanged,
+	    this,
+	    &HyprlandIpcQml::tilingActiveChanged
+	);
+	QObject::connect(
+	    tracker,
+	    &qs::windows::WindowTracker::lastActionErrorChanged,
+	    this,
+	    &HyprlandIpcQml::lastActionErrorChanged
+	);
+	QObject::connect(
+	    tracker,
+	    &qs::windows::WindowTracker::windowActionRefused,
+	    this,
+	    &HyprlandIpcQml::actionRefused
 	);
 }
 
@@ -107,6 +128,14 @@ ObjectModel<HyprlandWorkspace>* HyprlandIpcQml::workspaces() {
 
 ObjectModel<HyprlandToplevel>* HyprlandIpcQml::toplevels() {
 	return HyprlandIpc::instance()->toplevels();
+}
+
+bool HyprlandIpcQml::tilingActive() const {
+	return qs::windows::TilingManager::active() != nullptr;
+}
+
+QString HyprlandIpcQml::lastActionError() const {
+	return qs::windows::WindowTracker::instance()->lastActionError();
 }
 
 } // namespace qs::hyprland::ipc

@@ -1,4 +1,5 @@
 #include "capture.hpp"
+#include "capture_color.hpp"
 #include "capture_device.hpp"
 #include "capture_dimensions.hpp"
 #include "capture_format.hpp"
@@ -25,6 +26,8 @@
 #include <qmetaobject.h>
 #include <qobject.h>
 #include <qthread.h>
+#include <qtimer.h>
+#include <qtenvironmentvariables.h>
 
 #include <winrt/base.h>
 #include <winrt/Windows.Foundation.Metadata.h>
@@ -53,6 +56,9 @@ namespace {
 Q_LOGGING_CATEGORY(logCapture, "quickshell.windows.capture", QtWarningMsg);
 
 constexpr int POOL_BUFFERS = 2;
+constexpr int HDR_STILL_POOL_BUFFERS = 1;
+constexpr auto HDR_STILL_TIMEOUT = std::chrono::milliseconds(750);
+constexpr auto HDR_FALLBACK_TIMEOUT = std::chrono::milliseconds(1250);
 
 constexpr UINT64 KEY_PRODUCER = 0;
 constexpr UINT64 KEY_CONSUMER = 1;
@@ -131,7 +137,14 @@ class CaptureWorker: public QObject {
 	Q_OBJECT;
 
 public:
-	CaptureWorker() = default;
+	explicit CaptureWorker(const CaptureDevice::Source& deviceSource = {})
+	    : idleReleaseTimer(new QTimer(this))
+	    , mDevice(deviceSource) {
+		this->idleReleaseTimer->setSingleShot(true);
+		QObject::connect(this->idleReleaseTimer, &QTimer::timeout, this, [this] {
+			if (this->activeSessions == 0 && this->activeMonitorGrabs == 0) this->mDevice.release();
+		});
+	}
 	~CaptureWorker() override = default;
 	Q_DISABLE_COPY_MOVE(CaptureWorker);
 
@@ -163,12 +176,27 @@ public:
 	void registerSession(CaptureSession* session) { this->sessions.append(session); }
 	void unregisterSession(CaptureSession* session) { this->sessions.removeOne(session); }
 
+	void noteSessionStarted();
+	void noteSessionStopped();
+	void noteMonitorGrabStarted();
+	void noteMonitorGrabFinished();
+	void scheduleIdleRelease();
+	[[nodiscard]] int idleReleaseDelayMs() const;
+
+#ifdef QS_TEST
+	void setIdleReleaseDelayMsForTesting(int ms);
+	[[nodiscard]] bool idleReleaseTimerActiveForTesting() const { return this->idleReleaseTimer->isActive(); }
+#endif
+
 public slots:
 	void start();
 	void shutdown();
 
 private:
 	bool mReady = false;
+	QTimer* idleReleaseTimer = nullptr;
+	int activeSessions = 0;
+	int activeMonitorGrabs = 0;
 	bool apartment = false;
 	bool borderless = false;
 	bool hasBorderProperty = false;
@@ -177,6 +205,56 @@ private:
 	CaptureDevice mDevice;
 	QList<CaptureSession*> sessions;
 };
+
+namespace {
+#ifdef QS_TEST
+int& idleReleaseDelayOverride() {
+	static int value = -1;
+	return value;
+}
+#endif
+} // namespace
+
+int CaptureWorker::idleReleaseDelayMs() const {
+#ifdef QS_TEST
+	if (idleReleaseDelayOverride() >= 0) return idleReleaseDelayOverride();
+#endif
+	if (qEnvironmentVariableIsSet("QS_CAPTURE_IDLE_RELEASE_MS")) {
+		return qEnvironmentVariableIntValue("QS_CAPTURE_IDLE_RELEASE_MS");
+	}
+	return 20000;
+}
+
+#ifdef QS_TEST
+void CaptureWorker::setIdleReleaseDelayMsForTesting(int ms) { idleReleaseDelayOverride() = ms; }
+#endif
+
+void CaptureWorker::scheduleIdleRelease() {
+	if (this->activeSessions != 0 || this->activeMonitorGrabs != 0) return;
+	const auto delay = this->idleReleaseDelayMs();
+	if (delay < 0 || !this->mDevice.present()) return;
+	this->idleReleaseTimer->start(delay);
+}
+
+void CaptureWorker::noteSessionStarted() {
+	++this->activeSessions;
+	this->idleReleaseTimer->stop();
+}
+
+void CaptureWorker::noteSessionStopped() {
+	if (this->activeSessions > 0) --this->activeSessions;
+	this->scheduleIdleRelease();
+}
+
+void CaptureWorker::noteMonitorGrabStarted() {
+	++this->activeMonitorGrabs;
+	this->idleReleaseTimer->stop();
+}
+
+void CaptureWorker::noteMonitorGrabFinished() {
+	if (this->activeMonitorGrabs > 0) --this->activeMonitorGrabs;
+	this->scheduleIdleRelease();
+}
 
 bool CaptureWorker::prepareDevice() {
 	if (auto reason = this->mDevice.removedReason(); reason != S_OK) {
@@ -250,6 +328,7 @@ void CaptureWorker::start() {
 	qCInfo(logCapture) << "Capture worker ready; MinUpdateInterval" << this->hasMinUpdateInterval
 	                   << "cursor" << this->hasCursorProperty;
 	this->mReady = true;
+	this->scheduleIdleRelease();
 }
 
 GraphicsCaptureItem CaptureWorker::createItem(const CaptureTarget& target) {
@@ -304,6 +383,13 @@ bool CaptureWorker::configure(const GraphicsCaptureSession& session, const Captu
 
 QImage CaptureWorker::grabMonitor(HMONITOR monitor, int timeoutMs) {
 	if (!this->mReady || timeoutMs <= 0) return {};
+
+	struct GrabActivity {
+		CaptureWorker& worker;
+		explicit GrabActivity(CaptureWorker& worker): worker(worker) { this->worker.noteMonitorGrabStarted(); }
+		~GrabActivity() { this->worker.noteMonitorGrabFinished(); }
+	} activity(*this);
+
 	if (!this->prepareDevice()) return {};
 
 	struct Grab {
@@ -463,6 +549,7 @@ struct SessionCore {
 	CaptureSession* session = nullptr;
 
 	bool running = false;
+	bool countsAsActive = false;
 	bool throttleFallback = false;
 	bool hasLastTime = false;
 	TimeSpan lastTime {};
@@ -477,6 +564,8 @@ struct SessionCore {
 	Direct3D11CaptureFramePool pool {nullptr};
 	GraphicsCaptureSession captureSession {nullptr};
 	const FrameFormat* format = &SDR_FRAME_FORMAT;
+	std::unique_ptr<HdrStillConverter> hdrConverter;
+	quint64 attempt = 0;
 	winrt::event_token frameToken {};
 	winrt::event_token closedToken {};
 	SizeInt32 poolSize {};
@@ -526,24 +615,33 @@ public:
 	}
 
 private:
+	void startAttempt(bool allowHdr);
+	void failAttempt(HRESULT error, bool trySdr);
 	static void onFrameArrived(
 	    const std::shared_ptr<SessionCore>& core,
-	    const Direct3D11CaptureFramePool& sender
+	    const Direct3D11CaptureFramePool& sender,
+	    quint64 attempt
 	);
-	static void onClosed(const std::shared_ptr<SessionCore>& core);
+	static void onClosed(const std::shared_ptr<SessionCore>& core, quint64 attempt);
 	static void notifyStopped(SessionCore& core, bool error);
 
 	std::shared_ptr<SessionCore> core;
 	bool registered = false;
 };
 
-void CaptureSession::start() {
+void CaptureSession::start() { this->startAttempt(true); }
+
+void CaptureSession::startAttempt(bool allowHdr) {
 	auto& c = *this->core;
 	auto* worker = CaptureThread::instance()->worker();
 
+	CaptureOptions options;
+	quint64 attempt;
 	{
 		std::lock_guard lock(c.mutex);
-		if (c.running) return;
+		if (c.running || c.pool) return;
+		options = c.options;
+		attempt = ++c.attempt;
 	}
 
 	if (!this->registered) {
@@ -557,6 +655,16 @@ void CaptureSession::start() {
 		return;
 	}
 
+	struct SessionActivity {
+		CaptureWorker& worker;
+		bool owned = true;
+		explicit SessionActivity(CaptureWorker& worker): worker(worker) { this->worker.noteSessionStarted(); }
+		~SessionActivity() {
+			if (this->owned) this->worker.noteSessionStopped();
+		}
+		void release() { this->owned = false; }
+	} activity(*worker);
+
 	// After a GPU removal the worker has no device; this request creates the new
 	// device, frame pool and session once.
 	if (!worker->prepareDevice()) {
@@ -564,41 +672,48 @@ void CaptureSession::start() {
 		return;
 	}
 
+	bool trySdr = false;
 	try {
 		auto item = worker->createItem(c.target);
 		auto size = item.Size();
 
 		Direct3D11CaptureFramePool pool {nullptr};
 		const FrameFormat* format = nullptr;
+		std::unique_ptr<HdrStillConverter> hdrConverter;
 		winrt::hresult lastError {};
-		auto choice = chooseFrameFormat([&](const FrameFormat& candidate) {
-			pool = tryCreateFramePool(worker->winrtDevice(), candidate, POOL_BUFFERS, size, &lastError);
-			if (!pool) return false;
-			format = &candidate;
-			return true;
-		});
 
-		if (!choice.valid()) {
-			qCWarning(logCapture) << "Capture has no supported SDR frame format; tried"
-			                      << SDR_FRAME_FORMAT.name << "and" << SDR_FALLBACK_FRAME_FORMAT.name
-			                      << "last error:" << Qt::hex << lastError.value;
-			CaptureSession::notifyStopped(c, true);
-			return;
+		if (allowHdr && wantsHdrStill(options.toneMapHdr, options.live, c.target.window, c.target.monitor)) {
+			if (const auto color = hdrMonitorColor(c.target.monitor)) {
+				trySdr = true;
+				if (!color->hasWhiteLevel)
+					qCInfo(logCapture) << "HDR still: no unambiguous SDR white level; using 80 nits.";
+				format = &HDR_STILL_INPUT_FORMAT;
+				hdrConverter = std::make_unique<HdrStillConverter>();
+				winrt::check_hresult(hdrConverter->initialize(worker->device().get(), color->whiteScale));
+				pool = tryCreateFramePool(worker->winrtDevice(), *format, HDR_STILL_POOL_BUFFERS, size, &lastError);
+				if (!pool) winrt::throw_hresult(lastError);
+				qCInfo(logCapture) << "HDR still: FP16 WGC, SDR white scale" << color->whiteScale;
+			}
 		}
 
-		if (choice.fallback) {
-			qCWarning(logCapture) << "Capture format" << SDR_FRAME_FORMAT.name
-			                      << "was rejected; falling back to" << format->name;
+		if (!pool) {
+			auto choice = chooseFrameFormat([&](const FrameFormat& candidate) {
+				pool = tryCreateFramePool(worker->winrtDevice(), candidate, POOL_BUFFERS, size, &lastError);
+				return static_cast<bool>(pool);
+			});
+			format = choice.format;
+			if (!choice.valid()) {
+				qCWarning(logCapture) << "Capture has no supported SDR frame format; last error:"
+				                      << Qt::hex << lastError.value;
+				winrt::throw_hresult(lastError);
+			}
+			if (choice.fallback) {
+				qCWarning(logCapture) << "Capture format" << SDR_FRAME_FORMAT.name
+				                      << "was rejected; falling back to" << format->name;
+			}
 		}
 
 		auto session = pool.CreateCaptureSession(item);
-
-		CaptureOptions options;
-		{
-			std::lock_guard lock(c.mutex);
-			options = c.options;
-		}
-
 		auto throttled = worker->configure(session, options);
 		auto core = this->core;
 
@@ -612,27 +727,58 @@ void CaptureSession::start() {
 			c.pool = pool;
 			c.captureSession = session;
 			c.format = format;
+			c.hdrConverter = std::move(hdrConverter);
+			if (!allowHdr) c.slotFailedSize = {};
 			c.poolSize = size;
 			c.throttleFallback = !throttled;
 			c.hasLastTime = false;
 			c.running = true;
 
-			c.frameToken = pool.FrameArrived([core](auto const& sender, auto const&) {
-				CaptureSession::onFrameArrived(core, sender);
+			c.frameToken = pool.FrameArrived([core, attempt](auto const& sender, auto const&) {
+				CaptureSession::onFrameArrived(core, sender, attempt);
 			});
 
-			c.closedToken = item.Closed([core](auto const&, auto const&) {
-				CaptureSession::onClosed(core);
+			c.closedToken = item.Closed([core, attempt](auto const&, auto const&) {
+				CaptureSession::onClosed(core, attempt);
 			});
 		}
 
+		{
+			std::lock_guard lock(c.mutex);
+			c.countsAsActive = true;
+		}
+		activity.release();
 		session.StartCapture();
+		if (trySdr || !allowHdr) {
+			const auto timeout = trySdr ? HDR_STILL_TIMEOUT : HDR_FALLBACK_TIMEOUT;
+			QTimer::singleShot(timeout, this, [this, attempt, trySdr] {
+				{
+					std::lock_guard lock(this->core->mutex);
+					if (!this->core->running || this->core->attempt != attempt) return;
+					this->core->running = false;
+				}
+				this->failAttempt(HRESULT_FROM_WIN32(WAIT_TIMEOUT), trySdr);
+			});
+		}
 	} catch (const winrt::hresult_error& e) {
 		qCWarning(logCapture) << "Starting capture failed:" << hresultString(e);
-		worker->recoverIfRemoved(e.code().value);
-		this->stop();
-		CaptureSession::notifyStopped(c, true);
+		this->failAttempt(e.code().value, trySdr);
 	}
+}
+
+void CaptureSession::failAttempt(HRESULT error, bool trySdr) {
+	auto* worker = CaptureThread::instance()->worker();
+	const auto& device = worker->device();
+	const auto lost = deviceRemovalResult(error) || (device && FAILED(device->GetDeviceRemovedReason()));
+	this->stop();
+	if (lost) {
+		worker->recoverIfRemoved(error);
+	} else if (trySdr) {
+		qCWarning(logCapture) << "HDR still failed; trying legacy SDR capture:" << Qt::hex << error;
+		this->startAttempt(false);
+		return;
+	}
+	CaptureSession::notifyStopped(*this->core, true);
 }
 
 void CaptureSession::stop() {
@@ -643,10 +789,13 @@ void CaptureSession::stop() {
 	GraphicsCaptureSession session {nullptr};
 	winrt::event_token frameToken {};
 	winrt::event_token closedToken {};
+	bool countedActive = false;
 
 	{
 		std::lock_guard lock(c.mutex);
 		c.running = false;
+		countedActive = c.countsAsActive;
+		c.countsAsActive = false;
 		item = std::move(c.item);
 		pool = std::move(c.pool);
 		session = std::move(c.captureSession);
@@ -656,6 +805,7 @@ void CaptureSession::stop() {
 		c.pool = nullptr;
 		c.captureSession = nullptr;
 		c.slot = nullptr;
+		c.hdrConverter.reset();
 		c.winrtDevice = nullptr;
 		c.device = nullptr;
 		c.context = nullptr;
@@ -669,6 +819,8 @@ void CaptureSession::stop() {
 	} catch (const winrt::hresult_error& e) {
 		qCWarning(logCapture) << "Stopping capture failed:" << hresultString(e);
 	}
+
+	if (countedActive) CaptureThread::instance()->worker()->noteSessionStopped();
 }
 
 void CaptureSession::setCursor(bool cursor) {
@@ -703,10 +855,10 @@ void CaptureSession::notifyStopped(SessionCore& core, bool error) {
 	QMetaObject::invokeMethod(handle, [handle, error] { handle->onSessionStopped(error); }, Qt::QueuedConnection);
 }
 
-void CaptureSession::onClosed(const std::shared_ptr<SessionCore>& core) {
+void CaptureSession::onClosed(const std::shared_ptr<SessionCore>& core, quint64 attempt) {
 	auto& c = *core;
 	std::lock_guard lock(c.mutex);
-	if (!c.running) return;
+	if (!c.running || c.attempt != attempt) return;
 	c.running = false;
 
 	if (c.session != nullptr) {
@@ -721,11 +873,12 @@ void CaptureSession::onClosed(const std::shared_ptr<SessionCore>& core) {
 
 void CaptureSession::onFrameArrived(
     const std::shared_ptr<SessionCore>& core,
-    const Direct3D11CaptureFramePool& sender
+    const Direct3D11CaptureFramePool& sender,
+    quint64 attempt
 ) {
 	auto& c = *core;
 	std::lock_guard lock(c.mutex);
-	if (!c.running) return;
+	if (!c.running || c.attempt != attempt) return;
 
 	try {
 		auto frame = sender.TryGetNextFrame();
@@ -748,18 +901,29 @@ void CaptureSession::onFrameArrived(
 
 			if (fits) {
 				auto size = QSize(content.Width, content.Height);
-				if (!c.slot || c.slot->size != size || c.slot->format != c.format->dxgi) {
+				const auto& outputFormat = c.hdrConverter ? HDR_STILL_OUTPUT_FORMAT : *c.format;
+				if (!c.slot || c.slot->size != size || c.slot->format != outputFormat.dxgi) {
 					c.slot = nullptr;
-					if (c.slotFailedSize != size) {
-						c.slot = createSharedFrame(c.device.get(), content, *c.format);
+					if (c.hdrConverter || c.slotFailedSize != size) {
+						c.slot = createSharedFrame(c.device.get(), content, outputFormat);
+						if (!c.slot && c.hdrConverter) winrt::throw_hresult(E_FAIL);
 						if (!c.slot) c.slotFailedSize = size;
 					}
 				}
 
 				if (c.slot && c.slot->mutex->AcquireSync(KEY_PRODUCER, 0) == S_OK) {
 					D3D11_BOX box {0, 0, 0, static_cast<UINT>(content.Width), static_cast<UINT>(content.Height), 1};
-					c.context->CopySubresourceRegion(c.slot->texture, 0, 0, 0, 0, source.get(), 0, &box);
-					c.slot->mutex->ReleaseSync(KEY_CONSUMER);
+					if (c.hdrConverter) {
+						auto hr = c.hdrConverter->convert(
+						    c.device.get(), c.context.get(), source.get(), c.slot->texture, box.right, box.bottom
+						);
+						auto release = c.slot->mutex->ReleaseSync(SUCCEEDED(hr) ? KEY_CONSUMER : KEY_PRODUCER);
+						winrt::check_hresult(hr);
+						winrt::check_hresult(release);
+					} else {
+						c.context->CopySubresourceRegion(c.slot->texture, 0, 0, 0, 0, source.get(), 0, &box);
+						c.slot->mutex->ReleaseSync(KEY_CONSUMER);
+					}
 					c.context->Flush();
 
 					c.latest = c.slot;
@@ -773,18 +937,15 @@ void CaptureSession::onFrameArrived(
 
 		frame.Close();
 
-		if (!sizeEquals(content, c.poolSize) && content.Width > 0 && content.Height > 0) {
-			sender.Recreate(c.winrtDevice, c.format->pixel, POOL_BUFFERS, content);
+		if (!(published && c.hdrConverter) && !sizeEquals(content, c.poolSize)
+		    && content.Width > 0 && content.Height > 0)
+		{
+			auto buffers = c.hdrConverter ? HDR_STILL_POOL_BUFFERS : POOL_BUFFERS;
+			sender.Recreate(c.winrtDevice, c.format->pixel, buffers, content);
 			c.poolSize = content;
 		}
 
 		if (!published) return;
-
-		if (c.handle != nullptr) {
-			auto* handle = c.handle;
-			auto live = c.options.live;
-			QMetaObject::invokeMethod(handle, [handle, live] { handle->onFrame(live); }, Qt::QueuedConnection);
-		}
 
 		if (!c.options.live) {
 			c.running = false;
@@ -792,7 +953,28 @@ void CaptureSession::onFrameArrived(
 				QMetaObject::invokeMethod(c.session, &CaptureSession::stop, Qt::QueuedConnection);
 			}
 		}
+
+		if (c.handle != nullptr) {
+			auto* handle = c.handle;
+			auto live = c.options.live;
+			QMetaObject::invokeMethod(handle, [handle, live] { handle->onFrame(live); }, Qt::QueuedConnection);
+		}
 	} catch (const winrt::hresult_error& e) {
+		if (c.hdrConverter && c.session != nullptr) {
+			c.running = false;
+			auto* session = c.session;
+			const auto error = e.code().value;
+			QMetaObject::invokeMethod(session, [session, core, attempt, error] {
+				{
+					std::lock_guard lock(core->mutex);
+					// A stopped or superseded attempt must never revive the capture.
+					if (!core->pool || core->attempt != attempt) return;
+				}
+				session->failAttempt(error, true);
+			}, Qt::QueuedConnection);
+			return;
+		}
+
 		HRESULT reason = c.device != nullptr ? c.device->GetDeviceRemovedReason() : S_OK;
 		if (reason == S_OK && deviceRemovalResult(e.code().value)) reason = e.code().value;
 
@@ -847,6 +1029,9 @@ void CaptureWorker::shutdown() {
 	}
 
 	this->mReady = false;
+	this->idleReleaseTimer->stop();
+	this->activeSessions = 0;
+	this->activeMonitorGrabs = 0;
 	this->mDevice.release();
 
 	if (this->apartment) {
@@ -908,6 +1093,19 @@ std::shared_ptr<SharedFrame> CaptureHandle::latestFrame(quint64* serial) const {
 	if (serial != nullptr) *serial = this->core->serial;
 	return this->core->latest;
 }
+
+void CaptureHandle::releaseLatestFrame() {
+	std::lock_guard lock(this->core->mutex);
+	this->core->latest.reset();
+}
+
+#ifdef QS_TEST
+void CaptureHandle::setLatestFrameForTesting(const std::shared_ptr<SharedFrame>& frame, quint64 serial) {
+	std::lock_guard lock(this->core->mutex);
+	this->core->latest = frame;
+	this->core->serial = serial;
+}
+#endif
 
 void CaptureHandle::onFrame(bool live) {
 	if (!live) this->mRunning = false;

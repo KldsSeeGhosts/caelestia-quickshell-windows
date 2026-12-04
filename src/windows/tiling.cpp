@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstddef>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <utility>
@@ -43,6 +44,10 @@
 #include "fullscreen_geometry.hpp"
 #include "system_surface.hpp"
 
+#ifdef QS_ELEVATED_HELPER_CLIENT
+#include "elevated_helper/client.hpp"
+#endif
+
 namespace qs::windows {
 
 namespace {
@@ -77,8 +82,8 @@ constexpr qint32 MAX_SNAPS = 2;
 constexpr qint32 MAX_CORRECTIONS = 2;
 constexpr qint64 CORRECTION_RESET_MS = 1500;
 constexpr int EDGE_TOLERANCE = 2;
-// Maximum edge-band depth and jitter allowance, in target-monitor DIPs.
-constexpr int DROP_BAND_DP = 160;
+// Edge-band minimum and hysteresis, in target-monitor DIPs.
+constexpr int DROP_BAND_MIN_DP = 4;
 constexpr int DROP_HYSTERESIS_DP = 8;
 // Frame bits a fullscreen window normally drops. Regaining either one after
 // the suspension began confirms an exit even when the rectangle still covers
@@ -132,6 +137,12 @@ bool borderColoursSupported() {
 #endif
 
 TilingManager* gManager = nullptr; // NOLINT
+
+void notifyTilingActiveChanged(bool wasActive) {
+	if ((TilingManager::active() != nullptr) != wasActive) {
+		if (auto* tracker = WindowTracker::instanceIfCreated()) emit tracker->tilingActiveChanged();
+	}
+}
 
 int rightOf(const QRect& rect) { return rect.left() + rect.width(); }
 int bottomOf(const QRect& rect) { return rect.top() + rect.height(); }
@@ -209,13 +220,28 @@ QRect currentFrame(HWND hwnd) {
 	return frame;
 }
 
-std::optional<DWORD> setFrame(HWND hwnd, const QRect& target) {
+std::optional<DWORD> setFrame(
+    HWND hwnd, const QRect& target, [[maybe_unused]] std::function<void(DWORD)> done = {}
+) {
+#ifdef QS_ELEVATED_HELPER_CLIENT
+	auto* helper = elevated_helper::Client::instance();
+	auto relay = [&] {
+		return helper->place(hwnd, {target.x(), target.y(), target.width(), target.height()},
+		    elevated_helper::Geometry::Frame, std::move(done));
+	};
+	if (helper->connected() && isMoreElevated(hwnd) && relay()) return std::nullopt;
+#endif
 	auto physical = PhysicalDpiScope(hwnd);
 
 	QRect raw;
 	QRect frame;
 	DWORD nativeError = 0;
-	if (!readFrame(hwnd, raw, frame, &nativeError)) return nativeError;
+	if (!readFrame(hwnd, raw, frame, &nativeError)) {
+#ifdef QS_ELEVATED_HELPER_CLIENT
+		if (nativeError == ERROR_ACCESS_DENIED && relay()) return std::nullopt;
+#endif
+		return nativeError;
+	}
 
 	auto left = frame.left() - raw.left();
 	auto top = frame.top() - raw.top();
@@ -230,11 +256,27 @@ std::optional<DWORD> setFrame(HWND hwnd, const QRect& target) {
 	    target.width() + left + right,
 	    target.height() + top + bottom,
 	    SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS
-	)) return GetLastError();
+	)) {
+		nativeError = GetLastError();
+#ifdef QS_ELEVATED_HELPER_CLIENT
+		if (nativeError == ERROR_ACCESS_DENIED && relay()) return std::nullopt;
+#endif
+		return nativeError;
+	}
 	return std::nullopt;
 }
 
 void setRawRect(HWND hwnd, const QRect& rect) {
+#ifdef QS_ELEVATED_HELPER_CLIENT
+	auto* helper = elevated_helper::Client::instance();
+	auto relay = [&] {
+		return helper->place(hwnd, {rect.x(), rect.y(), rect.width(), rect.height()},
+		    elevated_helper::Geometry::Raw, [](DWORD error) {
+			if (error) qCWarning(logTiling) << "Elevated geometry restore failed:" << error;
+		});
+	};
+	if (helper->connected() && isMoreElevated(hwnd) && relay()) return;
+#endif
 	auto physical = PhysicalDpiScope(hwnd);
 
 	if (!SetWindowPos(
@@ -246,7 +288,11 @@ void setRawRect(HWND hwnd, const QRect& rect) {
 	    rect.height(),
 	    SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS
 	)) {
-		qCWarning(logTiling) << "Restoring window geometry failed:" << GetLastError();
+		const auto error = GetLastError();
+#ifdef QS_ELEVATED_HELPER_CLIENT
+		if (error == ERROR_ACCESS_DENIED && relay()) return;
+#endif
+		qCWarning(logTiling) << "Restoring window geometry failed:" << error;
 	}
 }
 
@@ -461,7 +507,9 @@ TilingManager* TilingManager::active() {
 }
 
 TilingManager::TilingManager(QString mutexName): mutexName(std::move(mutexName)) {
+	const auto wasActive = TilingManager::active() != nullptr;
 	gManager = this;
+	notifyTilingActiveChanged(wasActive);
 	this->mTelemetry = new tiling::TilingTelemetry(this);
 
 	this->syncTimer.setSingleShot(true);
@@ -478,6 +526,22 @@ TilingManager::TilingManager(QString mutexName): mutexName(std::move(mutexName))
 
 	this->snapTimer.setInterval(SNAP_STEP_MS);
 	QObject::connect(&this->snapTimer, &QTimer::timeout, this, &TilingManager::stepSnaps);
+
+#ifdef QS_ELEVATED_HELPER_CLIENT
+	auto* helper = elevated_helper::Client::instance();
+	connect(helper, &elevated_helper::Client::connectionChanged, this, [this, helper] {
+		for (auto& [window, m]: this->managed) {
+			if (!m.elevated) continue;
+			const auto eligible = helper->isHighWindow(window->hwnd());
+			if (std::exchange(m.helperEligible, eligible) == eligible) continue;
+			if (eligible) {
+				m.autoFloat = false;
+				m.retryPlacementOnShow = true;
+			}
+			this->markWindow(window);
+		}
+	});
+#endif
 
 #ifndef QS_TILING_FAKE_DESKTOP
 	auto state = qEnvironmentVariable("CAELESTIA_STATE_DIR");
@@ -508,11 +572,14 @@ TilingManager::TilingManager(QString mutexName): mutexName(std::move(mutexName))
 TilingManager::~TilingManager() {
 	if (this->mEnabled) this->stop();
 	this->restoreBorderColours();
+	const auto wasActive = TilingManager::active() != nullptr;
 	if (gManager == this) gManager = nullptr;
+	notifyTilingActiveChanged(wasActive);
 }
 
 void TilingManager::setEnabled(bool enabled) {
 	if (enabled == this->mEnabled) return;
+	const auto wasActive = TilingManager::active() != nullptr;
 	this->mEnabled = enabled;
 
 	if (enabled) {
@@ -521,6 +588,7 @@ void TilingManager::setEnabled(bool enabled) {
 			this->mEnabled = false;
 			qCWarning(logTiling) << "Enabling tiling was refused:" << error;
 			this->mTelemetry->refuseEnable(error);
+			notifyTilingActiveChanged(wasActive);
 			return;
 		}
 		this->mTelemetry->enableSucceeded();
@@ -528,6 +596,7 @@ void TilingManager::setEnabled(bool enabled) {
 		this->stop();
 	}
 
+	notifyTilingActiveChanged(wasActive);
 	emit this->enabledChanged();
 }
 
@@ -868,7 +937,11 @@ void TilingManager::relayout() {
 	if (!this->mEnabled) return;
 
 	for (auto& [window, m]: this->managed) {
+		const auto committedScreen = m.committedScreen;
+		const auto sameCommittedAssignment = m.layout != nullptr
+		    && committedScreen != nullptr && committedScreen == m.layout->screen;
 		this->supersedePlacement(m);
+		if (sameCommittedAssignment) m.committedScreen = committedScreen;
 		m.target = QRect();
 		m.accepted = QRect();
 		m.corrections = 0;
@@ -1219,6 +1292,9 @@ void TilingManager::manage(TrackedWindow* window) {
 	m.placement.window = reinterpret_cast<quintptr>(window->hwnd());
 	m.placement.lifetime = ++this->lifetimeCounter;
 	m.elevated = isMoreElevated(window->hwnd());
+#ifdef QS_ELEVATED_HELPER_CLIENT
+	m.helperEligible = m.elevated && elevated_helper::Client::instance()->isHighWindow(window->hwnd());
+#endif
 	if (!this->starting) {
 		m.placeOn = cursorScreenForFocus();
 		if (m.placeOn == nullptr) m.placeOn = focusedScreen();
@@ -1234,7 +1310,7 @@ void TilingManager::manage(TrackedWindow* window) {
 		    className == QStringLiteral("CASCADIA_HOSTING_WINDOW_CLASS");
 	}
 
-	if (m.elevated) {
+	if (m.elevationBlocked()) {
 		qCDebug(logTiling) << "Window" << window->addressHex() << qs::windows::logId(window->appId())
 		                   << "belongs to a more privileged process; it floats.";
 	}
@@ -1336,7 +1412,7 @@ TilingManager::State TilingManager::stateOf(const Managed& m) const {
 
 	if (window->desktop() < 0 || window->screen() == nullptr) return State::Out;
 	if (!QGuiApplication::screens().contains(window->screen())) return State::Out;
-	if (m.elevated) return State::Out;
+	if (m.elevationBlocked()) return State::Out;
 	if (this->outsideScope(m)) return State::Out;
 	if (m.override == Override::Float) return State::Out;
 	if (m.waitingForConsoleFocus && m.override != Override::Tile) return State::Out;
@@ -1448,7 +1524,7 @@ tiling::WindowFacts TilingManager::factsOf(const Managed& m) const {
 	facts.screenName =
 	    screenName(m.restoreScreen != nullptr ? m.restoreScreen.data() : m.window->screen());
 	facts.ownProcess = isOwnProcessWindow(hwnd);
-	facts.elevated = m.elevated;
+	facts.elevated = m.elevationBlocked();
 	facts.owned = owner != nullptr && IsWindowVisible(owner);
 	facts.toolWindow = (exStyle & WS_EX_TOOLWINDOW) != 0;
 	facts.topmost = (exStyle & WS_EX_TOPMOST) != 0;
@@ -1553,6 +1629,7 @@ void TilingManager::sync() {
 				this->unpark(m);
 				m.layout = nullptr;
 				m.target = QRect();
+				m.committedScreen = nullptr;
 				this->dirtyWindows.insert(window);
 			}
 		}
@@ -1696,7 +1773,7 @@ void TilingManager::syncWindow(TrackedWindow* window) {
 		} else if (state == State::Out) {
 			if (window->desktop() < 0 || window->screen() == nullptr
 			    || !QGuiApplication::screens().contains(window->screen())) reason = "desktop_or_screen";
-			else if (m.elevated) reason = "elevated";
+			else if (m.elevationBlocked()) reason = "elevated";
 			else if (this->outsideScope(m)) reason = "outside_scope";
 			else if (m.override == Override::Float) reason = "explicit_float";
 			else if (m.waitingForConsoleFocus && m.override != Override::Tile) reason = "waiting_for_console_focus";
@@ -1719,7 +1796,7 @@ void TilingManager::syncWindow(TrackedWindow* window) {
 		if (m.layout == nullptr) return;
 
 		auto floated = (!window->hidden() || this->outsideScope(m))
-		            && window->desktop() >= 0 && !m.elevated;
+		            && window->desktop() >= 0 && !m.elevationBlocked();
 		this->takeOut(m);
 		// Restoring the pre-tiling rectangle would cancel the app's fullscreen.
 		if (window->fullscreen()) {
@@ -1758,7 +1835,8 @@ void TilingManager::syncWindow(TrackedWindow* window) {
 	if (current != nullptr && this->layoutAlive(current) && IsEqualGUID(current->desktop, desktop)) {
 		want = current;
 
-		if (state == State::Tiled && !m.restoring && !m.verifying && !m.offscreen
+		const auto committed = m.committedScreen != nullptr && m.committedScreen == current->screen;
+		if (state == State::Tiled && !m.restoring && !m.verifying && !m.offscreen && !committed
 		    && window->screen() != current->screen)
 		{
 			this->moveToLayout(m, this->layoutFor(window, true), nullptr);
@@ -1842,6 +1920,7 @@ void TilingManager::takeOut(Managed& m) {
 	m.restoring = false;
 	m.restoreScreen = nullptr;
 	m.restoreUntil = 0;
+	m.committedScreen = nullptr;
 	m.target = QRect();
 	m.accepted = QRect();
 	m.verifying = false;
@@ -1994,7 +2073,11 @@ void TilingManager::place(Managed& m, const QRect& tile) {
 
 	if (tile != m.target || m.retryPlacementOnShow) {
 		m.retryPlacementOnShow = false;
+		const auto committedScreen = m.committedScreen;
+		const auto sameCommittedAssignment = m.layout != nullptr
+		    && committedScreen != nullptr && committedScreen == m.layout->screen;
 		this->supersedePlacement(m);
+		if (sameCommittedAssignment) m.committedScreen = committedScreen;
 		m.placement.layoutGeneration = ++this->layoutGeneration;
 		m.disposition = PlacementDisposition::Idle;
 		m.target = tile;
@@ -2165,7 +2248,18 @@ void TilingManager::send(Managed& m, const QRect& frame) {
 	m.before = frame;
 	QS_TRANSITION_TRACE("placement_request", {{"window", transition_trace::handle(reinterpret_cast<quintptr>(m.window->hwnd()))},
 	    {"before", transition_trace::rect(frame)}, {"target", transition_trace::rect(m.target)}});
-	auto error = setFrame(m.window->hwnd(), m.target);
+	QPointer<TrackedWindow> window(m.window);
+	auto identity = m.placement;
+	auto error = setFrame(m.window->hwnd(), m.target,
+	    [manager = QPointer<TilingManager>(this), window, identity](DWORD result) {
+		if (!result || !manager || !window) return;
+		auto it = manager->managed.find(window.data());
+		if (it == manager->managed.end() || it->second.placement != identity || !it->second.verifying) return;
+		// Connection loss takes High-IL windows out of their slots without
+		// spending a placement attempt or running a stale restore.
+		if (result == ERROR_BROKEN_PIPE && it->second.elevated) return;
+		manager->reportPlacementError(it->second, currentFrame(window->hwnd()), result);
+	});
 	if (error) {
 		this->reportPlacementError(m, frame, *error);
 		return;
@@ -2201,6 +2295,21 @@ void TilingManager::reportPlacement(
 ) {
 	if (m.disposition == disposition && disposition != PlacementDisposition::Accepted) return;
 	m.disposition = disposition;
+	switch (disposition) {
+	case PlacementDisposition::Landed:
+	case PlacementDisposition::Denied:
+	case PlacementDisposition::Failed:
+	case PlacementDisposition::SizeConstraint:
+	case PlacementDisposition::OffTarget:
+	case PlacementDisposition::CorrectionLimit:
+	case PlacementDisposition::Vanished:
+	case PlacementDisposition::Deadline:
+	case PlacementDisposition::Superseded:
+		m.committedScreen = nullptr;
+		break;
+	case PlacementDisposition::Idle:
+	case PlacementDisposition::Accepted: break;
+	}
 	if (disposition != PlacementDisposition::Accepted) {
 		m.verifying = false;
 		m.snapping = false;
@@ -2253,6 +2362,7 @@ void TilingManager::supersedePlacement(Managed& m) {
 	if (m.verifying || m.snapping || m.settleSince != 0) {
 		this->reportPlacement(m, PlacementDisposition::Superseded);
 	}
+	m.committedScreen = nullptr;
 	m.verifying = false;
 	m.snapping = false;
 	m.settleSince = 0;
@@ -2782,6 +2892,80 @@ QRectF screenLocal(const QRect& rect, QScreen* screen) {
 	};
 }
 
+qreal frameDpi(WindowTracker* tracker, const QRect& frame, QScreen* fallback) {
+	auto native = toRECT(frame);
+	auto* monitor = MonitorFromRect(&native, MONITOR_DEFAULTTONEAREST);
+	auto* screen = tracker != nullptr ? tracker->screenFor(monitor) : nullptr;
+	if (screen == nullptr) screen = fallback;
+	if (screen == nullptr) screen = QGuiApplication::primaryScreen();
+	return screen != nullptr ? screen->devicePixelRatio() : 1.0;
+}
+
+int resizeHitMargin(qreal dpi) { return qMax(6, qRound(8 * dpi)); }
+
+bool nearLine(int value, int line, int margin) { return qAbs(value - line) <= margin; }
+
+struct ResizeHit {
+	bool left = false;
+	bool right = false;
+	bool top = false;
+	bool bottom = false;
+
+	[[nodiscard]] bool any() const { return this->left || this->right || this->top || this->bottom; }
+};
+
+// The visible DWM frame excludes the invisible resize border, so the hit area
+// extends a little inside and outside the frame's edges.
+ResizeHit resizeHitEdges(const QRect& frame, const QPoint& cursor, int margin) {
+	auto insideX = cursor.x() >= frame.left() - margin && cursor.x() <= rightOf(frame) + margin;
+	auto insideY = cursor.y() >= frame.top() - margin && cursor.y() <= bottomOf(frame) + margin;
+
+	ResizeHit hit;
+	hit.left = insideY && nearLine(cursor.x(), frame.left(), margin);
+	hit.right = insideY && nearLine(cursor.x(), rightOf(frame), margin);
+	hit.top = insideX && nearLine(cursor.y(), frame.top(), margin);
+	hit.bottom = insideX && nearLine(cursor.y(), bottomOf(frame), margin);
+	return hit;
+}
+
+struct AxisResize {
+	bool any = false;
+	bool minEdge = false;
+	bool maxEdge = false;
+};
+
+// A border resize keeps exactly one edge of this axis in place. The moving
+// edge either follows the cursor displacement or remains under the cursor.
+AxisResize axisResizeEvidence(
+    int startMin,
+    int startMax,
+    int currentMin,
+    int currentMax,
+    int cursorStart,
+    int cursor,
+    int margin
+) {
+	auto minMoved = qAbs(currentMin - startMin) > EDGE_TOLERANCE;
+	auto maxMoved = qAbs(currentMax - startMax) > EDGE_TOLERANCE;
+	if (minMoved == maxMoved) return {};
+
+	auto movingDelta = minMoved ? currentMin - startMin : currentMax - startMax;
+	auto movingEdge = minMoved ? currentMin : currentMax;
+	auto tracks = qAbs(movingDelta - (cursor - cursorStart)) <= margin;
+	auto atEdge = nearLine(cursor, movingEdge, margin);
+	if (!tracks && !atEdge) return {};
+	return {.any = true, .minEdge = minMoved, .maxEdge = maxMoved};
+}
+
+// Opposite edges moving the same way translate the window even when rounding
+// changes its size by a pixel or two.
+bool axisTranslationEvidence(int startMin, int startMax, int currentMin, int currentMax) {
+	auto minDelta = currentMin - startMin;
+	auto maxDelta = currentMax - startMax;
+	if (qAbs(minDelta) <= EDGE_TOLERANCE || qAbs(maxDelta) <= EDGE_TOLERANCE) return false;
+	return (minDelta > 0) == (maxDelta > 0);
+}
+
 } // namespace
 
 QString TilingManager::dragMode() const {
@@ -2807,9 +2991,9 @@ QRectF TilingManager::dragDisplaced() const {
 	return this->drag.active ? screenLocal(this->drag.plan.displaced, this->drag.plan.screen) : QRectF();
 }
 
-// A title-bar drag and a Super drag drop by the same cursor rule, so the
-// tracker's `super` flag no longer changes the plan.
-void TilingManager::onMoveSizeStarted(TrackedWindow* window, [[maybe_unused]] bool super) {
+// A title-bar drag and a Super drag drop by the same cursor rule. Super-drag
+// already knows its operation; only the native loop needs geometry inference.
+void TilingManager::onMoveSizeStarted(TrackedWindow* window, MoveSizeOperation operation) {
 	auto iter = this->managed.find(window);
 	if (iter == this->managed.end() || iter->second.layout == nullptr) return;
 
@@ -2818,9 +3002,13 @@ void TilingManager::onMoveSizeStarted(TrackedWindow* window, [[maybe_unused]] bo
 
 	this->dragging = window;
 	this->clearDrag();
+	this->drag.kind = operation == MoveSizeOperation::Move   ? DragKind::Move
+	               : operation == MoveSizeOperation::Resize ? DragKind::Resize
+	                                                       : DragKind::Unknown;
 	this->drag.zoomed = IsZoomed(window->hwnd()) != FALSE;
 	this->drag.frame = currentFrame(window->hwnd());
 	this->drag.cursor = cursorPos();
+	this->drag.startDpi = frameDpi(this->tracker, this->drag.frame, window->screen());
 	this->drag.threshold = QSize(GetSystemMetrics(SM_CXDRAG), GetSystemMetrics(SM_CYDRAG));
 	// Native and Super drags own geometry until their end notification. The
 	// end policy moves split edges for a resize or commits the drop plan for
@@ -2828,20 +3016,115 @@ void TilingManager::onMoveSizeStarted(TrackedWindow* window, [[maybe_unused]] bo
 	this->supersedePlacement(iter->second);
 }
 
+// Native move-size events do not say whether the user grabbed the caption or
+// a border. Size changes are therefore only evidence, not a verdict: a DPI
+// boundary can rescale every edge of a move, and Aero Snap can reshape one.
+// Positive resize evidence is the grabbed edge moving while its opposite edge
+// stays anchored. Starting inside the border hit area identifies that edge but
+// is not itself a verdict. Caption movement, cursor-following translation and
+// DPI-invariant logical size are the corresponding move evidence.
+TilingManager::DragKind TilingManager::classifyNativeDrag(
+    const Drag& drag, const QRect& frame, const QPoint& cursor, qreal currentDpi
+) {
+	if (frame == drag.frame) return DragKind::Unknown;
+	if (drag.zoomed) return DragKind::Move;
+
+	auto widthChanged = qAbs(frame.width() - drag.frame.width()) > EDGE_TOLERANCE;
+	auto heightChanged = qAbs(frame.height() - drag.frame.height()) > EDGE_TOLERANCE;
+	if (!widthChanged && !heightChanged) {
+		auto horizontalTranslation = axisTranslationEvidence(
+		    drag.frame.left(), rightOf(drag.frame), frame.left(), rightOf(frame)
+		);
+		auto verticalTranslation = axisTranslationEvidence(
+		    drag.frame.top(), bottomOf(drag.frame), frame.top(), bottomOf(frame)
+		);
+		return horizontalTranslation || verticalTranslation ? DragKind::Move : DragKind::Unknown;
+	}
+
+	auto startDpi = drag.startDpi > 0.0 ? drag.startDpi : 1.0;
+	currentDpi = currentDpi > 0.0 ? currentDpi : 1.0;
+	auto startMargin = resizeHitMargin(startDpi);
+	auto margin = resizeHitMargin(qMax(startDpi, currentDpi));
+	auto hit = resizeHitEdges(drag.frame, drag.cursor, startMargin);
+	auto captionStart = drag.frame.contains(drag.cursor) && !hit.any()
+	                 && drag.cursor.y() < drag.frame.top() + qRound(32 * startDpi);
+
+	AxisResize horizontalResize;
+	if (widthChanged) {
+		horizontalResize = axisResizeEvidence(
+		    drag.frame.left(),
+		    rightOf(drag.frame),
+		    frame.left(),
+		    rightOf(frame),
+		    drag.cursor.x(),
+		    cursor.x(),
+		    margin
+		);
+	}
+	AxisResize verticalResize;
+	if (heightChanged) {
+		verticalResize = axisResizeEvidence(
+		    drag.frame.top(),
+		    bottomOf(drag.frame),
+		    frame.top(),
+		    bottomOf(frame),
+		    drag.cursor.y(),
+		    cursor.y(),
+		    margin
+		);
+	}
+	auto anyResize = horizontalResize.any || verticalResize.any;
+	auto grabbedResize = (hit.left && horizontalResize.minEdge)
+	                  || (hit.right && horizontalResize.maxEdge)
+	                  || (hit.top && verticalResize.minEdge)
+	                  || (hit.bottom && verticalResize.maxEdge);
+	auto resizeEvidence = hit.any() ? grabbedResize : anyResize;
+
+	auto dpiChanged = qAbs(currentDpi - startDpi) > 0.01;
+	auto logicalWidthDelta = qAbs(frame.width() / currentDpi - drag.frame.width() / startDpi);
+	auto logicalHeightDelta = qAbs(frame.height() / currentDpi - drag.frame.height() / startDpi);
+	auto dpiInvariantMove = dpiChanged && logicalWidthDelta <= 2.0 && logicalHeightDelta <= 2.0;
+
+	auto cursorDelta = cursor - drag.cursor;
+	auto cursorMoved = qAbs(cursorDelta.x()) >= drag.threshold.width()
+	                || qAbs(cursorDelta.y()) >= drag.threshold.height();
+	auto translated = qAbs(frame.left() - drag.frame.left()) > EDGE_TOLERANCE
+	               || qAbs(frame.top() - drag.frame.top()) > EDGE_TOLERANCE;
+
+	auto grabX = (drag.cursor.x() - drag.frame.left()) / startDpi;
+	auto grabY = (drag.cursor.y() - drag.frame.top()) / startDpi;
+	auto expectedLeft = cursor.x() - grabX * currentDpi;
+	auto expectedTop = cursor.y() - grabY * currentDpi;
+	auto followsCursor = qAbs(frame.left() - expectedLeft) <= margin
+	                  && qAbs(frame.top() - expectedTop) <= margin;
+	auto leftMoved = qAbs(frame.left() - drag.frame.left()) > EDGE_TOLERANCE;
+	auto topMoved = qAbs(frame.top() - drag.frame.top()) > EDGE_TOLERANCE;
+	auto rightMoved = qAbs(rightOf(frame) - rightOf(drag.frame)) > EDGE_TOLERANCE;
+	auto bottomMoved = qAbs(bottomOf(frame) - bottomOf(drag.frame)) > EDGE_TOLERANCE;
+	auto allEdgesMoved = leftMoved && topMoved && rightMoved && bottomMoved;
+	auto cursorFollowingTranslation = followsCursor && allEdgesMoved;
+
+	if (dpiInvariantMove || cursorFollowingTranslation) return DragKind::Move;
+	if (resizeEvidence && !captionStart) return DragKind::Resize;
+	if (captionStart && cursorMoved && translated) return DragKind::Move;
+	if (resizeEvidence && !followsCursor) return DragKind::Resize;
+	if (followsCursor || allEdgesMoved) return DragKind::Move;
+	return DragKind::Unknown;
+}
+
 // Runs for every location change of the dragged window. Nothing here may
 // allocate while the cursor stays inside the plan's zone.
 void TilingManager::onDragMoved(TrackedWindow* window) {
 	if (window != this->dragging || this->drag.kind == DragKind::Resize || this->drag.cancelled) return;
 
+	auto cursor = cursorPos();
 	if (this->drag.kind == DragKind::Unknown) {
 		auto frame = currentFrame(window->hwnd());
 		if (frame == this->drag.frame) return;
-		auto resized = frame.size() != this->drag.frame.size() && !this->drag.zoomed;
-		this->drag.kind = resized ? DragKind::Resize : DragKind::Move;
-		if (resized) return;
+		auto dpi = frameDpi(this->tracker, frame, window->screen());
+		this->drag.kind = classifyNativeDrag(this->drag, frame, cursor, dpi);
+		if (this->drag.kind != DragKind::Move) return;
 	}
-
-	auto cursor = cursorPos();
 	if (!this->drag.active) {
 		auto moved = cursor - this->drag.cursor;
 		if (qAbs(moved.x()) < this->drag.threshold.width()
@@ -2981,9 +3264,17 @@ void TilingManager::onMoveSizeEnded(TrackedWindow* window) {
 
 	// A move follows its plan whatever Aero Snap did to the frame meanwhile.
 	// Without location events (window contents not shown while dragging) the
-	// kind is unknown; a frame that kept its size or moved every edge moved.
-	auto move = drag.kind == DragKind::Move
-	         || (drag.kind == DragKind::Unknown && (!resized || moved == 4));
+	// kind can still be unknown; infer it once from the final frame and cursor,
+	// then fall back to the geometry rule. A shown preview always wins over
+	// late geometry so the release is the drop the user saw.
+	auto releaseCursor = cursorPos();
+	auto kind = drag.kind;
+	if (kind == DragKind::Unknown) {
+		auto dpi = frameDpi(this->tracker, frame, window->screen());
+		kind = classifyNativeDrag(drag, frame, releaseCursor, dpi);
+	}
+	auto move = drag.active || kind == DragKind::Move
+	         || (kind == DragKind::Unknown && (!resized || moved == 4));
 	if (move) {
 		// The release commits the drop the preview shows, re-planned from the
 		// current tree at the cursor sample it was planned from: the end event
@@ -2997,7 +3288,7 @@ void TilingManager::onMoveSizeEnded(TrackedWindow* window) {
 			auto fresh = this->planDrop(m, drag.plan.cursor, &drag.plan);
 			if (fresh.sameDrop(drag.plan)) plan = fresh;
 		} else if (!drag.shown && !drag.invalidated) {
-			plan = this->planDrop(m, cursorPos(), nullptr);
+			plan = this->planDrop(m, releaseCursor, nullptr);
 		}
 		this->commitDrop(m, plan);
 		return;
@@ -3016,10 +3307,9 @@ void TilingManager::onMoveSizeEnded(TrackedWindow* window) {
 }
 
 // The cursor decides, for a title-bar and a Super drag alike. Over another
-// tile, its centre swaps the two and, in dwindle, an edge band inserts on that
-// side. Master and scrolling ignore the side, so they always swap. Another
-// monitor's empty area moves the window there; anywhere else on its own
-// monitor (its own slot, a gap, the bar) is home.
+// tile, its centre swaps the two and an edge band inserts on that side.
+// Another monitor's empty area moves the window there; anywhere else on its
+// own monitor (its own slot, a gap, the bar) is home.
 TilingManager::DropPlan
 TilingManager::planDrop(const Managed& m, const QPoint& cursor, const DropPlan* previous) const {
 	auto plan = this->homePlan(m);
@@ -3090,31 +3380,29 @@ TilingManager::planDrop(const Managed& m, const QPoint& cursor, const DropPlan* 
 		plan.screen = screen;
 		plan.zone = inflate(box, h).intersected(physicalMonitor(screen));
 
-		if (layout->tree->kind() == tiling::Kind::Dwindle) {
-			const auto bands = tiling::insertBands(box, toPhysical(DROP_BAND_DP, dpr));
-			const auto* kept = previous != nullptr && previous->target == target ? &previous->side : nullptr;
-			plan.side = tiling::insertSide(box, cursor, bands, h, kept);
+		const auto bands = tiling::insertBands(box, toPhysical(DROP_BAND_MIN_DP, dpr));
+		const auto* kept = previous != nullptr && previous->target == target ? &previous->side : nullptr;
+		plan.side = tiling::insertSide(box, cursor, bands, h, kept);
 
-			// The cursor can go anywhere in the zone insertSide keeps: the band, or
-			// the centre, widened by the hysteresis, short of the other bands. The
-			// margins shrink on narrow tiles just as they do in the hit test.
-			auto hx = tiling::bandInset(bands.across, h);
-			auto hy = tiling::bandInset(bands.down, h);
-			auto left = box.left();
-			auto top = box.top();
-			auto right = left + box.width() - 1;
-			auto bottom = top + box.height() - 1;
-			auto x0 = left + bands.across - hx;
-			auto x1 = right - bands.across + hx;
-			auto y0 = top + bands.down - hy;
-			auto y1 = bottom - bands.down + hy;
-			QRect zone(QPoint(x0, y0), QPoint(x1, y1));
-			if (plan.side == Edge::Left) zone = QRect(QPoint(left - h, y0), QPoint(left + bands.across + hx - 1, y1));
-			if (plan.side == Edge::Right) zone = QRect(QPoint(right - bands.across - hx + 1, y0), QPoint(right + h, y1));
-			if (plan.side == Edge::Top) zone = QRect(QPoint(x0, top - h), QPoint(x1, top + bands.down + hy - 1));
-			if (plan.side == Edge::Bottom) zone = QRect(QPoint(x0, bottom - bands.down - hy + 1), QPoint(x1, bottom + h));
-			plan.zone &= zone;
-		}
+		// The cursor can go anywhere in the zone insertSide keeps: the band, or
+		// the centre, widened by the hysteresis, short of the other bands. The
+		// margins shrink on narrow tiles just as they do in the hit test.
+		auto hx = tiling::bandInset(bands.across, h);
+		auto hy = tiling::bandInset(bands.down, h);
+		auto left = box.left();
+		auto top = box.top();
+		auto right = left + box.width() - 1;
+		auto bottom = top + box.height() - 1;
+		auto x0 = left + bands.across - hx;
+		auto x1 = right - bands.across + hx;
+		auto y0 = top + bands.down - hy;
+		auto y1 = bottom - bands.down + hy;
+		QRect zone(QPoint(x0, y0), QPoint(x1, y1));
+		if (plan.side == Edge::Left) zone = QRect(QPoint(left - h, y0), QPoint(left + bands.across + hx - 1, y1));
+		if (plan.side == Edge::Right) zone = QRect(QPoint(right - bands.across - hx + 1, y0), QPoint(right + h, y1));
+		if (plan.side == Edge::Top) zone = QRect(QPoint(x0, top - h), QPoint(x1, top + bands.down + hy - 1));
+		if (plan.side == Edge::Bottom) zone = QRect(QPoint(x0, bottom - bands.down - hy + 1), QPoint(x1, bottom + h));
+		plan.zone &= zone;
 
 		plan.mode = plan.side ? DropMode::Insert : DropMode::Swap;
 	} else if (screen != nullptr && screen != from->screen) {
@@ -3392,6 +3680,19 @@ QScreen* TilingManager::screenInDirection(QScreen* from, Edge direction) const {
 	return best;
 }
 
+void TilingManager::updateCommittedScreen(Managed& m, Layout* layout, const Layout* from) {
+	if (layout == nullptr) {
+		m.committedScreen = nullptr;
+		return;
+	}
+
+	if (from != nullptr && from->screen != layout->screen) {
+		m.committedScreen = layout->screen;
+	} else if (m.committedScreen != layout->screen) {
+		m.committedScreen = nullptr;
+	}
+}
+
 void TilingManager::swapWindows(Managed& a, Managed& b) {
 	auto* layoutA = a.layout;
 	auto* layoutB = b.layout;
@@ -3404,6 +3705,8 @@ void TilingManager::swapWindows(Managed& a, Managed& b) {
 		layoutB->tree->replace(idOf(b.window), idOf(a.window));
 		a.layout = layoutB;
 		b.layout = layoutA;
+		this->updateCommittedScreen(a, layoutB, layoutA);
+		this->updateCommittedScreen(b, layoutA, layoutB);
 		if (layoutA->lastFocused == a.window) layoutA->lastFocused = b.window;
 		if (layoutB->lastFocused == b.window) layoutB->lastFocused = a.window;
 	}
@@ -3428,6 +3731,7 @@ void TilingManager::moveToLayout(
 	layout->tree->insert(idOf(m.window), target == nullptr ? 0 : idOf(target), nullptr, side);
 	layout->lastFocused = m.window;
 	m.layout = layout;
+	this->updateCommittedScreen(m, layout, from);
 	m.target = QRect();
 
 	if (auto* scroll = TilingManager::scrollingOf(layout)) {
@@ -3713,18 +4017,47 @@ bool TilingManager::resizeTiled(TrackedWindow* window, qint32 dx, qint32 dy) {
 }
 
 bool TilingManager::setFloating(TrackedWindow* window, bool floating, bool toggle) {
+	const auto result = this->setFloatingDetailed(window, floating, toggle);
+	return result == FloatingChangeResult::Changed || result == FloatingChangeResult::Noop
+	    || result == FloatingChangeResult::Deferred;
+}
+
+FloatingChangeResult
+TilingManager::setFloatingDetailed(TrackedWindow* window, bool floating, bool toggle) {
 	auto iter = this->managed.find(window);
-	if (iter == this->managed.end()) return false;
+	if (iter == this->managed.end()) return FloatingChangeResult::Failed;
 
 	auto& m = iter->second;
 	if (toggle) floating = m.layout != nullptr;
 
-	if (!floating && m.elevated) {
+	if (!floating && m.elevationBlocked()) {
 		qCInfo(logTiling) << "Window" << window->addressHex()
 		                  << "belongs to a more privileged process and can't be tiled.";
-		return false;
+		return FloatingChangeResult::Elevated;
 	}
 
+	if (!floating && this->outsideScope(m)) {
+		qCInfo(logTiling) << "Window" << window->addressHex()
+		                  << "is outside the configured tiling scope and can't be tiled.";
+		return FloatingChangeResult::ScopeExcluded;
+	}
+
+	if (!floating && m.layout == nullptr
+	    && (window->desktop() < 0 || this->desktops == nullptr
+	        || window->desktop() >= this->desktops->count() || window->screen() == nullptr
+	        || !QGuiApplication::screens().contains(window->screen())))
+	{
+		return FloatingChangeResult::Failed;
+	}
+
+	if (!toggle) {
+		const auto overrideMatches = floating ? m.override == Override::Float
+		                                      : m.override == Override::Tile;
+		const auto stateMatches = floating ? m.layout == nullptr : m.layout != nullptr;
+		if (overrideMatches && stateMatches) return FloatingChangeResult::Noop;
+	}
+
+	const auto wasTiled = m.layout != nullptr;
 	m.override = floating ? Override::Float : Override::Tile;
 	if (!floating) m.autoFloat = false;
 	// A manual float or tile ends any automatic admission wait.
@@ -3732,7 +4065,14 @@ bool TilingManager::setFloating(TrackedWindow* window, bool floating, bool toggl
 	m.terminalAdmissionAt = 0;
 
 	this->markWindow(window);
-	return true;
+	if (!floating && !wasTiled) {
+		const auto state = this->stateOf(m);
+		if (state == State::Out) return FloatingChangeResult::Failed;
+		if (state == State::Hidden || state == State::Suspended) {
+			return FloatingChangeResult::Deferred;
+		}
+	}
+	return FloatingChangeResult::Changed;
 }
 
 bool TilingManager::beginEdgeDrag(TrackedWindow* window, bool left, bool top) {
