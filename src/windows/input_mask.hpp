@@ -66,6 +66,7 @@ public:
 	// Test seam: the report window's recording state, observable without a
 	// message window, an installed hook or a tracker instance.
 	static LateReportState lateReportStateForTesting();
+	static void dispatchLateReportForTesting() { startLateReport(); }
 
 	static LRESULT CALLBACK dispatchMouseHookForTesting(int code, WPARAM message, LPARAM data) {
 		return mouseHookProc(code, message, data);
