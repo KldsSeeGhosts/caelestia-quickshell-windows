@@ -143,16 +143,22 @@ private slots:
 		InputMaskTracker::instance()->setCursorForTesting(inside);
 		ShowProbe probe {.outside = outside};
 		QVERIFY(SetPropW(this->overlay, PROBE_PROPERTY, &probe));
-		probe.original = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(
-		    this->overlay, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&probeShow)
-		));
+		probe.original = reinterpret_cast<WNDPROC>(
+		    SetWindowLongPtrW(this->overlay, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&probeShow))
+		);
 		this->panel->setVisibleDirect(true);
 		SetWindowLongPtrW(this->overlay, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(probe.original));
 		RemovePropW(this->overlay, PROBE_PROPERTY);
 		QVERIFY(probe.sawShow);
 		QVERIFY(probe.through);
 		QCOMPARE(probe.hit, this->underlay);
-		QCOMPARE(WindowFromPoint(inside), this->overlay);
+		QVERIFY(!transparent(this->overlay));
+		// Qt's software renderer must present alpha pixels before a
+		// layered window can receive input even with its input style clear.
+		QTRY_COMPARE(WindowFromPoint(inside), this->overlay);
+		// With the tracker set to an inside point, the nonzero-alpha pixel
+		// outside the input mask is present on the HWND as well.
+		QCOMPARE(WindowFromPoint(outside), this->overlay);
 
 		InputMaskTracker::instance()->setCursorForTesting(outside);
 		QVERIFY(transparent(this->overlay));
@@ -161,7 +167,9 @@ private slots:
 
 		const auto frame = this->window->grabWindow();
 		QVERIFY(!frame.isNull());
-		QCOMPARE(frame.pixelColor(frame.width() * 2 / 3, frame.height() * 2 / 3), FILL_COLOR);
+		const auto pixel = frame.pixelColor(frame.width() * 2 / 3, frame.height() * 2 / 3);
+		QCOMPARE(pixel.alpha(), FILL_COLOR.alpha());
+		QCOMPARE(pixel, frame.pixelColor(frame.width() / 12, frame.height() / 12));
 	}
 
 	void nativeRegionRoutesWhileWindowThreadIsBlocked() {
@@ -174,6 +182,7 @@ private slots:
 		const auto hole = this->pointAt(15, 15);
 		const auto outside = this->pointAt(80, 80);
 		const POINT beforeEdge {this->pointAt(7, 10).x - 1, inside.y};
+		QTRY_COMPARE(WindowFromPoint(inside), this->overlay);
 		auto* desktop = GetThreadDesktop(GetCurrentThreadId());
 		std::array<HWND, 5> hits {};
 		bool attached = false;
@@ -182,8 +191,13 @@ private slots:
 			if (!attached) return;
 			// These are Win32 hit tests, not clicks. The owning thread
 			// is blocked in join() and cannot process window messages.
-			hits = {WindowFromPoint(inside), WindowFromPoint(hole), WindowFromPoint(outside),
-			        WindowFromPoint(beforeEdge), WindowFromPoint(inside)};
+			hits = {
+			    WindowFromPoint(inside),
+			    WindowFromPoint(hole),
+			    WindowFromPoint(outside),
+			    WindowFromPoint(beforeEdge),
+			    WindowFromPoint(inside)
+			};
 		});
 		probe.join();
 
@@ -221,8 +235,10 @@ private slots:
 private:
 	POINT pointAt(int x, int y) const {
 		auto scale = this->window->devicePixelRatio();
-		return {this->bounds.left + static_cast<LONG>(std::ceil(x * scale)),
-		        this->bounds.top + static_cast<LONG>(std::ceil(y * scale))};
+		return {
+		    this->bounds.left + static_cast<LONG>(std::ceil(x * scale)),
+		    this->bounds.top + static_cast<LONG>(std::ceil(y * scale))
+		};
 	}
 
 	std::unique_ptr<QuickshellScreenInfo> screen;
