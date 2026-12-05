@@ -108,6 +108,9 @@ struct FakeWindow {
 	COLORREF borderColour = 0xffffffff;
 	int borderWrites = 0;
 	bool refuseNextBorder = false;
+	DWM_WINDOW_CORNER_PREFERENCE cornerPreference = DWMWCP_DEFAULT;
+	int cornerWrites = 0;
+	bool refuseCornerRead = false;
 };
 
 struct MonitorRects {
@@ -143,7 +146,7 @@ struct FakeDesktop {
 
 inline FakeDesktop fakeDesktop;
 inline qint64 tilingNow() { return fakeDesktop.now; }
-inline bool borderColoursSupported() { return fakeDesktop.borderSupported; }
+inline DWORD windowsBuild() { return fakeDesktop.borderSupported ? 22000 : 19045; }
 
 inline RECT toRECT(const QRect& r) { return {r.x(), r.y(), r.x() + r.width(), r.y() + r.height()}; }
 inline QRect toQRect(const RECT& r) { return {r.left, r.top, r.right - r.left, r.bottom - r.top}; }
@@ -241,11 +244,23 @@ inline HRESULT DwmGetWindowAttribute(HWND h, DWORD attribute, void* r, DWORD siz
 		    : window.cloak == FakeWindow::Cloak::Shell ? DWM_CLOAKED_SHELL : 0;
 		return S_OK;
 	}
+	if (attribute == DWMWA_WINDOW_CORNER_PREFERENCE && size == sizeof(DWM_WINDOW_CORNER_PREFERENCE)) {
+		if (window.refuseCornerRead) return E_FAIL;
+		*static_cast<DWM_WINDOW_CORNER_PREFERENCE*>(r) = window.cornerPreference;
+		return S_OK;
+	}
 	qFatal("Unexpected native DWM query in fixture");
 }
 inline HRESULT DwmSetWindowAttribute(HWND h, DWORD attribute, const void* value, DWORD size) {
-	if (attribute != 34 || size != sizeof(COLORREF)) qFatal("Unexpected native DWM write in fixture");
 	auto& window = fakeWindow(h);
+	if (attribute == DWMWA_WINDOW_CORNER_PREFERENCE && size == sizeof(DWM_WINDOW_CORNER_PREFERENCE)) {
+		window.cornerPreference = *static_cast<const DWM_WINDOW_CORNER_PREFERENCE*>(value);
+		window.cornerWrites++;
+		return S_OK;
+	}
+	if (attribute != DWMWA_BORDER_COLOR || size != sizeof(COLORREF)) {
+		qFatal("Unexpected native DWM write in fixture");
+	}
 	if (window.refuseNextBorder) {
 		window.refuseNextBorder = false;
 		return E_FAIL;
@@ -539,7 +554,12 @@ public:
 		}
 		return nullptr;
 	}
-	TrackedWindow* windowFor(HWND) const { return nullptr; }
+	TrackedWindow* windowFor(HWND hwnd) const {
+		for (auto* window: fixtures) {
+			if (window->hwnd() == hwnd) return window;
+		}
+		return nullptr;
+	}
 	QScreen* screenFor(HMONITOR monitor) const {
 		auto* screen = screenForMonitor(monitor);
 		return screen != nullptr ? screen : QGuiApplication::primaryScreen();
