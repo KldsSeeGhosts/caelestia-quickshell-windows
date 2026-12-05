@@ -13,6 +13,7 @@
 #include "../hyprland/pin_support.hpp"
 #include "../tiling.hpp"
 #include "../tiling_scope.hpp"
+#include "../window_decorations.hpp"
 #include "tiling_fake_desktop.hpp"
 
 namespace qs::windows {
@@ -42,6 +43,7 @@ class TilingManagerTest: public QObject {
 	Q_OBJECT;
 
 	TilingManager* manager = nullptr;
+	DecorationManager* decorations = nullptr;
 	QList<TrackedWindow*> windows;
 
 	TrackedWindow* add(quintptr id, QString app = QStringLiteral("editor")) {
@@ -1227,8 +1229,9 @@ private slots:
 		}
 	}
 
-	void framedFullscreenDropsTilerBorderWithoutMoving() {
+	void framedFullscreenHidesBorderWithoutMoving() {
 		auto* browser = add(1, QStringLiteral("dia"));
+		emit WindowTracker::instance()->windowAdded(browser);
 		fakeDesktop.active = browser->hwnd();
 		manager->setActiveBorderColour(QColor("#123456"));
 		enable();
@@ -1243,7 +1246,7 @@ private slots:
 		native.fullscreen = true;
 		emit browser->fullscreenChanged();
 		manager->sync();
-		QCOMPARE(native.borderColour, COLORREF(0xffffffff));
+		QCOMPARE(native.borderColour, COLORREF(DWMWA_COLOR_NONE));
 		QCOMPARE(native.borderWrites, writes + 1);
 		for (int i = 0; i < 4; i++) {
 			manager->markWindow(browser);
@@ -1517,11 +1520,13 @@ private slots:
 		fakeDesktop = {};
 		WindowTracker::instance()->fakeDesktops.fixtures = {VirtualDesktops::Desktop {}};
 		WindowTracker::instance()->fakeDesktops.refuseMoves = false;
+		decorations = DecorationManager::instance();
 		manager = new TilingManager(QStringLiteral("Local\\QuickshellTiling-fixture"));
 	}
 	void cleanup() {
 		manager->setEnabled(false);
 		delete manager;
+		delete decorations;
 		qDeleteAll(windows);
 		windows.clear();
 		WindowTracker::instance()->fixtures.clear();
@@ -1641,6 +1646,41 @@ private slots:
 		const auto writes = fakeWindow(a->hwnd()).borderWrites;
 		enable();
 		QCOMPARE(fakeWindow(a->hwnd()).borderWrites, writes);
+	}
+
+	void fullscreenBorderWinsOverTiling() {
+		auto* window = add(1);
+		auto* tracker = WindowTracker::instance();
+		emit tracker->windowAdded(window);
+		auto& native = fakeWindow(window->hwnd());
+		fakeDesktop.active = window->hwnd();
+		decorations->setActiveColor(QColor("#112233"));
+		decorations->setBorders(QStringLiteral("colors"));
+		manager->setActiveBorderColour(QColor("#445566"));
+		enable();
+		QCOMPARE(native.borderColour, COLORREF(RGB(68, 85, 102)));
+
+		const auto tiledFrame = native.frame;
+		native.frame = fakeDesktop.monitors.first().monitor;
+		native.fullscreen = true;
+		emit window->fullscreenChanged();
+		QCOMPARE(native.borderColour, COLORREF(DWMWA_COLOR_NONE));
+
+		// Refresh, release and reacquire the tiler's colour while fullscreen.
+		const auto writes = native.borderWrites;
+		manager->sync();
+		manager->setActiveBorderColour(QColor("#778899"));
+		manager->setBorderColours(false);
+		manager->setBorderColours(true);
+		QCOMPARE(native.borderWrites, writes);
+		QCOMPARE(native.borderColour, COLORREF(DWMWA_COLOR_NONE));
+
+		native.frame = tiledFrame;
+		native.fullscreen = false;
+		emit window->fullscreenChanged();
+		QCOMPARE(native.borderColour, COLORREF(RGB(119, 136, 153)));
+		manager->setBorderColours(false);
+		QCOMPARE(native.borderColour, COLORREF(RGB(17, 34, 51)));
 	}
 
 	// A foreground event repaints only the window losing focus and the one

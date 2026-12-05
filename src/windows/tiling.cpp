@@ -20,7 +20,6 @@
 #include <qlogging.h>
 #include <qloggingcategory.h>
 #include <qobject.h>
-#include <qoperatingsystemversion.h>
 #include <qpoint.h>
 #include <qrect.h>
 #include <qregularexpression.h>
@@ -43,6 +42,7 @@
 #endif
 #include "fullscreen_geometry.hpp"
 #include "system_surface.hpp"
+#include "window_decorations.hpp"
 
 #ifdef QS_ELEVATED_HELPER_CLIENT
 #include "elevated_helper/client.hpp"
@@ -129,10 +129,6 @@ tiling::WindowIdentity persistenceIdentity(TrackedWindow* window) {
 qint64 tilingNow() {
 	return std::chrono::duration_cast<std::chrono::milliseconds>(
 	    std::chrono::steady_clock::now().time_since_epoch()).count();
-}
-bool borderColoursSupported() {
-	return QOperatingSystemVersion::current()
-	    >= QOperatingSystemVersion(QOperatingSystemVersion::Windows, 10, 0, 22000);
 }
 #endif
 
@@ -498,7 +494,11 @@ public:
 } // namespace
 
 TilingManager* TilingManager::instance() {
-	static auto* instance = new TilingManager(); // NOLINT
+	static auto* instance = []() {
+		// Fullscreen decorations also apply when tiling is disabled.
+		DecorationManager::instance();
+		return new TilingManager();
+	}(); // NOLINT
 	return instance;
 }
 
@@ -673,12 +673,9 @@ void TilingManager::setInactiveBorderColour(const QColor& colour) {
 
 void TilingManager::restoreBorderColour(Managed& m) {
 	if (!m.borderColour) return;
-	if (IsWindow(m.window->hwnd())) {
-		const COLORREF colour = DWMWA_COLOR_DEFAULT;
-		if (FAILED(DwmSetWindowAttribute(m.window->hwnd(), DWMWA_BORDER_COLOR, &colour, sizeof(colour)))) {
-			this->borderRetryNeeded = true;
-			return;
-		}
+	if (!DecorationManager::instance()->setTilingBorder(m.window, std::nullopt)) {
+		this->borderRetryNeeded = true;
+		return;
 	}
 	m.borderColour.reset();
 }
@@ -688,7 +685,7 @@ void TilingManager::restoreBorderColours() {
 }
 
 void TilingManager::refreshBorderColours() {
-	if (!borderColoursSupported()) return;
+	if (!DecorationManager::supported()) return;
 	auto* active = this->tracker != nullptr ? this->tracker->activeWindow() : nullptr;
 	this->lastBorderFocused = active;
 	this->borderRetryNeeded = false;
@@ -698,7 +695,7 @@ void TilingManager::refreshBorderColours() {
 void TilingManager::refreshBorderColour(Managed& m, TrackedWindow* active) {
 	auto* window = m.window;
 	if (!this->mEnabled || !this->mBorderColours || m.layout == nullptr
-	    || window->fullscreen() || this->fullscreenLike(m)
+	    || (!window->fullscreen() && this->fullscreenLike(m))
 	    || this->stateOf(m) == State::Out)
 	{
 		this->restoreBorderColour(m);
@@ -711,10 +708,7 @@ void TilingManager::refreshBorderColour(Managed& m, TrackedWindow* active) {
 	}
 	auto native = RGB(colour.red(), colour.green(), colour.blue());
 	if (m.borderColour == native) return;
-	if (SUCCEEDED(
-	        DwmSetWindowAttribute(window->hwnd(), DWMWA_BORDER_COLOR, &native, sizeof(native))
-	    ))
-	{
+	if (DecorationManager::instance()->setTilingBorder(window, native)) {
 		m.borderColour = native;
 	} else {
 		// A failed inactive write can leave the old foreground border painted.
@@ -2696,7 +2690,7 @@ void TilingManager::onActiveWindowChanged() {
 	// already the inactive colour.
 	if (this->borderRetryNeeded) {
 		this->refreshBorderColours();
-	} else if (borderColoursSupported()) {
+	} else if (DecorationManager::supported()) {
 		const auto refresh = [this, window](TrackedWindow* target) {
 			auto iter = this->managed.find(target);
 			if (iter != this->managed.end()) this->refreshBorderColour(iter->second, window);

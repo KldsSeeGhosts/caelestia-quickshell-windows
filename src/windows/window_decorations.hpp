@@ -2,9 +2,10 @@
 
 #include <qt_windows.h>
 
+#include <optional>
+
 #include <qcolor.h>
 #include <qhash.h>
-#include <qlist.h>
 #include <qobject.h>
 #include <qstring.h>
 #include <qtclasshelpermacros.h>
@@ -27,6 +28,9 @@ public:
 	[[nodiscard]] static bool supported();
 	static void restoreForCrash();
 
+	// A null colour releases the tiler's claim without changing the other owners.
+	bool setTilingBorder(TrackedWindow* window, std::optional<COLORREF> color);
+
 	[[nodiscard]] QString borders() const { return this->mBorders; }
 	void setBorders(const QString& borders);
 	[[nodiscard]] QColor activeColor() const { return this->mActiveColor; }
@@ -48,30 +52,30 @@ private:
 	enum class BorderMode : quint8 { System, Colors, None };
 
 	struct Applied {
-		bool border = false;
-		bool corner = false;
-		COLORREF color = 0;
-		DWORD preference = 0;
+		std::optional<COLORREF> tilingBorder;
+		std::optional<COLORREF> border;
+		std::optional<DWORD> corner;
+		DWORD originalCorner = 0;
+		int crashSlot = -1;
 	};
 
 	[[nodiscard]] BorderMode borderMode() const;
 	[[nodiscard]] DWORD cornerPreference() const;
-	[[nodiscard]] bool overriding() const;
 
-	void update();
-	void start();
-	void stop();
+	void watch(TrackedWindow* window);
 	void applyAll();
-	void apply(TrackedWindow* window);
+	void apply(TrackedWindow* window, bool fullscreenChanged = false);
+	bool applyBorder(TrackedWindow* window, Applied& state, bool force = false);
+	void applyCorner(TrackedWindow* window, Applied& state, bool fullscreenChanged);
+	void prune(HWND hwnd, const Applied& state);
 	void forget(TrackedWindow* window);
+	void restore(HWND hwnd, const Applied& state);
 	void restoreAll();
 	void onActiveWindowChanged();
 
 	WindowTracker* tracker = nullptr;
-	QList<QMetaObject::Connection> connections;
 	QHash<HWND, Applied> applied;
 	HWND lastActive = nullptr;
-	bool running = false;
 
 	QString mBorders = QStringLiteral("system");
 	QColor mActiveColor;

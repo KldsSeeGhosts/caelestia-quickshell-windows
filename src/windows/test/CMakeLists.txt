@@ -37,13 +37,13 @@ set(QS_SHARED_TEST_SOURCES
 	capture_device capture_format capture_texture
 	system/brightness system/gamma services/pipewire/pw_node services/pipewire/pw_types
 	services/message_window native_desktop_accessor virtual_desktops desktop_host tiling
-	system/network system/network_wifi_item system/clipboard window_stack
+	system/network system/network_wifi_item system/clipboard window_stack window_decorations
 )
 set(QS_SHARED_TEST_MOC_SOURCES
 	../core/model ../core/qmlscreen screen_identity startup fullscreen_occluders
 	tiling_scope panel_effects virtual_desktops desktop_host tiling
 	system/brightness system/gamma system/network system/network_wifi_item
-	services/pipewire/pw_node services/pipewire/pw_types system/clipboard
+	services/pipewire/pw_node services/pipewire/pw_types system/clipboard window_decorations
 )
 foreach(source IN LISTS QS_SHARED_TEST_SOURCES)
 	string(MAKE_C_IDENTIFIER "fixture_${source}" library)
@@ -59,7 +59,7 @@ foreach(source IN LISTS QS_SHARED_TEST_SOURCES)
 	# executable-local. Never reuse these archives in a production target.
 	if(source MATCHES "^(native_desktop_accessor|virtual_desktops|desktop_host|system/network|process_launch)$")
 		target_compile_definitions(${library} PRIVATE QS_TEST)
-	elseif(source STREQUAL "tiling")
+	elseif(source MATCHES "^(tiling|window_decorations)$")
 		target_compile_definitions(${library} PRIVATE QS_TILING_FAKE_DESKTOP)
 	elseif(source STREQUAL "util")
 		target_link_libraries(${library} PRIVATE fixture_input_timing)
@@ -73,6 +73,7 @@ endforeach()
 # dependency transitive for every native fixture that links fixture_util.
 target_link_libraries(fixture_util PUBLIC fixture_launch_request)
 target_link_libraries(fixture_launch_request PRIVATE ole32)
+target_link_libraries(fixture_tiling PRIVATE fixture_window_decorations)
 
 function(qs_route_test_sources local_sources shared_libraries)
 	get_property(paths GLOBAL PROPERTY QS_SHARED_TEST_PATHS)
@@ -557,6 +558,11 @@ foreach(suite IN ITEMS tiling_manager tiling_drag tiling_reload)
 		LIBRARIES Qt6::Gui Qt6::GuiPrivate Qt6::Qml Qt6::Test
 	)
 endforeach()
+
+qs_windows_test(PORTABLE window_decorations WIN32_DEFS
+	SOURCES ${QS_WINDOWS_SRC}/window_decorations.cpp
+	LIBRARIES Qt6::Gui Qt6::Test
+)
 
 qs_windows_test(PORTABLE pw_audio_control WIN32_DEFS
 	SOURCES
@@ -1180,7 +1186,7 @@ qs_add_portable_runner(portable_runtime SUITES
 	elevated_helper
 )
 qs_add_portable_runner(portable_tiling SUITES
-	tiling_layout tiling_observability tiling_manager tiling_drag tiling_reload
+	tiling_layout tiling_observability tiling_manager tiling_drag tiling_reload window_decorations
 	EXTRA_OBJECTS qs_tiling_fakes
 )
 qs_add_portable_runner(portable_services SUITES
@@ -1403,7 +1409,7 @@ set(QS_TESTS_PORTABLE
 	tiling_layout dispatcher virtual_desktops hotkeys_routing hotkeys_routing_taskbar_filter
 	keyboard_hook keyboard_hook_taskbar_filter input_timing input_settings input_mask
 	bt_pairing_policy mpris_status mpris_art_cache pw_audio_control
-	upower_status tiling_observability tiling_manager tiling_drag tiling_reload
+	upower_status tiling_observability tiling_manager tiling_drag tiling_reload window_decorations
 	transition_trace foreground_observer activation_policy fullscreen_app_state
 	panel_topmost panel_focus_style power_profiles brightness_route display_identity
 	window_action
