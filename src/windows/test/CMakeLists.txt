@@ -559,6 +559,11 @@ foreach(suite IN ITEMS tiling_manager tiling_drag tiling_reload)
 	)
 endforeach()
 
+qs_windows_test(PORTABLE window_decorations WIN32_DEFS
+	SOURCES ${QS_WINDOWS_SRC}/window_decorations.cpp
+	LIBRARIES Qt6::Gui Qt6::Test
+)
+
 qs_windows_test(PORTABLE pw_audio_control WIN32_DEFS
 	SOURCES
 		${QS_WINDOWS_SRC}/services/pipewire/pw_node.cpp
@@ -1181,7 +1186,7 @@ qs_add_portable_runner(portable_runtime SUITES
 	elevated_helper
 )
 qs_add_portable_runner(portable_tiling SUITES
-	tiling_layout tiling_observability tiling_manager tiling_drag tiling_reload
+	tiling_layout tiling_observability tiling_manager tiling_drag tiling_reload window_decorations
 	EXTRA_OBJECTS qs_tiling_fakes
 )
 qs_add_portable_runner(portable_services SUITES
@@ -1404,7 +1409,7 @@ set(QS_TESTS_PORTABLE
 	tiling_layout dispatcher virtual_desktops hotkeys_routing hotkeys_routing_taskbar_filter
 	keyboard_hook keyboard_hook_taskbar_filter input_timing input_settings input_mask
 	bt_pairing_policy mpris_status mpris_art_cache pw_audio_control
-	upower_status tiling_observability tiling_manager tiling_drag tiling_reload
+	upower_status tiling_observability tiling_manager tiling_drag tiling_reload window_decorations
 	transition_trace foreground_observer activation_policy fullscreen_app_state
 	panel_topmost panel_focus_style power_profiles brightness_route display_identity
 	window_action
