@@ -101,6 +101,16 @@ struct LaunchCommand {
     const LaunchDeadline& deadline
 );
 
+// Ordinary open of a catalog-proven Start Menu link. Each launch helper validates
+// the source again before handing it to the shell. Windows reads the link's
+// arguments and working directory, not values cached from its old target.
+[[nodiscard]] LaunchResult openStartMenuShortcutWithin(
+    const QString& path,
+    const QString& arguments,
+    const QString& workingDirectory,
+    const LaunchDeadline& deadline
+);
+
 // Packaged-app activation is isolated for the same reason as Explorer and
 // ShellExecute: a hung activation helper is terminated instead of occupying a
 // launcher worker forever.
@@ -164,6 +174,8 @@ struct FileLocationRequest {
 );
 
 namespace detail {
+
+[[nodiscard]] bool isStartMenuShortcutPath(const QString& path, const QStringList& programRoots);
 
 #ifdef QS_TEST
 void setValidateElevatedTargetHookForTest(const std::function<void()>& hook);

@@ -5,6 +5,7 @@
 #include <objbase.h>
 #include <exdisp.h>
 #include <propkey.h>
+#include <propvarutil.h>
 #include <shellapi.h>
 #include <shldisp.h>
 #include <shlobj.h>
@@ -28,6 +29,7 @@
 #include <qtenvironmentvariables.h>
 
 #include "../core/common.hpp"
+#include "known_folders.hpp"
 
 using Microsoft::WRL::ComPtr;
 
@@ -44,6 +46,7 @@ constexpr auto SHELL_OPEN_HELPER_ARG = "--internal-windows-shell-open";
 constexpr auto EXPLORER_OPEN_HELPER_ARG = "--internal-windows-explorer-open";
 constexpr auto ACTIVATE_TOKEN_HELPER_ARG = "--internal-windows-activate-token";
 constexpr auto OPEN_LOCATION_HELPER_ARG = "--internal-windows-open-location";
+constexpr auto START_MENU_SHORTCUT_ARG = L"start-menu-shortcut";
 constexpr DWORD HELPER_REAP_TIMEOUT_MS = 1000;
 
 #ifdef QS_TEST
@@ -475,6 +478,82 @@ QString takeLocationComString(PWSTR raw) {
 	return str;
 }
 
+bool unambiguousDosPath(QStringView path) {
+	if (path.size() < 4 || path[1] != u':' || path[2] != u'/' || !path[0].isLetter()) return false;
+	for (const auto& part: path.sliced(3).split(u'/')) {
+		if (part.isEmpty() || part.endsWith(u'.') || part.endsWith(u' ')) return false;
+		for (const auto ch: part) {
+			if (ch.unicode() < 32 || QStringView(u"<>:\"\\|?*").contains(ch)) return false;
+		}
+	}
+	return true;
+}
+
+QString testStartMenuRoot() {
+#ifdef QS_TEST
+	return qEnvironmentVariable("QS_TEST_START_MENU_ROOT");
+#else
+	return {};
+#endif
+}
+
+DWORD validateStartMenuShortcut(const QString& path) {
+	const auto testRoot = testStartMenuRoot();
+	const auto roots = testRoot.isEmpty()
+	    ? QStringList {knownFolderPath(FOLDERID_Programs), knownFolderPath(FOLDERID_CommonPrograms)}
+	    : QStringList {testRoot};
+	if (!detail::isStartMenuShortcutPath(path, roots)) return ERROR_INVALID_NAME;
+
+	const auto dosPath = QDir::fromNativeSeparators(path);
+	const auto wide = dosPath.toStdWString();
+	auto component = wide.substr(0, 3);
+	component[2] = L'\\';
+	if (GetDriveTypeW(component.c_str()) != DRIVE_FIXED) return ERROR_ACCESS_DENIED;
+	// Check the link and every ancestor before allowing ShellExecute to see the
+	// path. Do not follow junctions, symlinks, or a redirected network menu.
+	for (const auto& part: dosPath.sliced(3).split(u'/')) {
+		if (component.back() != L'\\') component += L'\\';
+		component += part.toStdWString();
+		const auto attrs = GetFileAttributesW(component.c_str());
+		if (attrs == INVALID_FILE_ATTRIBUTES) return GetLastError();
+		const auto isLast = component.size() == wide.size();
+		if ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+		    || ((attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) == isLast)
+		{
+			return ERROR_ACCESS_DENIED;
+		}
+	}
+
+	ComPtr<IShellLinkW> link;
+	ComPtr<IPersistFile> persist;
+	ComPtr<IPropertyStore> store;
+	if (FAILED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&link)))
+	    || FAILED(link.As(&persist)) || FAILED(persist->Load(component.c_str(), STGM_READ))
+	    || FAILED(link.As(&store)))
+	{
+		return ERROR_INVALID_DATA;
+	}
+
+	// The same path may be rewritten, but it must still represent a desktop
+	// shortcut without an explicit AppUserModelID. Leave custom and packaged
+	// identities to their existing AppsFolder routes.
+	PROPVARIANT explicitId {};
+	const auto hr = store->GetValue(PKEY_AppUserModel_ID, &explicitId);
+	const auto isImplicit = SUCCEEDED(hr) && explicitId.vt == VT_EMPTY;
+	PropVariantClear(&explicitId);
+	return isImplicit ? ERROR_SUCCESS : ERROR_INVALID_DATA;
+}
+
+bool hasUnelevatedLaunchToken() {
+	HANDLE token = nullptr;
+	if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return false;
+	TOKEN_ELEVATION elevation {};
+	DWORD size = 0;
+	const auto ok = GetTokenInformation(token, TokenElevation, &elevation, sizeof(elevation), &size);
+	CloseHandle(token);
+	return ok && elevation.TokenIsElevated == 0;
+}
+
 struct LocationLinkIdentity {
 	QString aumid;
 	QString target;
@@ -639,7 +718,8 @@ LaunchResult cleanShellExecute(
     const QString& workingDirectory,
     bool invokeIdList,
     std::wstring& environment,
-    const LaunchDeadline& deadline
+    const LaunchDeadline& deadline,
+    bool startMenuShortcut = false
 ) {
 	// ShellExecuteExW cannot take an environment block. Re-enter the same
 	// executable before CLI/GUI initialization, with no inherited handles, and
@@ -650,7 +730,8 @@ LaunchResult cleanShellExecute(
 	const auto isolated = detail::runIsolatedLaunchProcess(
 	    executable,
 	    {QString::fromLatin1(SHELL_OPEN_HELPER_ARG),
-	     invokeIdList ? QStringLiteral("1") : QStringLiteral("0"),
+	     startMenuShortcut ? QString::fromWCharArray(START_MENU_SHORTCUT_ARG)
+	                       : invokeIdList ? QStringLiteral("1") : QStringLiteral("0"),
 	     target,
 	     arguments,
 	     workingDirectory},
@@ -732,15 +813,18 @@ LaunchResult explorerOpen(
     const QString& target,
     const QString& args,
     const QString& directory,
-    const LaunchDeadline& deadline
+    const LaunchDeadline& deadline,
+    bool startMenuShortcut = false
 ) {
 	const auto executable = QDir::toNativeSeparators(QCoreApplication::applicationFilePath());
 	if (executable.isEmpty()) return detail::launchResultForError(ERROR_FILE_NOT_FOUND);
 	auto environment = cleanEnvironmentBlock();
 	const auto helperDirectory = QDir::toNativeSeparators(QFileInfo(executable).absolutePath());
+	QStringList request {QString::fromLatin1(EXPLORER_OPEN_HELPER_ARG), target, args, directory};
+	if (startMenuShortcut) request.append(QString::fromWCharArray(START_MENU_SHORTCUT_ARG));
 	const auto isolated = detail::runIsolatedLaunchProcess(
 	    executable,
-	    {QString::fromLatin1(EXPLORER_OPEN_HELPER_ARG), target, args, directory},
+	    request,
 	    environment,
 	    deadline,
 	    helperDirectory
@@ -753,6 +837,19 @@ LaunchResult explorerOpen(
 } // namespace
 
 namespace detail {
+
+bool isStartMenuShortcutPath(const QString& path, const QStringList& programRoots) {
+	const auto normalized = QDir::fromNativeSeparators(path);
+	if (!normalized.endsWith(QStringLiteral(".lnk"), Qt::CaseInsensitive)
+	    || !unambiguousDosPath(normalized))
+	{
+		return false;
+	}
+	return std::ranges::any_of(programRoots, [&normalized](const QString& root) {
+		const auto prefix = QDir::fromNativeSeparators(root);
+		return unambiguousDosPath(prefix) && normalized.startsWith(prefix + u'/', Qt::CaseInsensitive);
+	});
+}
 
 namespace {
 
@@ -944,10 +1041,12 @@ std::optional<DWORD> runShellOpenHelper(int argc, char** argv) {
 	QString directory;
 	auto locationRequest = FileLocationRequest();
 	auto invokeIdList = false;
+	auto startMenuShortcut = false;
 	auto valid = false;
 	if (shellMode) {
-		valid = count == 6 && (std::wcscmp(args[2], L"0") == 0 || std::wcscmp(args[2], L"1") == 0)
-		    && args[3][0] != L'\0';
+		startMenuShortcut = count == 6 && std::wcscmp(args[2], START_MENU_SHORTCUT_ARG) == 0;
+		valid = count == 6 && args[3][0] != L'\0'
+		    && (startMenuShortcut || std::wcscmp(args[2], L"0") == 0 || std::wcscmp(args[2], L"1") == 0);
 		if (valid) {
 			invokeIdList = args[2][0] == L'1';
 			target = QString::fromWCharArray(args[3]);
@@ -974,7 +1073,8 @@ std::optional<DWORD> runShellOpenHelper(int argc, char** argv) {
 		}
 	} else {
 		const auto expected = activateMode ? 4 : 5;
-		valid = count == expected && args[2][0] != L'\0';
+		startMenuShortcut = explorerMode && count == 6 && std::wcscmp(args[5], START_MENU_SHORTCUT_ARG) == 0;
+		valid = (count == expected || startMenuShortcut) && args[2][0] != L'\0';
 		if (valid) {
 			target = QString::fromWCharArray(args[2]);
 			parameters = QString::fromWCharArray(args[3]);
@@ -986,6 +1086,14 @@ std::optional<DWORD> runShellOpenHelper(int argc, char** argv) {
 
 	auto com = ComApartment(COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
 	if (FAILED(com.hr)) return failure(errorForHresult(com.hr));
+
+	if (startMenuShortcut) {
+		// A user can rewrite their Start Menu link at any time. An elevated
+		// launcher may hand it to the user's Explorer, but must not open it
+		// with the launcher's own elevated token if that route fails.
+		if (shellMode && !hasUnelevatedLaunchToken()) return failure(ERROR_ACCESS_DENIED);
+		if (const auto error = validateStartMenuShortcut(target); error != ERROR_SUCCESS) return failure(error);
+	}
 
 	auto result = LaunchResult();
 	if (shellMode) {
@@ -1331,6 +1439,31 @@ LaunchResult shellExecuteTargetWithin(
 		return shellExecuteExTarget(target, arguments, directory, verb, owner, invokeIdList, &deadline);
 	}
 	return detail::launchResultForError(ERROR_NOT_SUPPORTED);
+}
+
+LaunchResult openStartMenuShortcutWithin(
+    const QString& path,
+    const QString& arguments,
+    const QString& workingDirectory,
+    const LaunchDeadline& deadline
+) {
+	if (path.isEmpty() || path.contains(QChar::Null) || arguments.contains(QChar::Null)
+	    || workingDirectory.contains(QChar::Null))
+	{
+		return detail::launchResultForError(ERROR_INVALID_PARAMETER);
+	}
+	const auto directory = defaultWorkingDirectory(workingDirectory);
+	return detail::openWithFallback(
+	    [&] {
+		    // The native fixture exercises the clean helper without sending to the live desktop.
+		    return testStartMenuRoot().isEmpty()
+		        ? explorerOpen(path, arguments, directory, deadline, true)
+		        : LaunchResult();
+	    },
+	    [&](std::wstring environment) {
+		    return cleanShellExecute(path, arguments, directory, false, environment, deadline, true);
+	    }
+	);
 }
 
 LaunchResult launchCommand(const QString& command, const QString& workingDirectory, HWND owner) {
