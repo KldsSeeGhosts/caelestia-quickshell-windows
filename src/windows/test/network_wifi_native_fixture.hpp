@@ -3,6 +3,7 @@
 #include <vector>
 
 #include <qstring.h>
+#include <qstringlist.h>
 
 #include "../system/network_wifi_identity.hpp"
 
@@ -26,13 +27,22 @@ struct State {
 	QString connectedProfile;
 	QString deletedProfile;
 	GUID connectedAdapter {};
+	QStringList launcherKeys;
 	int profileWrites = 0;
 	int connects = 0;
 	int disconnects = 0;
 	int scans = 0;
+	int radioStateQueries = 0;
+	int radioSets = 0;
 	bool overwrite = true;
+	bool adapterPresent = true;
+	bool radioOn = false;
+	GUID radioAdapter {};
+	DOT11_RADIO_STATE requestedSoftwareRadioState = dot11_radio_state_off;
 	DWORD profileResult = ERROR_SUCCESS;
 	DWORD connectResult = ERROR_SUCCESS;
+	DWORD radioQueryResult = ERROR_SUCCESS;
+	DWORD radioSetResult = ERROR_SUCCESS;
 };
 extern State state;
 void reset();

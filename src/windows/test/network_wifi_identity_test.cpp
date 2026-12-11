@@ -27,6 +27,22 @@ QString reason(Network* network) { return network->lastWifiCommand().value("reas
 NetworkWifiNetwork* item(Network* network, int index = 0) {
 	return qobject_cast<NetworkWifiNetwork*>(network->networks()->values().at(index));
 }
+
+std::unique_ptr<Network> openNetwork() {
+	auto network = std::unique_ptr<Network>(Network::createForTesting());
+	network->wifiBackendForTesting()->finishOpenForTesting(
+	    ERROR_SUCCESS,
+	    reinterpret_cast<HANDLE>(1)
+	);
+	return network;
+}
+
+QVariantMap radioResult(const QString& status, const QString& reason) {
+	return {
+	    {QStringLiteral("status"), status},
+	    {QStringLiteral("reason"), reason},
+	};
+}
 } // namespace
 
 class NetworkWifiIdentityTest: public QObject {
@@ -61,6 +77,12 @@ private slots:
 	void acceptedEventPrecedesReentrantCancellation();
 	void adapterRemovalReentryCannotSubmit();
 	void unsolicitedNotificationRefreshesWithoutResult();
+	void radioRequestMissingAdapterIsDeniedWithoutSettings();
+	void radioRequestNativeFailure_data();
+	void radioRequestNativeFailure();
+	void radioRequestAcceptedAndRefreshesRadioState();
+	void radioRequestAcceptanceDoesNotClaimObservedState();
+	void legacyRadioFallbackAndExplicitSettingsRemain();
 };
 
 void NetworkWifiIdentityTest::rawProfile_data() {
@@ -710,6 +732,119 @@ void NetworkWifiIdentityTest::unsolicitedNotificationRefreshesWithoutResult() {
 	QCOMPARE(terminal.count(), 0);
 	QVERIFY(network->lastWifiCommand().isEmpty());
 	QVERIFY(!network->bindableWifiConnecting().value());
+}
+
+void NetworkWifiIdentityTest::radioRequestMissingAdapterIsDeniedWithoutSettings() {
+	wifi_fixture::state.adapterPresent = false;
+	auto network = openNetwork();
+	QVERIFY(!network->bindableWifiAdapterPresent().value());
+
+	const auto result = network->requestWifiRadioEnabled(true);
+	QCOMPARE(result, radioResult(QStringLiteral("denied"), QStringLiteral("no-adapter")));
+	QCOMPARE(wifi_fixture::state.radioSets, 0);
+	QVERIFY(wifi_fixture::state.launcherKeys.isEmpty());
+}
+
+void NetworkWifiIdentityTest::radioRequestNativeFailure_data() {
+	QTest::addColumn<quint32>("error");
+	QTest::addColumn<QString>("reason");
+	QTest::newRow("access-denied") << quint32(ERROR_ACCESS_DENIED)
+	                               << QStringLiteral("access-denied");
+	QTest::newRow("generic-failure") << quint32(ERROR_GEN_FAILURE)
+	                                 << QStringLiteral("request-failed");
+}
+
+void NetworkWifiIdentityTest::radioRequestNativeFailure() {
+	QFETCH(quint32, error);
+	QFETCH(QString, reason);
+	auto network = openNetwork();
+	const auto queriesBeforeSet = wifi_fixture::state.radioStateQueries;
+	wifi_fixture::state.radioSetResult = error;
+
+	const auto result = network->requestWifiRadioEnabled(false);
+	QCOMPARE(result, radioResult(QStringLiteral("denied"), reason));
+	QCOMPARE(wifi_fixture::state.radioSets, 1);
+	QCOMPARE(wifi_fixture::state.radioStateQueries, queriesBeforeSet);
+	QVERIFY(wifi_fixture::state.launcherKeys.isEmpty());
+	QVERIFY(IsEqualGUID(wifi_fixture::state.radioAdapter, wifi_fixture::adapter()));
+	QCOMPARE(
+	    static_cast<int>(wifi_fixture::state.requestedSoftwareRadioState),
+	    static_cast<int>(dot11_radio_state_off)
+	);
+}
+
+void NetworkWifiIdentityTest::radioRequestAcceptedAndRefreshesRadioState() {
+	auto network = openNetwork();
+	QVERIFY(!network->bindableWifiRadioOn().value());
+	const auto queriesBeforeSet = wifi_fixture::state.radioStateQueries;
+	QSignalSpy radioChanges(network.get(), &Network::wifiRadioOnChanged);
+	QVERIFY(
+	    network->metaObject()->indexOfMethod("requestWifiRadioEnabled(bool)") != -1
+	);
+
+	const auto result = network->requestWifiRadioEnabled(true);
+	QCOMPARE(result, radioResult(QStringLiteral("accepted"), QStringLiteral("")));
+	QCOMPARE(wifi_fixture::state.radioSets, 1);
+	QCOMPARE(wifi_fixture::state.radioStateQueries, queriesBeforeSet + 1);
+	QVERIFY(network->bindableWifiRadioOn().value());
+	QCOMPARE(radioChanges.count(), 1);
+	QVERIFY(wifi_fixture::state.launcherKeys.isEmpty());
+	QVERIFY(IsEqualGUID(wifi_fixture::state.radioAdapter, wifi_fixture::adapter()));
+	QCOMPARE(
+	    static_cast<int>(wifi_fixture::state.requestedSoftwareRadioState),
+	    static_cast<int>(dot11_radio_state_on)
+	);
+}
+
+void NetworkWifiIdentityTest::radioRequestAcceptanceDoesNotClaimObservedState() {
+	auto network = openNetwork();
+	wifi_fixture::state.radioQueryResult = ERROR_NOT_FOUND;
+	const auto queriesBeforeSet = wifi_fixture::state.radioStateQueries;
+
+	const auto result = network->requestWifiRadioEnabled(true);
+	QCOMPARE(result, radioResult(QStringLiteral("accepted"), QStringLiteral("")));
+	QCOMPARE(wifi_fixture::state.radioSets, 1);
+	QCOMPARE(wifi_fixture::state.radioStateQueries, queriesBeforeSet + 1);
+	QVERIFY(!network->bindableWifiRadioOn().value());
+	QVERIFY(wifi_fixture::state.launcherKeys.isEmpty());
+}
+
+void NetworkWifiIdentityTest::legacyRadioFallbackAndExplicitSettingsRemain() {
+	wifi_fixture::state.adapterPresent = false;
+	{
+		auto network = openNetwork();
+		network->setWifiRadioEnabled(true);
+		QCOMPARE(wifi_fixture::state.radioSets, 0);
+		QCOMPARE(wifi_fixture::state.launcherKeys.size(), 1);
+		QVERIFY(
+		    wifi_fixture::state.launcherKeys.at(0).contains(QStringLiteral("ms-settings:network-wifi"))
+		);
+	}
+
+	wifi_fixture::reset();
+	{
+		auto network = openNetwork();
+		wifi_fixture::state.radioSetResult = ERROR_ACCESS_DENIED;
+		network->setWifiRadioEnabled(true);
+		QCOMPARE(wifi_fixture::state.radioSets, 1);
+		QCOMPARE(wifi_fixture::state.launcherKeys.size(), 1);
+		QVERIFY(
+		    wifi_fixture::state.launcherKeys.at(0).contains(QStringLiteral("ms-settings:network-wifi"))
+		);
+	}
+
+	wifi_fixture::reset();
+	{
+		auto network = openNetwork();
+		network->setWifiRadioEnabled(true);
+		QCOMPARE(wifi_fixture::state.radioSets, 1);
+		QVERIFY(wifi_fixture::state.launcherKeys.isEmpty());
+		Network::openWifiSettings();
+		QCOMPARE(wifi_fixture::state.launcherKeys.size(), 1);
+		QVERIFY(
+		    wifi_fixture::state.launcherKeys.at(0).contains(QStringLiteral("ms-settings:network-wifi"))
+		);
+	}
 }
 
 QTEST_GUILESS_MAIN(NetworkWifiIdentityTest)

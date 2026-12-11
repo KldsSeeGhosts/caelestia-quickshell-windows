@@ -11,8 +11,18 @@
 #include "../system/network_wifi.hpp"
 #include "../util.hpp"
 
+#ifdef QS_WIFI_NATIVE_FIXTURE
+#include "network_wifi_native_fixture.hpp"
+#endif
+
 namespace qs::windows {
-void runLauncher(qs::windows::LauncherTask, const QString&) { qFatal("Unexpected settings launch in WLAN fixture"); }
+void runLauncher(qs::windows::LauncherTask, const QString& key) {
+#ifdef QS_WIFI_NATIVE_FIXTURE
+	wifi_fixture::state.launcherKeys.append(key);
+#else
+	qFatal("Unexpected settings launch in WLAN fixture");
+#endif
+}
 
 QString launchRequestKey(
     const QString& kind,
@@ -48,6 +58,9 @@ NetworkWifiBackend::~NetworkWifiBackend() = default;
 void NetworkWifiBackend::start() {}
 void NetworkWifiBackend::refreshRadioState() {}
 void NetworkWifiBackend::setRadioEnabled(bool) {}
+WifiRadioSubmission NetworkWifiBackend::submitRadioEnabled(bool) {
+	return WifiRadioSubmission::Failed;
+}
 void NetworkWifiBackend::scan() {}
 void NetworkWifiBackend::refreshAvailableNetworks() {}
 void NetworkWifiBackend::refreshCurrentConnection() {}

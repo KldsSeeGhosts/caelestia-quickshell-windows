@@ -60,9 +60,11 @@ VOID WINAPI WlanFreeMemory(PVOID memory) { std::free(memory); }
 DWORD WINAPI WlanEnumInterfaces(HANDLE, PVOID, PWLAN_INTERFACE_INFO_LIST* output) {
 	auto* list =
 	    static_cast<PWLAN_INTERFACE_INFO_LIST>(std::calloc(1, sizeof(WLAN_INTERFACE_INFO_LIST)));
-	list->dwNumberOfItems = 1;
-	list->InterfaceInfo[0].InterfaceGuid = wifi_fixture::state.selected;
-	list->InterfaceInfo[0].isState = wlan_interface_state_disconnected;
+	list->dwNumberOfItems = wifi_fixture::state.adapterPresent ? 1 : 0;
+	if (wifi_fixture::state.adapterPresent) {
+		list->InterfaceInfo[0].InterfaceGuid = wifi_fixture::state.selected;
+		list->InterfaceInfo[0].isState = wlan_interface_state_disconnected;
+	}
 	*output = list;
 	return ERROR_SUCCESS;
 }
@@ -73,17 +75,50 @@ WlanRegisterNotification(HANDLE, DWORD, BOOL, WLAN_NOTIFICATION_CALLBACK, PVOID,
 DWORD WINAPI WlanQueryInterface(
     HANDLE,
     const GUID*,
-    WLAN_INTF_OPCODE,
+    WLAN_INTF_OPCODE opcode,
     PVOID,
-    PDWORD,
+    PDWORD size,
     PVOID* output,
     PWLAN_OPCODE_VALUE_TYPE
 ) {
 	*output = nullptr;
-	return ERROR_NOT_FOUND;
+	if (opcode != wlan_intf_opcode_radio_state) return ERROR_NOT_FOUND;
+
+	++wifi_fixture::state.radioStateQueries;
+	if (wifi_fixture::state.radioQueryResult != ERROR_SUCCESS)
+		return wifi_fixture::state.radioQueryResult;
+
+	auto* radio = static_cast<PWLAN_RADIO_STATE>(std::calloc(1, sizeof(WLAN_RADIO_STATE)));
+	radio->dwNumberOfPhys = 1;
+	radio->PhyRadioState[0].dwPhyIndex = 0;
+	radio->PhyRadioState[0].dot11SoftwareRadioState =
+	    wifi_fixture::state.radioOn ? dot11_radio_state_on : dot11_radio_state_off;
+	radio->PhyRadioState[0].dot11HardwareRadioState =
+	    wifi_fixture::state.radioOn ? dot11_radio_state_on : dot11_radio_state_off;
+	*size = sizeof(WLAN_RADIO_STATE);
+	*output = radio;
+	return ERROR_SUCCESS;
 }
-DWORD WINAPI WlanSetInterface(HANDLE, const GUID*, WLAN_INTF_OPCODE, DWORD, PVOID, PVOID) {
-	qFatal("Unexpected radio mutation in fixture");
+DWORD WINAPI WlanSetInterface(
+    HANDLE,
+    const GUID* guid,
+    WLAN_INTF_OPCODE opcode,
+    DWORD size,
+    PVOID data,
+    PVOID
+) {
+	if (opcode != wlan_intf_opcode_radio_state || size < sizeof(WLAN_PHY_RADIO_STATE)
+	    || data == nullptr)
+		qFatal("Unexpected interface mutation in fixture");
+
+	auto& state = wifi_fixture::state;
+	++state.radioSets;
+	state.radioAdapter = *guid;
+	const auto* radio = static_cast<const WLAN_PHY_RADIO_STATE*>(data);
+	state.requestedSoftwareRadioState = radio->dot11SoftwareRadioState;
+	if (state.radioSetResult == ERROR_SUCCESS)
+		state.radioOn = radio->dot11SoftwareRadioState == dot11_radio_state_on;
+	return state.radioSetResult;
 }
 DWORD WINAPI WlanScan(HANDLE, const GUID*, PDOT11_SSID, PWLAN_RAW_DATA, PVOID) {
 	++wifi_fixture::state.scans;
