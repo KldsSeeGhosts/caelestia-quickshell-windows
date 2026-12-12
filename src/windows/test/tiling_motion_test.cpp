@@ -1154,8 +1154,11 @@ private slots:
 		fakeDesktop.now += 500;
 		QCOMPARE(manager->stateOf(mD), TilingManager::State::Tiled);
 
-		// Now trigger a swap where apply() precomputes Tiled for both, and while the first
-		// window is placed, the second window re-enters borderless fullscreen.
+		// The tracker still reports fullscreen, so an interactive swap must skip D.
+		// Resize C's split instead to force an apply pass in C, D order.
+		QCOMPARE(manager->classifyInteractive(d), TilingManager::InteractiveTarget::Protected);
+		QVERIFY(manager->swapDirection(Edge::Right));
+		QCOMPARE(mD.layout->tree->ids().first(), TilingManager::idOf(c));
 		TrackedWindow* transitioned2 = nullptr;
 		int movesBefore2 = 0;
 		bool armed2 = true;
@@ -1169,12 +1172,12 @@ private slots:
 			nativeOther.frame = fakeDesktop.monitors[0].monitor;
 			nativeOther.style &= ~WS_THICKFRAME;
 		};
-		QVERIFY(manager->swapDirection(Edge::Right));
+		QVERIFY(manager->resizeTiled(c, 80, 0));
 		QCOMPARE(fireScheduledSyncAndMeasureLatency(), 0);
 		fakeDesktop.onSetWindowPos = nullptr;
 
 		QVERIFY(!armed2);
-		QVERIFY(transitioned2 != nullptr);
+		QCOMPARE(transitioned2, d);
 		QCOMPARE(fakeWindow(transitioned2->hwnd()).moves, movesBefore2);
 		QCOMPARE(fakeWindow(transitioned2->hwnd()).frame, fakeDesktop.monitors[0].monitor);
 		QVERIFY(!manager->managed.at(transitioned2).snapping);
