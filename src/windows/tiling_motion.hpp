@@ -123,6 +123,38 @@ edgeDragScheduleDelayMs(qint64 now, qint64 lastSyncAt, int intervalMs) {
 	return static_cast<int>(intervalMs - elapsed);
 }
 
+enum class MotionStepAction : quint8 {
+	WaitForCadence,
+	WaitForInFlight,
+	SendIntermediate,
+	Finalize,
+};
+
+// Decide what a snapping window should do on a snapTimer tick.
+// - Finalize once elapsed progress reaches 1.0 even if a prior async send has
+//   not landed yet, so the latest target is always sent and verified.
+// - WaitForCadence when this window's own display refresh interval has not
+//   elapsed yet (prevents a faster monitor from over-stepping a slower one).
+// - WaitForInFlight when a prior async SetWindowPos has not been applied yet
+//   (prevents piling up stale intermediate moves in slow applications).
+// - Finalize immediately when the eased step already equals the target rect
+//   and nothing is in flight (avoids sending the final target twice).
+[[nodiscard]] inline MotionStepAction decideMotionStep(
+    qint64 now,
+    qint64 nextStepAt,
+    double progress,
+    bool asyncInFlight,
+    bool reachedTarget,
+    bool changedFromLastSent
+) {
+	if (progress >= 1.0) return MotionStepAction::Finalize;
+	if (now < nextStepAt) return MotionStepAction::WaitForCadence;
+	if (asyncInFlight) return MotionStepAction::WaitForInFlight;
+	if (reachedTarget) return MotionStepAction::Finalize;
+	if (!changedFromLastSent) return MotionStepAction::WaitForCadence;
+	return MotionStepAction::SendIntermediate;
+}
+
 // Conservative axis-aligned zone inside `bounds` that contains `cursor` and
 // does not intersect any rectangle in `obstacles`. Used to cache hover zones
 // in gaps and empty monitor regions during live drags without changing drop

@@ -1997,6 +1997,7 @@ void TilingManager::takeOut(Managed& m) {
 	m.verifying = false;
 	m.fullscreenStyleValid = false;
 	m.fullscreenExitNotBefore = 0;
+	this->clearAsyncState(m);
 	this->unverified.remove(m.window);
 
 	this->markLayout(layout);
@@ -2087,16 +2088,19 @@ void TilingManager::apply(Layout* layout) {
 		auto* window = this->windowOf(id);
 		if (window == nullptr || window == this->dragging) continue;
 
-		const auto state = states.value(window, State::Out);
-		if (state != State::Tiled) continue;
+		if (states.value(window, State::Out) != State::Tiled) continue;
 
 		auto& m = this->managed.at(window);
 		auto parked = scroll != nullptr && scroll->isParked(id);
+		if ((parked || m.offscreen) && this->stateOf(m) != State::Tiled) {
+			this->supersedePlacement(m);
+			continue;
+		}
 		auto restore = QRect();
 		if (parked) restore = clampInto(scroll->visibleBox(id).adjusted(in, in, -in, -in), work);
 		this->markOffscreen(m, parked, restore);
 
-		this->place(m, tileRect(*layout->tree, id, gaps), &state, animate, movingTiles);
+		this->place(m, tileRect(*layout->tree, id, gaps), animate, movingTiles);
 	}
 }
 
@@ -2173,15 +2177,18 @@ QRect TilingManager::tileRect(
 void TilingManager::place(
     Managed& m,
     const QRect& tile,
-    const State* cachedState,
     bool animateInteractive,
     int movingTiles
 ) {
 	auto* hwnd = m.window->hwnd();
 	if (!this->placementAvailable(m)) return;
-	// Re-evaluate just before placement: a fullscreen re-entry can revoke
-	// style-based exit evidence while a layout is waiting to settle.
-	if ((cachedState != nullptr ? *cachedState : this->stateOf(m)) != State::Tiled) return;
+	// Re-evaluate live state just before placement: a fullscreen re-entry or
+	// style-exit revocation can happen after apply() computed layout states or
+	// while an earlier window in the same pass was placed.
+	if (this->stateOf(m) != State::Tiled) {
+		this->supersedePlacement(m);
+		return;
+	}
 
 	// Our own easing moves the frame; leave it alone unless the tile changed.
 	if (m.snapping && tile == m.target) return;
@@ -2195,15 +2202,37 @@ void TilingManager::place(
 	}
 	const auto insets = tiling::motion::insetsFrom(raw, frame);
 	auto now = tilingNow();
+	const auto consumedPendingIntermediate = this->refreshAsyncState(m, frame, now);
 	auto previous = std::exchange(m.observed, frame);
 	if (previous.isValid() && frame != previous) m.changedAt = now;
 
 	if (tile != m.target || m.retryPlacementOnShow) {
+		const auto liveEdgeDrag = this->edgeDragState.window != nullptr
+		    && this->edgeDragState.layout == m.layout;
+		if (liveEdgeDrag && !m.retryPlacementOnShow && m.asyncInFlight) {
+			// A slow window has not applied the previous live resize yet.
+			// Defer instead of stacking stale resizes; re-check at the display cadence.
+			m.edgeDragDeferred = true;
+			if (m.layout != nullptr) {
+				this->dirtyLayouts.insert(m.layout);
+				this->motionLayouts.remove(m.layout);
+				const auto rate =
+				    m.layout->screen != nullptr ? m.layout->screen->refreshRate() : 60.0;
+				this->scheduleInteractive(tiling::motion::stepIntervalMs(rate));
+			}
+			return;
+		}
+		m.edgeDragDeferred = false;
 		m.retryPlacementOnShow = false;
 		const auto committedScreen = m.committedScreen;
 		const auto sameCommittedAssignment = m.layout != nullptr
 		    && committedScreen != nullptr && committedScreen == m.layout->screen;
+		const auto hadActivePlacement = m.verifying || m.snapping || m.settleSince != 0;
 		this->supersedePlacement(m);
+		if (hadActivePlacement) {
+			if (!this->placementAvailable(m)) return;
+			if (this->stateOf(m) != State::Tiled) return;
+		}
 		if (sameCommittedAssignment) m.committedScreen = committedScreen;
 		m.placement.layoutGeneration = ++this->layoutGeneration;
 		m.disposition = PlacementDisposition::Idle;
@@ -2217,12 +2246,15 @@ void TilingManager::place(
 		m.settleSpent = false;
 		m.selfResized = false;
 
-		if (landed(hwnd, frame, tile)) {
+		const auto inFlight = m.asyncInFlight;
+		if (!inFlight && !this->hasUnappliedIntermediate(m, frame) && landed(hwnd, frame, tile)) {
 			this->completePlacement(m, frame);
 			return;
 		}
 		if (animateInteractive) {
-			const auto fromNative = toRECT(frame);
+			const auto effectiveFrom =
+			    inFlight && m.asyncSentFrame.isValid() ? m.asyncSentFrame : frame;
+			const auto fromNative = toRECT(effectiveFrom);
 			const auto toNative = toRECT(tile);
 			const auto* fromMonitor = MonitorFromRect(&fromNative, MONITOR_DEFAULTTONULL);
 			const auto* toMonitor = MonitorFromRect(&toNative, MONITOR_DEFAULTTONULL);
@@ -2235,17 +2267,19 @@ void TilingManager::place(
 			    .sameMonitor = fromMonitor != nullptr && fromMonitor == toMonitor,
 			    .committedCrossMonitor = m.committedScreen != nullptr,
 			    .movingTiles = movingTiles,
-			    .from = frame,
+			    .from = effectiveFrom,
 			    .target = tile,
 			};
 			if (check.eligible()) {
-				this->startInteractiveMotion(m, frame, insets);
+				this->startInteractiveMotion(m, frame, insets, inFlight);
 				return;
 			}
 		}
-		this->send(m, frame, insets, true);
+		this->send(m, frame, insets, true, true);
 		return;
 	}
+
+	m.edgeDragDeferred = false;
 
 	// Outside a user move/size session, tiled windows follow their layout.
 	// A terminal outcome spends this tile's budget. Only a new tile or an
@@ -2261,7 +2295,7 @@ void TilingManager::place(
 		// The window kept its slot. A late landing completes the placement
 		// (a busy app ran the queued move); a later move away from where it
 		// was left is judged again, with the budget it already spent.
-		if (landed(hwnd, frame, tile)) {
+		if (!this->hasUnappliedIntermediate(m, frame) && landed(hwnd, frame, tile)) {
 			m.accepted = QRect();
 			this->completePlacement(m, frame);
 		} else if (frame != m.before && (m.accepted.isNull() || !landed(hwnd, frame, m.accepted))) {
@@ -2271,8 +2305,17 @@ void TilingManager::place(
 	default: return; // Refused, vanished and superseded requests stay final (ERM-609).
 	}
 
-	if (landed(hwnd, frame, tile)) {
+	if (!this->hasUnappliedIntermediate(m, frame) && landed(hwnd, frame, tile)) {
 		this->completePlacement(m, frame);
+		return;
+	}
+
+	// An earlier async intermediate step landed after the final target was sent.
+	// Ignore it while verifying the final move instead of treating it as a self-resize.
+	if (consumedPendingIntermediate && m.verifying) {
+		m.before = frame;
+		m.observed = frame;
+		m.changedAt = 0;
 		return;
 	}
 
@@ -2334,7 +2377,7 @@ void TilingManager::place(
 	qCDebug(logTiling) << "Correcting" << m.window->addressHex() << qs::windows::logId(m.window->appId()) << "towards"
 	                   << m.target << "from" << frame << "correction" << m.corrections << "of"
 	                   << MAX_CORRECTIONS;
-	this->send(m, frame, insets, true);
+	this->send(m, frame, insets, true, true);
 }
 
 // Ease a window that resized itself back into its tile, instead of snapping it
@@ -2344,80 +2387,109 @@ void TilingManager::startSnap(
     Managed& m, const QRect& frame, const tiling::motion::FrameInsets& insets
 ) {
 	if (!systemAnimationsEnabled()) {
-		this->send(m, frame, insets, true);
+		this->send(m, frame, insets, true, true);
 		return;
 	}
+	const auto now = tilingNow();
+	const auto rate = m.layout != nullptr && m.layout->screen != nullptr
+	                    ? m.layout->screen->refreshRate()
+	                    : 60.0;
+	const auto stepMs = tiling::motion::stepIntervalMs(rate);
+
 	m.before = frame;
+	m.observed = frame;
 	m.verifying = false;
 	m.snapping = true;
 	m.snapInteractive = false;
 	m.snapFrom = frame;
 	m.snapLastSent = frame;
 	m.snapInsets = insets;
-	m.snapStart = tilingNow();
+	m.snapStart = now;
 	m.snapDurationMs = SNAP_MS;
 	m.snapLeadMs = 0;
-	this->armSnapTimer();
+	m.snapStepMs = stepMs;
+	m.snapNextStepAt = now + stepMs;
+	this->refreshSnapTimer();
 }
 
 void TilingManager::startInteractiveMotion(
-    Managed& m, const QRect& frame, const tiling::motion::FrameInsets& insets
+    Managed& m,
+    const QRect& frame,
+    const tiling::motion::FrameInsets& insets,
+    bool deferInitialSend
 ) {
+	const auto now = tilingNow();
 	const auto rate = m.layout != nullptr && m.layout->screen != nullptr
 	                    ? m.layout->screen->refreshRate()
 	                    : 60.0;
 	const auto stepMs = tiling::motion::stepIntervalMs(rate);
 	const auto durationMs = tiling::motion::INTERACTIVE_MOTION_MS;
 	const auto leadMs = tiling::motion::initialLeadMs(stepMs, durationMs);
+	const auto anchor =
+	    deferInitialSend && m.asyncSentFrame.isValid() ? m.asyncSentFrame : frame;
 
 	m.before = frame;
+	m.observed = frame;
 	m.verifying = false;
 	m.snapping = true;
 	m.snapInteractive = true;
-	m.snapFrom = frame;
-	m.snapLastSent = frame;
+	m.snapFrom = anchor;
+	m.snapLastSent = anchor;
 	m.snapInsets = insets;
-	m.snapStart = tilingNow();
+	m.snapStart = now;
 	m.snapDurationMs = durationMs;
 	m.snapLeadMs = leadMs;
+	m.snapStepMs = stepMs;
+	m.snapNextStepAt = now + stepMs;
 
-	const auto firstProgress = static_cast<double>(leadMs) / durationMs;
-	const auto firstRect = tiling::motion::interpolateRect(frame, m.target, firstProgress);
-	if (firstRect != frame) {
-		if (auto error = setFrameWithInsets(m.window->hwnd(), firstRect, insets)) {
-			this->reportPlacementError(m, frame, *error);
+	if (!deferInitialSend) {
+		const auto firstProgress = static_cast<double>(leadMs) / durationMs;
+		const auto firstRect = tiling::motion::interpolateRect(frame, m.target, firstProgress);
+		if (firstRect == m.target) {
+			m.snapping = false;
+			m.snapInteractive = false;
+			this->send(m, frame, insets, true, true);
 			return;
 		}
-		m.snapLastSent = firstRect;
-		m.observed = firstRect;
+		if (firstRect != frame) {
+			if (auto error = setFrameWithInsets(m.window->hwnd(), firstRect, insets)) {
+				this->reportPlacementError(m, frame, *error);
+				return;
+			}
+			m.snapLastSent = firstRect;
+			m.asyncInFlight = true;
+			m.asyncBeforeFrame = frame;
+			m.asyncSentFrame = firstRect;
+			m.asyncSentAt = now;
+		}
 	}
 
-	this->armSnapTimer();
+	this->refreshSnapTimer();
 }
 
-void TilingManager::armSnapTimer() {
-	int stepMs = SNAP_STEP_MS;
+void TilingManager::refreshSnapTimer() {
+	int stepMs = 0;
 	for (const auto& [window, m]: this->managed) {
-		if (!m.snapping || m.layout == nullptr || m.layout->screen == nullptr) continue;
-		stepMs = qMin(stepMs, tiling::motion::stepIntervalMs(m.layout->screen->refreshRate()));
+		if (!m.snapping) continue;
+		const auto interval = qBound(
+		    tiling::motion::MIN_STEP_INTERVAL_MS,
+		    m.snapStepMs,
+		    tiling::motion::MAX_STEP_INTERVAL_MS
+		);
+		stepMs = stepMs == 0 ? interval : qMin(stepMs, interval);
+	}
+	if (stepMs == 0) {
+		this->snapTimer.stop();
+		return;
 	}
 	if (!this->snapTimer.isActive() || this->snapTimer.interval() != stepMs) {
 		this->snapTimer.start(stepMs);
 	}
 }
 
-void TilingManager::stopSnapTimerIfIdle() {
-	if (!this->snapTimer.isActive()) return;
-	for (const auto& [window, m]: this->managed) {
-		if (m.snapping) return;
-	}
-	this->snapTimer.stop();
-}
-
 void TilingManager::stepSnaps() {
 	if (!this->dirtyLayouts.isEmpty() || !this->dirtyWindows.isEmpty()) this->sync();
 	auto now = tilingNow();
-	auto active = false;
 
 	for (auto& [window, m]: this->managed) {
 		if (!m.snapping) continue;
@@ -2431,42 +2503,151 @@ void TilingManager::stepSnaps() {
 		}
 
 		const auto duration = qMax(1, m.snapDurationMs);
-		auto progress = qBound(
+		const auto progress = qBound(
 		    0.0, static_cast<double>(now - m.snapStart + m.snapLeadMs) / duration, 1.0
 		);
-		if (progress >= 1.0) {
-			m.snapping = false;
-			m.snapInteractive = false;
-			m.observed = m.target;
-			m.changedAt = 0;
-			this->send(m, currentFrame(window->hwnd()), std::nullopt, true);
+		if (progress < 1.0 && now < m.snapNextStepAt) continue;
+
+		auto* hwnd = window->hwnd();
+		QRect raw;
+		QRect frame;
+		DWORD readError = 0;
+		if (!readFrame(hwnd, raw, frame, &readError)) {
+			this->reportPlacementError(m, QRect(), readError);
 			continue;
+		}
+		m.snapInsets = tiling::motion::insetsFrom(raw, frame);
+		m.observed = frame;
+
+		const auto wasInFlight = m.asyncInFlight;
+		this->refreshAsyncState(m, frame, now);
+		if (wasInFlight && !m.asyncInFlight && m.snapFrom == m.snapLastSent && frame != m.snapFrom) {
+			// A deferred rapid swap waited for a prior async move to land;
+			// re-anchor on the actual frame the window reported.
+			m.snapFrom = frame;
 		}
 
 		const auto next = tiling::motion::interpolateRect(m.snapFrom, m.target, progress);
-		if (next != m.snapLastSent) {
-			auto error = setFrameWithInsets(window->hwnd(), next, m.snapInsets);
+		const auto action = tiling::motion::decideMotionStep(
+		    now,
+		    m.snapNextStepAt,
+		    progress,
+		    m.asyncInFlight,
+		    next == m.target,
+		    next != m.snapLastSent
+		);
+
+		switch (action) {
+		case tiling::motion::MotionStepAction::Finalize:
+			m.snapping = false;
+			m.snapInteractive = false;
+			m.changedAt = 0;
+			if (!m.asyncInFlight && !this->hasUnappliedIntermediate(m, frame)
+			    && landed(hwnd, frame, m.target))
+			{
+				this->completePlacement(m, frame);
+			} else {
+				this->send(m, frame, m.snapInsets, true, true);
+			}
+			continue;
+		case tiling::motion::MotionStepAction::SendIntermediate: {
+			auto error = setFrameWithInsets(hwnd, next, m.snapInsets);
 			if (error) {
-				this->reportPlacementError(m, currentFrame(window->hwnd()), *error);
+				this->reportPlacementError(m, frame, *error);
 				continue;
 			}
 			m.snapLastSent = next;
+			m.asyncInFlight = true;
+			m.asyncBeforeFrame = frame;
+			m.asyncSentFrame = next;
+			m.asyncSentAt = now;
+			m.snapNextStepAt = now + m.snapStepMs;
+			break;
 		}
-		active = true;
+		case tiling::motion::MotionStepAction::WaitForCadence:
+			if (now >= m.snapNextStepAt) m.snapNextStepAt = now + m.snapStepMs;
+			break;
+		case tiling::motion::MotionStepAction::WaitForInFlight:
+			break;
+		}
 	}
 
-	if (!active) this->snapTimer.stop();
+	this->refreshSnapTimer();
+}
+
+bool TilingManager::refreshAsyncState(Managed& m, const QRect& frame, qint64 now) {
+	auto* hwnd = m.window->hwnd();
+	bool consumedPendingIntermediate = false;
+	if (m.pendingIntermediateFrame.isValid()) {
+		if (landed(hwnd, frame, m.pendingIntermediateFrame)) {
+			m.pendingIntermediateFrame = QRect();
+			consumedPendingIntermediate = true;
+		} else if (m.target.isValid() && landed(hwnd, frame, m.target)) {
+			m.pendingIntermediateFrame = QRect();
+		}
+	}
+	if (!m.asyncInFlight) return consumedPendingIntermediate;
+
+	if (consumedPendingIntermediate) {
+		// The window just applied an earlier intermediate move; the newer
+		// request (m.asyncSentFrame) is still queued behind it unless already landed.
+		if (m.asyncSentFrame.isValid() && landed(hwnd, frame, m.asyncSentFrame)) {
+			m.asyncInFlight = false;
+			m.asyncBeforeFrame = QRect();
+			m.asyncSentFrame = QRect();
+			m.asyncSentAt = 0;
+		} else {
+			m.asyncBeforeFrame = frame;
+		}
+		return true;
+	}
+
+	const bool movedFromBefore = !m.asyncBeforeFrame.isValid() || frame != m.asyncBeforeFrame;
+	const bool reachedSent = m.asyncSentFrame.isValid() && landed(hwnd, frame, m.asyncSentFrame);
+	const bool timedOut = m.asyncSentAt != 0 && now - m.asyncSentAt >= DEADLINE_MS;
+	if (movedFromBefore || reachedSent || timedOut) {
+		m.asyncInFlight = false;
+		m.asyncBeforeFrame = QRect();
+		m.asyncSentFrame = QRect();
+		m.asyncSentAt = 0;
+	}
+	return false;
+}
+
+void TilingManager::clearAsyncState(Managed& m) {
+	m.asyncInFlight = false;
+	m.asyncBeforeFrame = QRect();
+	m.asyncSentFrame = QRect();
+	m.asyncSentAt = 0;
+	m.pendingIntermediateFrame = QRect();
+	m.edgeDragDeferred = false;
+}
+
+bool TilingManager::hasUnappliedIntermediate(const Managed& m, const QRect& frame) const {
+	if (!m.pendingIntermediateFrame.isValid()) return false;
+	auto* hwnd = m.window->hwnd();
+	return !landed(hwnd, frame, m.pendingIntermediateFrame)
+	    && !(m.target.isValid() && landed(hwnd, frame, m.target));
 }
 
 void TilingManager::send(
     Managed& m,
     const QRect& frame,
     std::optional<tiling::motion::FrameInsets> insets,
-    bool availabilityChecked
+    bool availabilityChecked,
+    bool stateChecked
 ) {
 	if (!availabilityChecked && !this->placementAvailable(m)) return;
+	if (!stateChecked && this->stateOf(m) != State::Tiled) {
+		this->supersedePlacement(m);
+		return;
+	}
+	auto* hwnd = m.window->hwnd();
+	if (m.asyncInFlight && m.asyncSentFrame.isValid() && !landed(hwnd, m.asyncSentFrame, m.target)) {
+		m.pendingIntermediateFrame = m.asyncSentFrame;
+	}
 	m.before = frame;
-	QS_TRANSITION_TRACE("placement_request", {{"window", transition_trace::handle(reinterpret_cast<quintptr>(m.window->hwnd()))},
+	QS_TRANSITION_TRACE("placement_request", {{"window", transition_trace::handle(reinterpret_cast<quintptr>(hwnd))},
 	    {"before", transition_trace::rect(frame)}, {"target", transition_trace::rect(m.target)}});
 	QPointer<TrackedWindow> window(m.window);
 	auto identity = m.placement;
@@ -2479,20 +2660,26 @@ void TilingManager::send(
 		if (result == ERROR_BROKEN_PIPE && it->second.elevated) return;
 		manager->reportPlacementError(it->second, currentFrame(window->hwnd()), result);
 	};
-	auto error = insets ? setFrameWithInsets(m.window->hwnd(), m.target, *insets, std::move(onDone))
-	                    : setFrame(m.window->hwnd(), m.target, std::move(onDone));
+	auto error = insets ? setFrameWithInsets(hwnd, m.target, *insets, std::move(onDone))
+	                    : setFrame(hwnd, m.target, std::move(onDone));
 	if (error) {
 		this->reportPlacementError(m, frame, *error);
 		return;
 	}
+	const auto now = tilingNow();
+	m.asyncInFlight = true;
+	m.asyncBeforeFrame = frame;
+	m.asyncSentFrame = m.target;
+	m.asyncSentAt = now;
 	m.verifying = true;
-	m.deadline = tilingNow() + DEADLINE_MS;
+	m.deadline = now + DEADLINE_MS;
 	this->reportPlacement(m, PlacementDisposition::Accepted, frame);
 	this->armDeadline();
 }
 
 void TilingManager::completePlacement(Managed& m, const QRect& frame) {
 	if (!landed(m.window->hwnd(), frame, m.target)) return;
+	this->clearAsyncState(m);
 	m.verifying = false;
 	m.changedAt = 0;
 	m.settleSince = 0;
@@ -2531,13 +2718,18 @@ void TilingManager::reportPlacement(
 	case PlacementDisposition::Idle:
 	case PlacementDisposition::Accepted: break;
 	}
+	if (disposition == PlacementDisposition::Vanished || disposition == PlacementDisposition::Denied
+	    || disposition == PlacementDisposition::Failed)
+	{
+		this->clearAsyncState(m);
+	}
 	if (disposition != PlacementDisposition::Accepted) {
 		m.verifying = false;
 		const auto wasSnapping = std::exchange(m.snapping, false);
 		m.snapInteractive = false;
 		m.settleSince = 0;
 		this->unverified.remove(m.window);
-		if (wasSnapping) this->stopSnapTimerIfIdle();
+		if (wasSnapping) this->refreshSnapTimer();
 	}
 
 	auto outcome = tiling::PlacementOutcome {m.placement, disposition, m.target, frame, nativeError};
@@ -2591,7 +2783,7 @@ void TilingManager::supersedePlacement(Managed& m) {
 	m.snapInteractive = false;
 	m.settleSince = 0;
 	this->unverified.remove(m.window);
-	if (wasSnapping) this->stopSnapTimerIfIdle();
+	if (wasSnapping) this->refreshSnapTimer();
 }
 
 bool TilingManager::placementAlive(Managed& m, quint32 nativeError) {
@@ -2966,6 +3158,18 @@ void TilingManager::onRectChanged(TrackedWindow* window) {
 	const auto& m = iter->second;
 	if (m.layout == nullptr || m.target.isNull()) return;
 
+	if (m.edgeDragDeferred && this->edgeDragState.window != nullptr
+	    && this->edgeDragState.layout == m.layout)
+	{
+		this->dirtyLayouts.insert(m.layout);
+		this->motionLayouts.remove(m.layout);
+		const auto rate = m.layout->screen != nullptr ? m.layout->screen->refreshRate() : 60.0;
+		const auto delay = tiling::motion::edgeDragScheduleDelayMs(
+		    tilingNow(), this->edgeDragState.lastSyncAt, tiling::motion::stepIntervalMs(rate)
+		);
+		this->scheduleInteractive(delay);
+	}
+
 	this->unverified.insert(window, m.placement);
 	if (!this->verifyTimer.isActive()) this->verifyTimer.start();
 }
@@ -3064,8 +3268,9 @@ void TilingManager::onDeadline() {
 		}
 		auto* hwnd = window->hwnd();
 		auto frame = currentFrame(hwnd);
+		this->refreshAsyncState(m, frame, now);
 
-		if (landed(hwnd, frame, m.target)) {
+		if (!this->hasUnappliedIntermediate(m, frame) && landed(hwnd, frame, m.target)) {
 			this->completePlacement(m, frame);
 			continue;
 		}
@@ -3244,6 +3449,7 @@ void TilingManager::onMoveSizeStarted(TrackedWindow* window, MoveSizeOperation o
 	// end policy moves split edges for a resize or commits the drop plan for
 	// a move. Do not correct towards the pre-drag tile while the user drags.
 	this->supersedePlacement(iter->second);
+	this->clearAsyncState(iter->second);
 }
 
 // Native move-size events do not say whether the user grabbed the caption or
@@ -4428,9 +4634,24 @@ void TilingManager::edgeDrag(const QPoint& delta) {
 }
 
 void TilingManager::endEdgeDrag() {
-	const auto hadLayout = this->edgeDragState.layout != nullptr;
+	auto* layout = this->edgeDragState.layout;
 	this->edgeDragState = EdgeDrag();
-	if (hadLayout && (!this->dirtyLayouts.isEmpty() || !this->dirtyWindows.isEmpty())) {
+	bool hadDeferred = false;
+	if (layout != nullptr) {
+		for (auto& [window, m]: this->managed) {
+			if (m.layout == layout && m.edgeDragDeferred) {
+				m.edgeDragDeferred = false;
+				hadDeferred = true;
+			}
+		}
+		if (hadDeferred && this->layoutAlive(layout)) {
+			this->dirtyLayouts.insert(layout);
+			this->motionLayouts.remove(layout);
+		}
+	}
+	if (layout != nullptr
+	    && (hadDeferred || !this->dirtyLayouts.isEmpty() || !this->dirtyWindows.isEmpty()))
+	{
 		this->scheduleInteractive(0);
 	}
 }

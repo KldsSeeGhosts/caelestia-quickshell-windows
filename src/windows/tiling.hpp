@@ -289,6 +289,18 @@ private:
 		qint64 snapStart = 0;
 		int snapDurationMs = tiling::motion::SELF_RESIZE_SNAP_MS;
 		int snapLeadMs = 0;
+		int snapStepMs = tiling::motion::MAX_STEP_INTERVAL_MS;
+		qint64 snapNextStepAt = 0;
+		// Asynchronous SetWindowPos tracking: prevents piling up stale
+		// intermediate moves while a slow window has not yet applied the last
+		// request, and prevents a rapid reverse swap from falsely treating the
+		// pre-move frame as landed while an earlier move is still queued.
+		bool asyncInFlight = false;
+		QRect asyncBeforeFrame;
+		QRect asyncSentFrame;
+		qint64 asyncSentAt = 0;
+		QRect pendingIntermediateFrame;
+		bool edgeDragDeferred = false;
 		qint32 corrections = 0;
 		// A larger frame was moved back into the work area for this tile.
 		bool overflowClamped = false;
@@ -441,7 +453,6 @@ private:
 	void place(
 	    Managed& m,
 	    const QRect& tile,
-	    const State* cachedState = nullptr,
 	    bool animateInteractive = false,
 	    int movingTiles = 0
 	);
@@ -449,8 +460,12 @@ private:
 	    Managed& m,
 	    const QRect& frame,
 	    std::optional<tiling::motion::FrameInsets> insets = std::nullopt,
-	    bool availabilityChecked = false
+	    bool availabilityChecked = false,
+	    bool stateChecked = false
 	);
+	bool refreshAsyncState(Managed& m, const QRect& frame, qint64 now);
+	void clearAsyncState(Managed& m);
+	[[nodiscard]] bool hasUnappliedIntermediate(const Managed& m, const QRect& frame) const;
 	void completePlacement(Managed& m, const QRect& frame);
 	void reportPlacement(Managed& m, tiling::PlacementDisposition disposition,
 	                     const QRect& frame = {}, quint32 nativeError = 0);
@@ -493,10 +508,12 @@ private:
 	void onDeadline();
 	void startSnap(Managed& m, const QRect& frame, const tiling::motion::FrameInsets& insets);
 	void startInteractiveMotion(
-	    Managed& m, const QRect& frame, const tiling::motion::FrameInsets& insets
+	    Managed& m,
+	    const QRect& frame,
+	    const tiling::motion::FrameInsets& insets,
+	    bool deferInitialSend = false
 	);
-	void armSnapTimer();
-	void stopSnapTimerIfIdle();
+	void refreshSnapTimer();
 	void stepSnaps();
 	[[nodiscard]] DropPlan planDrop(const Managed& m, const QPoint& cursor, const DropPlan* previous) const;
 	void simulateDrop(const Managed& m, DropPlan& plan) const;
