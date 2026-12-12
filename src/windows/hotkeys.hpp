@@ -172,6 +172,7 @@ private:
 	void releaseAllGlobals();
 	void resetElevatedRouting();
 
+	[[nodiscard]] bool tilingBindStillActive(const Bind& bind) const;
 	void runDispatch(const Bind& bind);
 	void runExec(const Bind& bind) const;
 	void runIpc(const Bind& bind);
@@ -227,6 +228,7 @@ class Hotkeys: public QObject {
 	Q_PROPERTY(QVariantList binds READ binds NOTIFY bindsChanged);
 	Q_PROPERTY(bool hookActive READ hookActive NOTIFY bindsChanged);
 	Q_PROPERTY(bool elevatedHelperSupported READ elevatedHelperSupported CONSTANT);
+	Q_PROPERTY(bool supportsTilingShortcutPreset READ supportsTilingShortcutPreset CONSTANT);
 	Q_PROPERTY(bool elevatedHelperConnected READ elevatedHelperConnected NOTIFY elevatedHelperConnectionChanged);
 	Q_PROPERTY(QString activeSubmap READ activeSubmap NOTIFY activeSubmapChanged);
 	QML_ELEMENT;
@@ -241,6 +243,7 @@ public:
 	[[nodiscard]] QVariantList binds() const;
 	[[nodiscard]] bool hookActive() const;
 	[[nodiscard]] bool elevatedHelperSupported() const { return true; }
+	[[nodiscard]] bool supportsTilingShortcutPreset() const { return true; }
 	[[nodiscard]] bool elevatedHelperConnected() const;
 	[[nodiscard]] QString activeSubmap() const;
 
@@ -249,8 +252,10 @@ public:
 	Q_INVOKABLE void reload();
 	Q_INVOKABLE void trigger(const QString& name);
 	// Replaces the in-memory overlay atomically. Binds are global shortcut
-	// entries; release accepts chord strings or {keys, identity, surface}
-	// selectors for shipped defaults. Invalid entries leave routing unchanged.
+	// entries plus exact tiling dispatch presets ({keys, action: "dispatch",
+	// dispatch, surface: "tiling", description?}); release accepts chord
+	// strings or {keys, identity, surface} selectors for shipped defaults.
+	// Invalid entries leave routing unchanged.
 	Q_INVOKABLE bool setPolicyBinds(const QVariantList& binds, const QVariantList& release = {});
 	Q_INVOKABLE void clearPolicyBinds();
 	Q_INVOKABLE QVariantList loadedBinds() const;

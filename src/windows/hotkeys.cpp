@@ -273,6 +273,40 @@ bool isSurfaceOff(const Bind& bind) {
 	return bind.policy && bind.appid == "caelestia" && bind.name == "surfaceOff";
 }
 
+// The only dispatch binds the policy overlay may add. Matching uses the
+// parsed combo, so aliases and modifier order resolve to the same pair.
+struct TilingPreset {
+	const char* keys;
+	const char* dispatch;
+};
+
+constexpr TilingPreset tilingPresets[] = {
+    {"Super+BracketLeft", "movefocus l"},
+    {"Super+BracketRight", "movefocus r"},
+    {"Super+Shift+BracketLeft", "movewindow l"},
+    {"Super+Shift+BracketRight", "movewindow r"},
+    {"Ctrl+Super+BracketLeft", "layoutmsg movewindowto l"},
+    {"Ctrl+Super+BracketRight", "layoutmsg movewindowto r"},
+    {"Super+Backslash", "layoutmsg promote"},
+    {"Super+Apostrophe", "layoutmsg center"},
+    {"Super+Alt+BracketRight", "layoutmsg colresize +conf"},
+    {"Super+Alt+Backslash", "fullscreen 1"},
+};
+
+bool matchesTilingPreset(const KeyCombo& combo, const QString& dispatch) {
+	for (const auto& preset: tilingPresets) {
+		auto presetCombo = KeyCombo();
+		auto error = QString();
+		if (!parseKeys(QString::fromLatin1(preset.keys), presetCombo, error)) continue;
+		if (presetCombo == combo && dispatch == QLatin1String(preset.dispatch)) return true;
+	}
+	return false;
+}
+
+bool isTilingPolicyBind(const Bind& bind) {
+	return bind.policy && bind.action == Bind::Action::Dispatch && bind.surface == "tiling";
+}
+
 bool parseMouseKeys(const QString& text, KeyCombo& combo) {
 	combo = KeyCombo();
 	auto buttons = 0;
@@ -631,6 +665,45 @@ bool HotkeyManager::applyPolicyBinds(
 		const auto object = QJsonObject::fromVariantMap(entry.toMap());
 		auto bind = Bind();
 		auto error = QString();
+
+		if (object.value("action").toString() == "dispatch") {
+			// Tiling presets accept only the exact contracted fields. Any
+			// other field, a wrong pair, or a duplicate combo refuses the
+			// whole call before routing changes.
+			static const QStringList allowedFields = {
+			    "keys", "action", "dispatch", "surface", "description",
+			};
+			static const QStringList requiredFields = {"keys", "action", "dispatch", "surface"};
+
+			for (const auto& field: object.keys()) {
+				if (!allowedFields.contains(field)) return false;
+			}
+			for (const auto& field: requiredFields) {
+				if (!object.contains(field) || !object.value(field).isString()) return false;
+			}
+			if (object.contains("description") && !object.value("description").isString())
+				return false;
+
+			bind.keys = object.value("keys").toString();
+			bind.surface = object.value("surface").toString();
+			bind.description = object.value("description").toString();
+			bind.action = Bind::Action::Dispatch;
+			bind.argument = object.value("dispatch").toString();
+			bind.policy = true;
+
+			if (bind.surface != "tiling" || !parseKeys(bind.keys, bind.combo, error)
+			    || !policyBindable(bind.combo)
+			    || !matchesTilingPreset(bind.combo, bind.argument)
+			    || std::ranges::any_of(policy, [&](const Bind& other) {
+				       return other.combo == bind.combo;
+			       }))
+			{
+				return false;
+			}
+			policy.append(bind);
+			continue;
+		}
+
 		bind.keys = object.value("keys").toString();
 		bind.surface = object.value("surface").toString();
 		bind.description = object.value("description").toString();
@@ -674,7 +747,8 @@ bool HotkeyManager::applyPolicyBinds(
 	this->policyOwner = owner;
 	if (releases == this->policyReleases
 	    && std::equal(existing, this->binds.cend(), policy.cbegin(), policy.cend(), [](const Bind& a, const Bind& b) {
-		       return a.keys == b.keys && a.combo == b.combo && a.appid == b.appid
+		       return a.keys == b.keys && a.combo == b.combo && a.action == b.action
+	           && a.argument == b.argument && a.appid == b.appid
 		           && a.name == b.name && a.onRelease == b.onRelease && a.surface == b.surface
 		           && a.description == b.description;
 	       }))
@@ -1088,7 +1162,8 @@ void HotkeyManager::registerAll(bool drainHook) {
 	for (auto i = 0; i < this->binds.size(); i++) {
 		auto& bind = this->binds[i];
 		if (bind.policy) {
-			bind.policyReady = isSurfaceOff(bind) || this->hasGlobalListener(bind.appid, bind.name);
+			bind.policyReady = isTilingPolicyBind(bind) || isSurfaceOff(bind)
+		    || this->hasGlobalListener(bind.appid, bind.name);
 		}
 		if (bind.action == Bind::Action::Native) continue;
 		bind.mechanism = Bind::Mechanism::None;
@@ -1100,6 +1175,17 @@ void HotkeyManager::registerAll(bool drainHook) {
 
 bool HotkeyManager::policyAllows(const Bind& bind) const {
 	if (bind.policy) {
+		if (isTilingPolicyBind(bind)) {
+			// A loaded bind in the same submap always wins over a tiling
+			// preset, explicit or inherited, native binds included. The
+			// preset entry stays listed with no mechanism; it simply does
+			// not route and never suppresses the loaded bind.
+			return policyBindable(bind.combo)
+			    && !std::ranges::any_of(this->binds, [&](const Bind& other) {
+				       return !other.policy && other.submap == bind.submap
+				           && other.combo == bind.combo;
+			       });
+		}
 		return bind.policyReady && policyBindable(bind.combo)
 		    && !std::ranges::any_of(this->binds, [&](const Bind& other) {
 			       return !other.policy && other.defaultIdentity.isEmpty()
@@ -1118,8 +1204,11 @@ bool HotkeyManager::policyAllows(const Bind& bind) const {
 
 	// A runtime replacement is authoritative for a shipped chord, even when
 	// its listener hasn't arrived yet. In that case the native action wins.
+	// Tiling presets are not a replacement: they never suppress a shipped
+	// bind and lose to it instead (see the tiling branch above).
 	return !std::ranges::any_of(this->binds, [&](const Bind& other) {
-		return other.policy && other.submap == bind.submap && other.combo == bind.combo
+		return other.policy && other.action == Bind::Action::Global
+		    && other.submap == bind.submap && other.combo == bind.combo
 		    && policyBindable(other.combo);
 	});
 }
@@ -1435,7 +1524,7 @@ bool HotkeyManager::hasGlobalListener(const QString& appid, const QString& name)
 void HotkeyManager::refreshPolicyListeners() {
 	if (this->shuttingDown) return;
 	if (std::ranges::any_of(this->binds, [&](const Bind& bind) {
-		    return bind.policy && !isSurfaceOff(bind)
+		    return bind.policy && !isTilingPolicyBind(bind) && !isSurfaceOff(bind)
 		        && bind.policyReady != this->hasGlobalListener(bind.appid, bind.name);
 	    }))
 	{
@@ -1743,7 +1832,32 @@ void HotkeyManager::releaseAllGlobals() {
 	for (auto& trigger: this->triggers) trigger.down = false;
 }
 
+bool HotkeyManager::tilingBindStillActive(const Bind& bind) const {
+	auto parsed = KeyCombo();
+	auto error = QString();
+	if (!parseKeys(bind.keys, parsed, error) || parsed != bind.combo) return false;
+	if (!matchesTilingPreset(parsed, bind.argument)) return false;
+
+	return std::ranges::any_of(this->binds, [&](const Bind& current) {
+		return current.policy && current.action == Bind::Action::Dispatch
+		    && current.surface == "tiling" && current.keys == bind.keys
+		    && current.combo == bind.combo && current.argument == bind.argument
+		    && current.description == bind.description && current.submap == bind.submap
+		    && current.submap == this->mActiveSubmap && this->policyAllows(current);
+	});
+}
+
 void HotkeyManager::runDispatch(const Bind& bind) {
+	if (isTilingPolicyBind(bind) && !this->tilingBindStillActive(bind)) {
+		// The overlay changed after this event was queued (disable, layout
+		// change, or a new collision). Drop it instead of dispatching into
+		// whatever layout the shell has since selected. The shell owns the
+		// Scrolling gate itself; this only proves the bind is still
+		// installed and allowed here.
+		qCWarning(logHotkeys) << "Dropping stale tiling shortcut dispatch"
+		                      << qs::windows::logId(bind.argument);
+		return;
+	}
 	auto* generation = EngineGeneration::currentGeneration();
 	if (generation == nullptr || generation->engine == nullptr) {
 		qCWarning(logHotkeys) << "No shell generation to dispatch"
