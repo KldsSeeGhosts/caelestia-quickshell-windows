@@ -149,6 +149,51 @@ QString windowClass(HWND hwnd) {
 	return QString::fromWCharArray(buffer, length);
 }
 
+bool isDesktopSurfaceClass(const QString& cls) {
+	return cls.compare(QStringLiteral("Progman"), Qt::CaseInsensitive) == 0
+	    || cls.compare(QStringLiteral("WorkerW"), Qt::CaseInsensitive) == 0;
+}
+
+bool isCloakedWindow(HWND hwnd) {
+	if (hwnd == nullptr) return false;
+	DWORD cloaked = 0;
+	return SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked)))
+	    && cloaked != 0;
+}
+
+struct ScrollingSnapshot {
+	tiling::LayoutEngine::Id active = 0;
+	int view = 0;
+	QList<QList<tiling::LayoutEngine::Id>> columns;
+	QList<double> widths;
+
+	static ScrollingSnapshot capture(const tiling::ScrollingLayout& scroll) {
+		ScrollingSnapshot snap;
+		snap.active = scroll.active();
+		snap.view = scroll.view();
+		const auto count = scroll.columnCount();
+		snap.columns.reserve(count);
+		snap.widths.reserve(count);
+		for (qsizetype i = 0; i < count; i++) {
+			snap.columns.append(scroll.column(i));
+			snap.widths.append(scroll.columnWidth(i));
+		}
+		return snap;
+	}
+
+	bool operator==(const ScrollingSnapshot& other) const {
+		if (this->active != other.active || this->view != other.view
+		    || this->columns != other.columns || this->widths.size() != other.widths.size())
+		{
+			return false;
+		}
+		for (qsizetype i = 0; i < this->widths.size(); i++) {
+			if (qAbs(this->widths[i] - other.widths[i]) > 1e-9) return false;
+		}
+		return true;
+	}
+};
+
 bool placementHidden(HWND hwnd) {
 	if (!IsWindowVisible(hwnd) || IsIconic(hwnd)) return true;
 
@@ -1529,6 +1574,38 @@ bool TilingManager::fullscreenLike(const Managed& m, const tiling::WindowFacts& 
 	    || (m.override != Override::Tile && fullscreen_geometry::covers(frame, rects.work));
 }
 
+bool TilingManager::isBorderlessFullscreen(
+    const Managed& m, const tiling::WindowFacts& facts
+) const {
+	if (m.window->hidden() || m.window->maximized()) return false;
+
+	auto* screen = m.window->screen();
+	auto* monitor = screen != nullptr ? monitorForScreen(screen)
+	                                  : MonitorFromWindow(m.window->hwnd(), MONITOR_DEFAULTTONEAREST);
+	auto rects = monitorRects(monitor);
+	if (!rects.valid) return false;
+
+	auto frame = currentFrame(m.window->hwnd());
+	if (fullscreen_geometry::coversOnly(frame, rects.monitor)) return true;
+
+	if (!facts.hasThickFrame || facts.topmost || facts.noActivate || facts.toolWindow) {
+		return fullscreen_geometry::covers(frame, rects.monitor)
+		    || fullscreen_geometry::covers(frame, rects.work);
+	}
+
+	return false;
+}
+
+bool TilingManager::canTileOnScreen(const Managed& m, QScreen* screen) const {
+	if (screen == nullptr || !QGuiApplication::screens().contains(screen)) return false;
+
+	auto facts = this->factsOf(m);
+	facts.screenName = screenName(screen);
+	if (this->outsideScope(m, facts)) return false;
+	if (m.override != Override::Tile && this->scopeRules.matchesExcluded(facts)) return false;
+	return true;
+}
+
 bool TilingManager::exitedFullscreen(const Managed& m) const {
 	if (!m.fullscreenStyleValid || m.window->hidden()) return false;
 	if (!m.window->fullscreen()) return true;
@@ -2733,10 +2810,14 @@ void TilingManager::settle(Layout* layout, bool interactive, bool animate) {
 	auto* window = this->windowOf(scroll->active());
 	if (window == nullptr) return;
 
-	auto* foreground = this->tracker->windowFor(GetForegroundWindow());
-	if (window == foreground) return;
-	if (foreground == nullptr && window == this->tracker->activeWindow()) return;
-	if (this->stateOf(this->managed.at(window)) == State::Out) return;
+	if (this->hasUnmanagedForeground()) return;
+
+	auto* current = this->focusedWindow();
+	if (window == current) return;
+	if (current != nullptr && this->classifyInteractive(current) == InteractiveTarget::Protected) {
+		return;
+	}
+	if (this->stateOf(this->managed.at(window)) != State::Tiled) return;
 
 	layout->lastFocused = window;
 	window->activate();
@@ -2744,10 +2825,8 @@ void TilingManager::settle(Layout* layout, bool interactive, bool animate) {
 
 bool TilingManager::focusIdleStrip() {
 	if (this->tracker == nullptr || this->desktops == nullptr) return false;
-	if (this->tracker->windowFor(GetForegroundWindow()) != nullptr) return false;
-
-	auto* active = this->tracker->activeWindow();
-	if (active != nullptr && this->managed.contains(active)) return false;
+	if (this->hasUnmanagedForeground()) return false;
+	if (this->focusedWindow() != nullptr) return false;
 
 	auto current = this->desktops->currentIndex();
 	if (current < 0 || current >= this->desktops->count()) return false;
@@ -2776,9 +2855,15 @@ void TilingManager::refocus(Layout* layout) {
 	if (current < 0 || current >= this->desktops->count()) return;
 	if (!IsEqualGUID(this->desktops->desktops().at(current).id, layout->desktop)) return;
 
-	if (auto* active = this->tracker->activeWindow()) {
+	if (this->hasUnmanagedForeground()) return;
+
+	if (auto* active = this->focusedWindow()) {
 		auto iter = this->managed.find(active);
-		if (iter == this->managed.end() || iter->second.layout != layout) return;
+		if (iter == this->managed.end() || iter->second.layout != layout
+		    || this->stateOf(iter->second) != State::Tiled)
+		{
+			return;
+		}
 	}
 
 	this->settle(layout);
@@ -3814,35 +3899,150 @@ void TilingManager::commitDrop(Managed& m, const DropPlan& plan) {
 	this->markLayoutInteractive(m.layout, true);
 }
 
+TilingManager::ForegroundResolution TilingManager::resolveForeground(
+    HWND hwnd,
+    TrackedWindow* foreground,
+    TrackedWindow* active,
+    bool cloaked,
+    bool desktopSurface,
+    bool foregroundManaged,
+    bool activeManaged
+) {
+	if (hwnd != nullptr && !cloaked) {
+		if (foreground == nullptr) {
+			return {
+			    .focused = nullptr,
+			    .unmanagedForeground = !desktopSurface,
+			    .refreshNeeded = active != nullptr,
+			};
+		}
+		return {
+		    .focused = foreground,
+		    .unmanagedForeground = !foregroundManaged,
+		    .refreshNeeded = foreground != active,
+		};
+	}
+
+	return {
+	    .focused = active,
+	    .unmanagedForeground = active != nullptr && !activeManaged,
+	    .refreshNeeded = false,
+	};
+}
+
+TilingManager::ForegroundResolution TilingManager::currentForeground() const {
+	if (this->tracker == nullptr) return {};
+
+	auto* active = this->tracker->activeWindow();
+	auto* hwnd = GetForegroundWindow();
+	auto* foreground = hwnd != nullptr ? this->tracker->windowFor(hwnd) : nullptr;
+	const auto cloaked = hwnd != nullptr && foreground != active && isCloakedWindow(hwnd);
+	const auto desktopSurface =
+	    hwnd != nullptr && !cloaked && foreground == nullptr && isDesktopSurfaceClass(windowClass(hwnd));
+
+	return TilingManager::resolveForeground(
+	    hwnd,
+	    foreground,
+	    active,
+	    cloaked,
+	    desktopSurface,
+	    foreground != nullptr && this->managed.contains(foreground),
+	    active != nullptr && this->managed.contains(active)
+	);
+}
+
+bool TilingManager::hasUnmanagedForeground() const {
+	return this->currentForeground().unmanagedForeground;
+}
+
 TrackedWindow* TilingManager::focusedWindow() const {
 	if (this->tracker == nullptr) return nullptr;
 
 	auto* active = this->tracker->activeWindow();
-	auto* hwnd = GetForegroundWindow();
-	auto* foreground = this->tracker->windowFor(hwnd);
-	if (foreground == nullptr || foreground == active) return active;
-
-	DWORD cloaked = 0;
-	DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked));
-	if (cloaked != 0) return active;
-
-	qCInfo(logTiling) << "The foreground window" << foreground->addressHex() << qs::windows::logId(foreground->appId())
-	                  << "is not the tracked active window"
-	                  << (active == nullptr ? QStringLiteral("(none)") : active->addressHex())
-	                  << "; tiling commands use the foreground one.";
-	this->tracker->refreshForeground();
-	return foreground;
+	const auto resolved = this->currentForeground();
+	if (resolved.refreshNeeded) {
+		if (resolved.focused != nullptr) {
+			qCInfo(logTiling) << "The foreground window" << resolved.focused->addressHex()
+			                  << qs::windows::logId(resolved.focused->appId())
+			                  << "is not the tracked active window"
+			                  << (active == nullptr ? QStringLiteral("(none)") : active->addressHex())
+			                  << "; tiling commands use the foreground one.";
+		}
+		this->tracker->refreshForeground();
+	}
+	return resolved.focused;
 }
 
-TilingManager::Managed* TilingManager::tiledActive() {
-	if (this->tracker == nullptr) return nullptr;
+TilingManager::InteractiveTarget TilingManager::classifyInteractive(TrackedWindow* window) const {
+	if (window == nullptr) {
+		return this->hasUnmanagedForeground() ? InteractiveTarget::Protected : InteractiveTarget::None;
+	}
 
-	auto iter = this->managed.find(this->focusedWindow());
+	auto iter = this->managed.find(window);
+	if (iter == this->managed.end()) return InteractiveTarget::Protected;
+
+	const auto& m = iter->second;
+	auto state = this->stateOf(m);
+
+	if (state == State::Tiled) {
+		if (m.layout != nullptr) return InteractiveTarget::Tiled;
+		auto* hwnd = window->hwnd();
+		if (IsIconic(hwnd) || IsZoomed(hwnd) || window->fullscreen()) {
+			return InteractiveTarget::Protected;
+		}
+		return InteractiveTarget::EligibleFloating;
+	}
+
+	if (state == State::Suspended || state == State::Hidden) {
+		return InteractiveTarget::Protected;
+	}
+
+	auto* hwnd = window->hwnd();
+	if (window->desktop() < 0 || window->screen() == nullptr
+	    || !QGuiApplication::screens().contains(window->screen()))
+	{
+		return InteractiveTarget::Protected;
+	}
+	if (m.elevationBlocked() || isOwnProcessWindow(hwnd)) return InteractiveTarget::Protected;
+
+	auto facts = this->factsOf(m);
+	if (this->outsideScope(m, facts) || this->scopeRules.matchesExcluded(facts)) {
+		return InteractiveTarget::Protected;
+	}
+
+	if (window->hidden() || window->maximized() || window->fullscreen()
+	    || IsIconic(hwnd) || IsZoomed(hwnd)
+	    || m.fullscreenSuspended || m.fullscreenRecoveryUntil > tilingNow()
+	    || this->isBorderlessFullscreen(m, facts))
+	{
+		return InteractiveTarget::Protected;
+	}
+
+	return InteractiveTarget::EligibleFloating;
+}
+
+bool TilingManager::canFocusCandidate(TrackedWindow* window, bool floatingOnly) const {
+	const auto target = this->classifyInteractive(window);
+	if (target == InteractiveTarget::EligibleFloating) return true;
+	if (floatingOnly || target != InteractiveTarget::Tiled) return false;
+
+	auto iter = this->managed.find(window);
+	if (iter == this->managed.end() || iter->second.layout == nullptr) return false;
+	return !iter->second.layout->tree->isParked(idOf(window));
+}
+
+TilingManager::Managed* TilingManager::tiledWindow(TrackedWindow* window) {
+	auto iter = this->managed.find(window);
 	if (iter == this->managed.end()) return nullptr;
 
 	auto& m = iter->second;
 	if (m.layout == nullptr || this->stateOf(m) != State::Tiled) return nullptr;
 	return &m;
+}
+
+TilingManager::Managed* TilingManager::tiledActive() {
+	if (this->tracker == nullptr) return nullptr;
+	return this->tiledWindow(this->focusedWindow());
 }
 
 TilingManager::Managed* TilingManager::neighbour(const Managed& from, Edge direction) {
@@ -4017,7 +4217,10 @@ bool TilingManager::focusDirection(Edge direction) {
 	if (auto* scroll = TilingManager::scrollingOf(m->layout)) {
 		this->prepareScrolling(m->layout);
 		auto id = scroll->neighbor(idOf(m->window), direction, false);
-		if (id != 0 && this->windowOf(id) != nullptr) {
+		auto* nextWindow = this->windowOf(id);
+		if (nextWindow != nullptr && nextWindow != m->window
+		    && this->stateOf(this->managed.at(nextWindow)) == State::Tiled)
+		{
 			scroll->activate(id);
 			this->settle(m->layout, true, true);
 			return true;
@@ -4039,7 +4242,9 @@ bool TilingManager::moveDirection(Edge direction) {
 		this->prepareScrolling(m->layout);
 		if (scroll->moveWindow(idOf(m->window), direction)) {
 			this->settle(m->layout, true, true);
-		} else if (auto* screen = this->screenInDirection(m->layout->screen, direction)) {
+		} else if (auto* screen = this->screenInDirection(m->layout->screen, direction);
+		           screen != nullptr && this->canTileOnScreen(*m, screen))
+		{
 			this->moveToLayout(
 			    *m, this->layoutAt(m->layout->desktop, screen, true), nullptr, std::nullopt, true
 			);
@@ -4053,7 +4258,9 @@ bool TilingManager::moveDirection(Edge direction) {
 		this->swapWindows(*m, *next, true);
 	} else if (next != nullptr) {
 		this->moveToLayout(*m, next->layout, next->window, std::nullopt, true);
-	} else if (auto* screen = this->screenInDirection(m->layout->screen, direction)) {
+	} else if (auto* screen = this->screenInDirection(m->layout->screen, direction);
+	           screen != nullptr && this->canTileOnScreen(*m, screen))
+	{
 		this->moveToLayout(
 		    *m, this->layoutAt(m->layout->desktop, screen, true), nullptr, std::nullopt, true
 		);
@@ -4069,7 +4276,9 @@ bool TilingManager::swapDirection(Edge direction) {
 	if (auto* scroll = TilingManager::scrollingOf(m->layout)) {
 		this->prepareScrolling(m->layout);
 		auto* other = this->windowOf(scroll->neighbor(idOf(m->window), direction, false));
-		if (other != nullptr) {
+		if (other != nullptr && other != m->window
+		    && this->stateOf(this->managed.at(other)) == State::Tiled)
+		{
 			this->swapWindows(*m, this->managed.at(other), true);
 			this->settle(m->layout, true, true);
 			return true;
@@ -4080,115 +4289,123 @@ bool TilingManager::swapDirection(Edge direction) {
 	return true;
 }
 
-bool TilingManager::scrollColumns(TrackedWindow* window, qint32 delta) {
-	Layout* layout = nullptr;
-	auto* scroll = this->scrollingFor(window, &layout);
+template <typename Fn>
+bool TilingManager::runScrollingCommand(TrackedWindow* window, bool animate, Fn&& fn) {
+	auto* m = this->tiledWindow(window);
+	if (m == nullptr) return false;
+
+	auto* layout = m->layout;
+	auto* scroll = TilingManager::scrollingOf(layout);
 	if (scroll == nullptr) return false;
 
-	scroll->scrollColumns(delta);
-	this->settle(layout, true, true);
+	this->prepareScrolling(layout);
+	const auto before = ScrollingSnapshot::capture(*scroll);
+	if (scroll->active() != idOf(window)) scroll->activate(idOf(window));
+
+	fn(*scroll, *layout);
+
+	const auto after = ScrollingSnapshot::capture(*scroll);
+	if (after != before) this->settle(layout, true, animate);
 	return true;
+}
+
+bool TilingManager::scrollColumns(TrackedWindow* window, qint32 delta) {
+	return this->runScrollingCommand(window, true, [delta](tiling::ScrollingLayout& scroll, Layout&) {
+		(void)scroll.scrollColumns(delta);
+	});
 }
 
 bool TilingManager::scrollView(TrackedWindow* window, qint32 pixels) {
-	Layout* layout = nullptr;
-	auto* scroll = this->scrollingFor(window, &layout);
-	if (scroll == nullptr) return false;
-
-	scroll->scrollBy(toPhysical(pixels, layout->screen->devicePixelRatio()));
-	this->settle(layout, true, false);
-	return true;
+	return this->runScrollingCommand(
+	    window,
+	    false,
+	    [pixels](tiling::ScrollingLayout& scroll, Layout& layout) {
+		    if (layout.screen == nullptr) return;
+		    (void)scroll.scrollBy(toPhysical(pixels, layout.screen->devicePixelRatio()));
+	    }
+	);
 }
 
 bool TilingManager::columnWidth(TrackedWindow* window, double value, bool relative) {
-	Layout* layout = nullptr;
-	auto* scroll = this->scrollingFor(window, &layout);
-	if (scroll == nullptr) return false;
-
-	scroll->setColumnWidth(idOf(window), value, relative);
-	this->settle(layout, true, false);
-	return true;
+	return this->runScrollingCommand(
+	    window,
+	    false,
+	    [window, value, relative](tiling::ScrollingLayout& scroll, Layout&) {
+		    (void)scroll.setColumnWidth(idOf(window), value, relative);
+	    }
+	);
 }
 
 bool TilingManager::cycleColumnWidth(TrackedWindow* window, qint32 direction) {
-	Layout* layout = nullptr;
-	auto* scroll = this->scrollingFor(window, &layout);
-	if (scroll == nullptr) return false;
-
-	scroll->cycleWidth(idOf(window), direction);
-	this->settle(layout, true, true);
-	return true;
+	return this->runScrollingCommand(
+	    window,
+	    true,
+	    [window, direction](tiling::ScrollingLayout& scroll, Layout&) {
+		    (void)scroll.cycleWidth(idOf(window), direction);
+	    }
+	);
 }
 
 bool TilingManager::allColumnsWidth(TrackedWindow* window, double value) {
-	Layout* layout = nullptr;
-	auto* scroll = this->scrollingFor(window, &layout);
-	if (scroll == nullptr) return false;
-
-	scroll->setAllWidths(value);
-	this->settle(layout, true, false);
-	return true;
+	return this->runScrollingCommand(window, false, [value](tiling::ScrollingLayout& scroll, Layout&) {
+		(void)scroll.setAllWidths(value);
+	});
 }
 
 bool TilingManager::fitColumns(TrackedWindow* window, tiling::FitMode mode) {
-	Layout* layout = nullptr;
-	auto* scroll = this->scrollingFor(window, &layout);
-	if (scroll == nullptr) return false;
-
-	scroll->fit(idOf(window), mode);
-	this->settle(layout, true, true);
-	return true;
+	return this->runScrollingCommand(
+	    window,
+	    true,
+	    [window, mode](tiling::ScrollingLayout& scroll, Layout&) {
+		    (void)scroll.fit(idOf(window), mode);
+	    }
+	);
 }
 
 bool TilingManager::focusColumn(TrackedWindow* window, Edge direction) {
-	Layout* layout = nullptr;
-	auto* scroll = this->scrollingFor(window, &layout);
-	if (scroll == nullptr) return false;
-
-	auto id = scroll->neighbor(idOf(window), direction, true);
-	if (id != 0) scroll->activate(id);
-	this->settle(layout, true, true);
-	return true;
+	return this->runScrollingCommand(
+	    window,
+	    true,
+	    [this, window, direction](tiling::ScrollingLayout& scroll, Layout&) {
+		    auto id = scroll.neighbor(idOf(window), direction, true);
+		    auto* target = this->windowOf(id);
+		    if (target != nullptr && this->stateOf(this->managed.at(target)) == State::Tiled) {
+			    (void)scroll.activate(id);
+		    }
+	    }
+	);
 }
 
 bool TilingManager::moveIntoColumn(TrackedWindow* window, Edge direction) {
-	Layout* layout = nullptr;
-	auto* scroll = this->scrollingFor(window, &layout);
-	if (scroll == nullptr) return false;
-
-	scroll->moveInto(idOf(window), direction);
-	this->settle(layout, true, true);
-	return true;
+	return this->runScrollingCommand(
+	    window,
+	    true,
+	    [window, direction](tiling::ScrollingLayout& scroll, Layout&) {
+		    (void)scroll.moveInto(idOf(window), direction);
+	    }
+	);
 }
 
 bool TilingManager::swapColumn(TrackedWindow* window, Edge direction) {
-	Layout* layout = nullptr;
-	auto* scroll = this->scrollingFor(window, &layout);
-	if (scroll == nullptr) return false;
-
-	scroll->swapColumn(idOf(window), direction);
-	this->settle(layout, true, true);
-	return true;
+	return this->runScrollingCommand(
+	    window,
+	    true,
+	    [window, direction](tiling::ScrollingLayout& scroll, Layout&) {
+		    (void)scroll.swapColumn(idOf(window), direction);
+	    }
+	);
 }
 
 bool TilingManager::promote(TrackedWindow* window) {
-	Layout* layout = nullptr;
-	auto* scroll = this->scrollingFor(window, &layout);
-	if (scroll == nullptr) return false;
-
-	scroll->promote(idOf(window));
-	this->settle(layout, true, true);
-	return true;
+	return this->runScrollingCommand(window, true, [window](tiling::ScrollingLayout& scroll, Layout&) {
+		(void)scroll.promote(idOf(window));
+	});
 }
 
 bool TilingManager::centerColumn(TrackedWindow* window) {
-	Layout* layout = nullptr;
-	auto* scroll = this->scrollingFor(window, &layout);
-	if (scroll == nullptr) return false;
-
-	scroll->center(idOf(window));
-	this->settle(layout, true, true);
-	return true;
+	return this->runScrollingCommand(window, true, [window](tiling::ScrollingLayout& scroll, Layout&) {
+		(void)scroll.center(idOf(window));
+	});
 }
 
 bool TilingManager::toggleFit(TrackedWindow* window) {
@@ -4202,38 +4419,34 @@ bool TilingManager::toggleFit(TrackedWindow* window) {
 }
 
 bool TilingManager::toggleFullWidth(TrackedWindow* window) {
-	Layout* layout = nullptr;
-	auto* scroll = this->scrollingFor(window, &layout);
-	if (scroll == nullptr) return false;
-
-	scroll->toggleFullWidth(idOf(window));
-	this->settle(layout, true, true);
-	return true;
+	return this->runScrollingCommand(window, true, [window](tiling::ScrollingLayout& scroll, Layout&) {
+		(void)scroll.toggleFullWidth(idOf(window));
+	});
 }
 
 bool TilingManager::toggleSplit(TrackedWindow* window) {
-	auto iter = this->managed.find(window);
-	if (iter == this->managed.end() || iter->second.layout == nullptr) return false;
+	auto* m = this->tiledWindow(window);
+	if (m == nullptr) return false;
 
-	auto* layout = iter->second.layout;
+	auto* layout = m->layout;
 	if (layout->tree->toggleSplit(idOf(window))) this->markLayoutInteractive(layout, true);
 	return true;
 }
 
 bool TilingManager::swapSplit(TrackedWindow* window) {
-	auto iter = this->managed.find(window);
-	if (iter == this->managed.end() || iter->second.layout == nullptr) return false;
+	auto* m = this->tiledWindow(window);
+	if (m == nullptr) return false;
 
-	auto* layout = iter->second.layout;
+	auto* layout = m->layout;
 	if (layout->tree->swapSplit(idOf(window))) this->markLayoutInteractive(layout, true);
 	return true;
 }
 
 bool TilingManager::splitRatio(TrackedWindow* window, double value, bool exact) {
-	auto iter = this->managed.find(window);
-	if (iter == this->managed.end() || iter->second.layout == nullptr) return false;
+	auto* m = this->tiledWindow(window);
+	if (m == nullptr) return false;
 
-	auto* layout = iter->second.layout;
+	auto* layout = m->layout;
 	if (layout->tree->splitRatio(idOf(window), value, exact)) {
 		this->markLayoutInteractive(layout, false);
 	}
@@ -4241,10 +4454,10 @@ bool TilingManager::splitRatio(TrackedWindow* window, double value, bool exact) 
 }
 
 bool TilingManager::masterRatio(TrackedWindow* window, double value, bool exact) {
-	auto iter = this->managed.find(window);
-	if (iter == this->managed.end() || iter->second.layout == nullptr) return false;
+	auto* m = this->tiledWindow(window);
+	if (m == nullptr) return false;
 
-	auto* layout = iter->second.layout;
+	auto* layout = m->layout;
 	if (layout->tree->kind() != tiling::Kind::Master) return false;
 	if (layout->tree->splitRatio(idOf(window), value * 2.0, exact)) {
 		this->markLayoutInteractive(layout, false);
@@ -4253,38 +4466,36 @@ bool TilingManager::masterRatio(TrackedWindow* window, double value, bool exact)
 }
 
 bool TilingManager::swapWithMaster(TrackedWindow* window) {
-	auto iter = this->managed.find(window);
-	if (iter == this->managed.end() || iter->second.layout == nullptr) return false;
+	auto* m = this->tiledWindow(window);
+	if (m == nullptr || m->layout->tree->kind() != tiling::Kind::Master) return false;
 
-	auto& m = iter->second;
-	if (m.layout->tree->kind() != tiling::Kind::Master) return false;
-
-	const auto& engine = static_cast<const tiling::MasterLayout&>(*m.layout->tree);
+	const auto& engine = static_cast<const tiling::MasterLayout&>(*m->layout->tree);
 	auto master = engine.master();
 	auto* other = this->windowOf(master == idOf(window) ? engine.firstInStack() : master);
-	if (other != nullptr && other != window) this->swapWindows(m, this->managed.at(other), true);
+	if (other != nullptr && other != window && this->tiledWindow(other) != nullptr) {
+		this->swapWindows(*m, this->managed.at(other), true);
+	}
 	return true;
 }
 
 bool TilingManager::focusMaster(TrackedWindow* window) {
-	auto iter = this->managed.find(window);
-	if (iter == this->managed.end() || iter->second.layout == nullptr) return false;
+	auto* m = this->tiledWindow(window);
+	if (m == nullptr || m->layout->tree->kind() != tiling::Kind::Master) return false;
 
-	auto& m = iter->second;
-	if (m.layout->tree->kind() != tiling::Kind::Master) return false;
-
-	const auto& engine = static_cast<const tiling::MasterLayout&>(*m.layout->tree);
+	const auto& engine = static_cast<const tiling::MasterLayout&>(*m->layout->tree);
 	auto master = engine.master();
 	auto* target = this->windowOf(master == idOf(window) ? engine.firstInStack() : master);
-	if (target != nullptr && target != window) target->activate();
+	if (target != nullptr && target != window && this->tiledWindow(target) != nullptr) {
+		target->activate();
+	}
 	return true;
 }
 
 bool TilingManager::resizeTiled(TrackedWindow* window, qint32 dx, qint32 dy) {
-	auto iter = this->managed.find(window);
-	if (iter == this->managed.end() || iter->second.layout == nullptr) return false;
+	auto* m = this->tiledWindow(window);
+	if (m == nullptr) return false;
 
-	auto* layout = iter->second.layout;
+	auto* layout = m->layout;
 	auto dpr = layout->screen->devicePixelRatio();
 	if (layout->tree->resize(idOf(window), toPhysical(dx, dpr), toPhysical(dy, dpr))) {
 		this->markLayoutInteractive(layout, false);
@@ -4437,12 +4648,22 @@ void TilingManager::endEdgeDrag() {
 
 void TilingManager::resizeFloating(TrackedWindow* window, qint32 dx, qint32 dy, bool exact) {
 	if (window == nullptr || window->screen() == nullptr) return;
+	if (auto* tiling = TilingManager::active()) {
+		if (tiling->classifyInteractive(window) != InteractiveTarget::EligibleFloating) return;
+	}
 
 	auto* hwnd = window->hwnd();
-	if (IsIconic(hwnd) || IsZoomed(hwnd)) return;
+	if (window->hidden() || window->maximized() || window->fullscreen()
+	    || IsIconic(hwnd) || IsZoomed(hwnd))
+	{
+		return;
+	}
+
+	auto rects = monitorRects(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST));
+	auto frame = currentFrame(hwnd);
+	if (rects.valid && fullscreen_geometry::coversOnly(frame, rects.monitor)) return;
 
 	auto dpr = window->screen()->devicePixelRatio();
-	auto frame = currentFrame(hwnd);
 	auto width = toPhysical(dx, dpr);
 	auto height = toPhysical(dy, dpr);
 	if (!exact) {
@@ -4455,34 +4676,51 @@ void TilingManager::resizeFloating(TrackedWindow* window, qint32 dx, qint32 dy, 
 
 void TilingManager::center(TrackedWindow* window) {
 	if (window == nullptr) return;
+	if (auto* tiling = TilingManager::active()) {
+		if (tiling->classifyInteractive(window) != InteractiveTarget::EligibleFloating) return;
+	}
 
 	auto* hwnd = window->hwnd();
-	if (IsIconic(hwnd) || IsZoomed(hwnd)) return;
+	if (window->hidden() || window->maximized() || window->fullscreen()
+	    || IsIconic(hwnd) || IsZoomed(hwnd))
+	{
+		return;
+	}
 
-	auto work = monitorRects(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)).work;
-	if (!work.isValid()) return;
+	auto rects = monitorRects(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST));
+	if (!rects.work.isValid()) return;
 
 	auto frame = currentFrame(hwnd);
+	if (rects.valid && fullscreen_geometry::coversOnly(frame, rects.monitor)) return;
+
 	frame.moveTo(
-	    work.left() + (work.width() - frame.width()) / 2,
-	    work.top() + (work.height() - frame.height()) / 2
+	    rects.work.left() + (rects.work.width() - frame.width()) / 2,
+	    rects.work.top() + (rects.work.height() - frame.height()) / 2
 	);
 	setFrame(hwnd, frame);
 }
 
 void TilingManager::moveFloating(TrackedWindow* window, Edge direction) const {
+	if (this->classifyInteractive(window) != InteractiveTarget::EligibleFloating) return;
 	if (window == nullptr || window->screen() == nullptr) return;
 
 	auto* hwnd = window->hwnd();
-	if (IsIconic(hwnd) || IsZoomed(hwnd)) return;
+	if (window->hidden() || window->maximized() || window->fullscreen()
+	    || IsIconic(hwnd) || IsZoomed(hwnd))
+	{
+		return;
+	}
 
-	auto work = monitorRects(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)).work;
+	auto rects = monitorRects(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST));
+	auto work = rects.work;
 	if (!work.isValid()) return;
+
+	auto frame = currentFrame(hwnd);
+	if (rects.valid && fullscreen_geometry::coversOnly(frame, rects.monitor)) return;
 
 	auto gap = toPhysical(this->mGapsOut, window->screen()->devicePixelRatio());
 	work.adjust(gap, gap, -gap, -gap);
 
-	auto frame = currentFrame(hwnd);
 	switch (direction) {
 	case Edge::Left: frame.moveLeft(work.left()); break;
 	case Edge::Right: frame.moveRight(work.right()); break;

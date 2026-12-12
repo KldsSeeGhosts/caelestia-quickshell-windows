@@ -67,6 +67,7 @@ public:
 	using Edge = tiling::Edge;
 
 	enum class DropMode : quint8 { Home, Swap, Insert, Move };
+	enum class InteractiveTarget : quint8 { None, Tiled, EligibleFloating, Protected };
 
 	static TilingManager* instance();
 	static TilingManager* active();
@@ -123,6 +124,8 @@ public:
 
 	[[nodiscard]] bool isTiled(TrackedWindow* window) const;
 	[[nodiscard]] TrackedWindow* focusedWindow() const;
+	[[nodiscard]] InteractiveTarget classifyInteractive(TrackedWindow* window) const;
+	[[nodiscard]] bool canFocusCandidate(TrackedWindow* window, bool floatingOnly = false) const;
 
 	[[nodiscard]] tiling::TilingTelemetry* telemetry() const { return this->mTelemetry; }
 
@@ -390,6 +393,8 @@ private:
 	[[nodiscard]] bool floatsByRule(const tiling::WindowFacts& facts) const;
 	[[nodiscard]] bool fullscreenLike(const Managed& m) const;
 	[[nodiscard]] bool fullscreenLike(const Managed& m, const tiling::WindowFacts& facts) const;
+	[[nodiscard]] bool isBorderlessFullscreen(const Managed& m, const tiling::WindowFacts& facts) const;
+	[[nodiscard]] bool canTileOnScreen(const Managed& m, QScreen* screen) const;
 	[[nodiscard]] bool exitedFullscreen(const Managed& m) const;
 	[[nodiscard]] tiling::WindowFacts factsOf(const Managed& m) const;
 	[[nodiscard]] bool outsideScope(const Managed& m) const;
@@ -513,7 +518,27 @@ private:
 	void markAll();
 	void refreshManagedCount();
 
+	struct ForegroundResolution {
+		TrackedWindow* focused = nullptr;
+		bool unmanagedForeground = false;
+		bool refreshNeeded = false;
+	};
+
+	[[nodiscard]] static ForegroundResolution resolveForeground(
+	    HWND hwnd,
+	    TrackedWindow* foreground,
+	    TrackedWindow* active,
+	    bool cloaked,
+	    bool desktopSurface,
+	    bool foregroundManaged,
+	    bool activeManaged
+	);
+	[[nodiscard]] ForegroundResolution currentForeground() const;
+	[[nodiscard]] bool hasUnmanagedForeground() const;
+	[[nodiscard]] Managed* tiledWindow(TrackedWindow* window);
 	[[nodiscard]] Managed* tiledActive();
+	template <typename Fn>
+	bool runScrollingCommand(TrackedWindow* window, bool animate, Fn&& fn);
 	[[nodiscard]] Managed* neighbour(const Managed& from, Edge direction);
 	[[nodiscard]] QScreen* screenInDirection(QScreen* from, Edge direction) const;
 	void swapWindows(Managed& a, Managed& b, bool interactive = true);
