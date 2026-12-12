@@ -12,6 +12,7 @@
 // The fixture opens HotkeyManager's private members before anything else
 // includes hotkeys.hpp; hotkeys.cpp brings in hotkey_defaults.hpp.
 #include "hotkeys_routing_fixture.hpp"
+#include "../elevated_helper/binding_policy.hpp"
 #include "../keyboard_hook.hpp"
 
 using qs::windows::hotkeys::HookTrigger;
@@ -62,6 +63,31 @@ static QVariantMap policyEntry(
     const QString& keys, const QString& name, bool onRelease = false
 ) {
 	return {{"keys", keys}, {"action", "global"}, {"name", name}, {"onRelease", onRelease}};
+}
+
+static QVariantMap tilingEntry(const QString& keys, const QString& dispatch) {
+	return {{"keys", keys}, {"action", "dispatch"}, {"dispatch", dispatch}, {"surface", "tiling"}};
+}
+
+static QStringList* capturedLogSink = nullptr;
+
+static void captureLogMessage(QtMsgType, const QMessageLogContext&, const QString& message) {
+	if (capturedLogSink != nullptr) capturedLogSink->append(message);
+}
+
+static QList<QPair<QString, QString>> allTilingPresets() {
+	return {
+	    {"Super+BracketLeft", "movefocus l"},
+	    {"Super+BracketRight", "movefocus r"},
+	    {"Super+Shift+BracketLeft", "movewindow l"},
+	    {"Super+Shift+BracketRight", "movewindow r"},
+	    {"Ctrl+Super+BracketLeft", "layoutmsg movewindowto l"},
+	    {"Ctrl+Super+BracketRight", "layoutmsg movewindowto r"},
+	    {"Super+Backslash", "layoutmsg promote"},
+	    {"Super+Apostrophe", "layoutmsg center"},
+	    {"Super+Alt+BracketRight", "layoutmsg colresize +conf"},
+	    {"Super+Alt+Backslash", "fullscreen 1"},
+	};
 }
 
 class HotkeysRoutingTest: public QObject {
@@ -874,6 +900,631 @@ private slots:
 		}
 		QVERIFY(!manager->setPolicyBinds({}, {QVariantMap {{"keys", "Super"}, {"identity", 10}}}));
 		QVERIFY(hotkey_fixture::snapshot == snapshot);
+	}
+
+	void tilingPresetsRouteAllTenWithoutListener() {
+		using namespace qs::windows::hotkeys;
+		auto* manager = HotkeyManager::instance();
+		Hotkeys hotkeys(nullptr);
+		QVERIFY(hotkeys.supportsTilingShortcutPreset());
+		const auto* meta = hotkeys.metaObject();
+		const auto propertyIndex = meta->indexOfProperty("supportsTilingShortcutPreset");
+		QVERIFY(propertyIndex >= 0);
+		QVERIFY(meta->property(propertyIndex).isConstant());
+
+		QVariantList binds;
+		for (const auto& [keys, dispatch]: allTilingPresets()) binds.append(tilingEntry(keys, dispatch));
+		QVERIFY(hotkeys.setPolicyBinds(binds));
+		QCOMPARE(hotkeys.loadedBinds().size(), 0);
+		QCOMPARE(hotkeys.binds().size(), 10);
+		QCOMPARE(manager->triggers.size(), 10);
+		QCOMPARE(hotkey_fixture::snapshot->triggers.size(), size_t(10));
+
+		for (const auto& [keys, dispatch]: allTilingPresets()) {
+			auto found = std::optional<QVariantMap>();
+			for (const auto& item: hotkeys.binds()) {
+				const auto map = item.toMap();
+				if (map.value("keys").toString() == keys && map.value("action").toString() == "dispatch") {
+					found = map;
+					break;
+				}
+			}
+			QVERIFY2(found.has_value(), qPrintable(keys));
+			QCOMPARE(found->value("dispatch").toString(), dispatch);
+			QCOMPARE(found->value("surface").toString(), QString("tiling"));
+			QCOMPARE(found->value("policy").toBool(), true);
+			QCOMPARE(found->value("mechanism").toString(), QString("hook"));
+
+			auto combo = KeyCombo();
+			auto error = QString();
+			QVERIFY2(parseKeys(keys, combo, error), qPrintable(keys + ": " + error));
+			QVERIFY2(
+			    std::ranges::any_of(manager->triggers, [&](const auto& trigger) {
+				    return trigger.combo == combo;
+			    }),
+			    qPrintable(keys)
+			);
+			QVERIFY2(qs::windows::elevated_helper::relayComboAllowed(combo.mods, combo.vk), qPrintable(keys));
+			QVERIFY2(!qs::windows::elevated_helper::reservedCombo(combo.mods, combo.vk), qPrintable(keys));
+		}
+
+		// Identical reapply is a no-op; a description change rebuilds routing.
+		const auto serial = manager->serial;
+		QVERIFY(hotkeys.setPolicyBinds(binds));
+		QCOMPARE(manager->serial, serial);
+		auto changed = binds;
+		auto changedFirst = changed.at(0).toMap();
+		changedFirst.insert("description", "Focus left");
+		changed[0] = changedFirst;
+		QVERIFY(hotkeys.setPolicyBinds(changed));
+		QVERIFY(manager->serial != serial);
+
+		// Shortcut listener churn must not rebuild a tiling-only map.
+		const auto listenedSerial = manager->serial;
+		RoutingShortcut unrelated("unrelated");
+		hotkeys.registerShortcut(&unrelated);
+		QCOMPARE(manager->serial, listenedSerial);
+		unrelated.setProperty("name", "other");
+		QCOMPARE(manager->serial, listenedSerial);
+		hotkeys.unregisterShortcut(&unrelated);
+		QCOMPARE(manager->serial, listenedSerial);
+
+		// A press reaches dispatch routing and leaves no global press behind.
+		auto firstCombo = KeyCombo();
+		auto error = QString();
+		QVERIFY(parseKeys("Super+BracketLeft", firstCombo, error));
+		qsizetype firstTrigger = -1;
+		for (qsizetype i = 0; i < manager->triggers.size(); i++) {
+			if (manager->triggers.at(i).combo == firstCombo) firstTrigger = i;
+		}
+		QVERIFY(firstTrigger >= 0);
+		manager->onHookEvent(HookPressed, static_cast<quint32>(firstTrigger), manager->serial);
+		manager->onHookEvent(HookReleased, static_cast<quint32>(firstTrigger), manager->serial);
+		QVERIFY(manager->pressedGlobals.isEmpty());
+
+		// With no working hook the routed preset reports unavailable.
+		hotkeys.clearPolicyBinds();
+		QCOMPARE(manager->triggers.size(), 0);
+		hotkey_fixture::canStart = false;
+		KeyboardHook::stop();
+		manager->hookRequested = false;
+		QVERIFY(hotkeys.setPolicyBinds({tilingEntry("Super+BracketLeft", "movefocus l")}));
+		QCOMPARE(hotkeys.binds().size(), 1);
+		QCOMPARE(hotkeys.binds().first().toMap().value("mechanism").toString(), QString("unavailable"));
+	}
+
+	void tilingPresetInvalidInputRefusesAtomically() {
+		using namespace qs::windows::hotkeys;
+		auto* manager = HotkeyManager::instance();
+		Hotkeys hotkeys(nullptr);
+		QVERIFY(hotkeys.setPolicyBinds({
+		    policyEntry("Super+W", "caelestia:surfaceOff"),
+		    tilingEntry("Super+BracketLeft", "movefocus l"),
+		}));
+		const auto snapshot = hotkey_fixture::snapshot;
+		const auto before = hotkeys.binds();
+		const auto serial = manager->serial;
+		const auto refused = [&](const QVariantList& binds, const char* label) {
+			QVERIFY2(!hotkeys.setPolicyBinds(binds), label);
+			QVERIFY2(hotkey_fixture::snapshot == snapshot, label);
+			QVERIFY2(hotkeys.binds() == before, label);
+			QCOMPARE(manager->serial, serial);
+		};
+		const auto withExtra = [](QVariantMap entry, const QString& field, const QVariant& value) {
+			auto copy = entry;
+			copy.insert(field, value);
+			return QVariantList {copy};
+		};
+		const auto valid = tilingEntry("Super+BracketRight", "movefocus r");
+
+		refused({tilingEntry("Super+BracketLeft", "movefocus r")}, "wrong-pair-movefocus");
+		refused({tilingEntry("Super+Backslash", "layoutmsg center")}, "wrong-pair-layout");
+		refused({tilingEntry("Super+BracketLeft", "fullscreen 0")}, "arbitrary-fullscreen");
+		refused({tilingEntry("Super+BracketLeft", "exec calc.exe")}, "arbitrary-exec-string");
+		refused({tilingEntry("Super+Shift+BracketLeft", "movefocus l")}, "dispatch-of-other-chord");
+		refused({tilingEntry("Super+BracketLeft", "Movefocus l")}, "dispatch-case");
+		refused({tilingEntry("Super+BracketLeft", "movefocus  l")}, "dispatch-spacing");
+		refused(withExtra(valid, "command", "calc.exe"), "extra-command");
+		refused(withExtra(valid, "repeat", true), "extra-repeat");
+		refused(withExtra(valid, "onRelease", true), "extra-onRelease-true");
+		refused(withExtra(valid, "onRelease", false), "extra-onRelease-false");
+		refused(withExtra(valid, "submap", "resize"), "extra-submap");
+		refused(withExtra(valid, "submap", "reset"), "extra-submap-reset");
+		refused(withExtra(valid, "register", true), "extra-register");
+		refused(withExtra(valid, "elevate", true), "extra-elevate");
+		refused(withExtra(valid, "name", "x"), "extra-name");
+		refused(withExtra(valid, "appid", "x"), "extra-appid");
+		refused(withExtra(valid, "args", QVariantList {"l"}), "extra-args");
+		refused(withExtra(valid, "key", "L"), "extra-key");
+		refused({QVariantMap {{"keys", "Super+BracketRight"}, {"action", "dispatch"}, {"dispatch", "movefocus r"}}},
+		    "missing-surface");
+		refused({QVariantMap {{"keys", "Super+BracketRight"}, {"action", "dispatch"}, {"dispatch", "movefocus r"}, {"surface", "start"}}},
+		    "wrong-surface");
+		refused({QVariantMap {{"keys", "Super+BracketRight"}, {"action", "dispatch"}, {"surface", "tiling"}}},
+		    "missing-dispatch");
+		refused({QVariantMap {{"keys", "Super+BracketRight"}, {"action", "dispatch"}, {"dispatch", 10}, {"surface", "tiling"}}},
+		    "dispatch-not-string");
+		refused({QVariantMap {{"keys", "Super+BracketRight"}, {"action", "dispatch"}, {"dispatch", "movefocus r"}, {"surface", "tiling"}, {"description", 10}}},
+		    "description-not-string");
+		refused({tilingEntry("Super+BracketRight+", "movefocus r")}, "malformed-trailing-plus");
+		refused({tilingEntry("Super+NoSuchKey", "movefocus r")}, "malformed-unknown-key");
+		refused({tilingEntry("", "movefocus r")}, "malformed-empty-keys");
+		refused({tilingEntry("Super", "movefocus l")}, "lone-super");
+		refused({tilingEntry("BracketLeft", "movefocus l")}, "no-modifier");
+		refused({tilingEntry("Super+L", "movefocus l")}, "reserved-chord");
+		refused({valid, valid}, "duplicate-same");
+		refused({valid, tilingEntry("Win+BracketRight", "movefocus r")}, "duplicate-alias");
+		refused({policyEntry("Super+BracketRight", "caelestia:surfaceOff"), valid}, "duplicate-global-tiling");
+		refused({valid, policyEntry("Super+BracketRight", "caelestia:surfaceOff")}, "duplicate-tiling-global");
+		refused(
+		    {policyEntry("Super+X", "caelestia:surfaceOff"), tilingEntry("Super+BracketLeft", "movefocus r")},
+		    "mixed-valid-global-invalid-tiling"
+		);
+		refused({QString("Super+BracketLeft")}, "entry-not-map");
+		refused({QVariantMap {{"keys", "Super+BracketLeft"}, {"action", "exec"}, {"command", "calc.exe"}, {"surface", "tiling"}}},
+		    "exec-action");
+		refused({QVariantMap {{"keys", "Super+BracketLeft"}, {"action", "key"}, {"dispatch", "movefocus l"}, {"surface", "tiling"}}},
+		    "key-action");
+	}
+
+	void tilingPresetsYieldToLoadedBinds() {
+		using namespace qs::windows::hotkeys;
+		auto* manager = HotkeyManager::instance();
+		Hotkeys hotkeys(nullptr);
+		manager->parse(
+		    R"({"binds":[
+			{"keys":"Super+BracketLeft","action":"global","name":"mine"},
+			{"keys":"win+backslash","action":"dispatch","dispatch":"layoutmsg promote"},
+			{"keys":"Super+Apostrophe","action":"native"},
+			{"keys":"Super+Shift+BracketLeft","action":"global","name":"shippedMove"},
+			{"keys":"Super+BracketRight","submap":"resize","action":"global","name":"resizeMove"},
+			{"keys":"Super+N","action":"global","name":"notifications"}
+		]})",
+		    "fixture",
+		    {"", "", "", "global:quickshell:shippedMove", "", "global:quickshell:notifications"}
+		);
+		RoutingShortcut mine("mine"), shippedMove("shippedMove"), notifications("notifications"),
+		    resizeMove("resizeMove");
+		for (auto* shortcut: {&mine, &shippedMove, &notifications, &resizeMove}) {
+			manager->registerShortcut(shortcut);
+		}
+		manager->registerAll();
+		QCOMPARE(hotkeys.loadedBinds().size(), 6);
+
+		QVariantList binds;
+		for (const auto& [keys, dispatch]: allTilingPresets()) binds.append(tilingEntry(keys, dispatch));
+		binds.append(policyEntry("Super+W", "caelestia:surfaceOff"));
+		QVERIFY(hotkeys.setPolicyBinds(binds, {"Super+N"}));
+		QCOMPARE(hotkeys.loadedBinds().size(), 6);
+		QCOMPARE(hotkeys.binds().size(), 17);
+
+		const auto comboOf = [](const QString& keys) {
+			auto combo = KeyCombo();
+			auto error = QString();
+			const auto ok = parseKeys(keys, combo, error);
+			return ok ? combo : KeyCombo {.vk = 0xFF};
+		};
+		const auto triggerFor = [&](const QString& keys) -> qsizetype {
+			const auto combo = comboOf(keys);
+			for (qsizetype i = 0; i < manager->triggers.size(); i++) {
+				if (manager->triggers.at(i).combo == combo) return i;
+			}
+			return -1;
+		};
+		const auto mechanismOf = [&](const QString& keys, const QString& dispatchArg) {
+			for (const auto& item: hotkeys.binds()) {
+				const auto map = item.toMap();
+				if (map.value("action").toString() == "dispatch"
+				    && map.value("surface").toString() == "tiling"
+				    && map.value("dispatch").toString() == dispatchArg)
+				{
+					return map.value("mechanism").toString();
+				}
+			}
+			return QString("missing:" + keys);
+		};
+
+		// Explicit, inherited, and native loaded binds all beat the preset.
+		const auto bracketLeft = triggerFor("Super+BracketLeft");
+		QVERIFY(bracketLeft >= 0);
+		QCOMPARE(manager->triggers.at(bracketLeft).binds.size(), 1);
+		QVERIFY(!manager->binds.at(manager->triggers.at(bracketLeft).binds.first()).policy);
+		QCOMPARE(mechanismOf("Super+BracketLeft", "movefocus l"), QString("none"));
+
+		const auto backslash = triggerFor("Super+Backslash");
+		QVERIFY(backslash >= 0);
+		QVERIFY(!manager->binds.at(manager->triggers.at(backslash).binds.first()).policy);
+		QCOMPARE(mechanismOf("Super+Backslash", "layoutmsg promote"), QString("none"));
+
+		QCOMPARE(triggerFor("Super+Apostrophe"), qsizetype(-1));
+		QCOMPARE(mechanismOf("Super+Apostrophe", "layoutmsg center"), QString("none"));
+
+		const auto shipped = triggerFor("Super+Shift+BracketLeft");
+		QVERIFY(shipped >= 0);
+		QVERIFY(!manager->binds.at(manager->triggers.at(shipped).binds.first()).policy);
+		QCOMPARE(mechanismOf("Super+Shift+BracketLeft", "movewindow l"), QString("none"));
+
+		// A submap bind does not block the global-map preset, and the
+		// independent release and global still apply.
+		const auto bracketRight = triggerFor("Super+BracketRight");
+		QVERIFY(bracketRight >= 0);
+		QVERIFY(manager->binds.at(manager->triggers.at(bracketRight).binds.first()).policy);
+		QCOMPARE(mechanismOf("Super+BracketRight", "movefocus r"), QString("hook"));
+		QCOMPARE(triggerFor("Super+N"), qsizetype(-1));
+		QVERIFY(triggerFor("Super+W") >= 0);
+		QVERIFY(triggerFor("Super+Alt+Backslash") >= 0);
+
+		manager->onHookEvent(HookPressed, static_cast<quint32>(bracketLeft), manager->serial);
+		manager->onHookEvent(HookReleased, static_cast<quint32>(bracketLeft), manager->serial);
+		QCOMPARE(mine.presses, 1);
+		manager->onHookEvent(HookPressed, static_cast<quint32>(shipped), manager->serial);
+		manager->onHookEvent(HookReleased, static_cast<quint32>(shipped), manager->serial);
+		QCOMPARE(shippedMove.presses, 1);
+		QCOMPARE(notifications.presses, 0);
+
+		QVERIFY(manager->setSubmap("resize"));
+		const auto resizeTrigger = triggerFor("Super+BracketRight");
+		QVERIFY(resizeTrigger >= 0);
+		QVERIFY(!manager->binds.at(manager->triggers.at(resizeTrigger).binds.first()).policy);
+		manager->onHookEvent(HookPressed, static_cast<quint32>(resizeTrigger), manager->serial);
+		manager->onHookEvent(HookReleased, static_cast<quint32>(resizeTrigger), manager->serial);
+		QCOMPARE(resizeMove.presses, 1);
+		QVERIFY(manager->setSubmap("reset"));
+		const auto restored = triggerFor("Super+BracketRight");
+		QVERIFY(restored >= 0);
+		QVERIFY(manager->binds.at(manager->triggers.at(restored).binds.first()).policy);
+	}
+
+	void tilingPresetLifecycleOwnerStaleAndReload() {
+		using namespace qs::windows::hotkeys;
+		auto* manager = HotkeyManager::instance();
+		auto captured = QStringList();
+		capturedLogSink = &captured;
+		const auto previousHandler = qInstallMessageHandler(captureLogMessage);
+		const auto restoreHandler = qScopeGuard([previousHandler] {
+			capturedLogSink = nullptr;
+			qInstallMessageHandler(previousHandler);
+		});
+		// The valid legs below pass the Scrolling gate and reach the shell
+		// generation check.
+		const auto restoreScrolling = qScopeGuard([] {
+			hotkey_fixture::tilingScrollingActive = false;
+		});
+		hotkey_fixture::tilingScrollingActive = true;
+
+		auto staleCopy = Bind();
+		{
+			Hotkeys scoped(nullptr);
+			QVERIFY(scoped.setPolicyBinds({tilingEntry("Super+BracketLeft", "movefocus l")}));
+			staleCopy = manager->binds.first();
+			QCOMPARE(staleCopy.action, Bind::Action::Dispatch);
+
+			captured.clear();
+			manager->fireBind(staleCopy, HotkeyManager::Phase::Press);
+			QVERIFY(std::ranges::any_of(captured, [](const QString& message) {
+				return message.contains("No shell generation");
+			}));
+			QVERIFY(!std::ranges::any_of(captured, [](const QString& message) {
+				return message.contains("stale tiling");
+			}));
+		}
+		// Destroying the owning Hotkeys object clears its overlay.
+		QVERIFY(std::ranges::none_of(manager->binds, [](const Bind& bind) { return bind.policy; }));
+
+		captured.clear();
+		manager->fireBind(staleCopy, HotkeyManager::Phase::Press);
+		QVERIFY(std::ranges::any_of(captured, [](const QString& message) {
+			return message.contains("stale tiling");
+		}));
+		QVERIFY(!std::ranges::any_of(captured, [](const QString& message) {
+			return message.contains("No shell generation");
+		}));
+
+		// Clearing through the manager also makes a queued copy stale.
+		QVERIFY(manager->setPolicyBinds({tilingEntry("Super+BracketRight", "movefocus r")}));
+		const auto clearedCopy = manager->binds.first();
+		const auto queuedSerial = manager->serial;
+		manager->clearPolicyBinds();
+		captured.clear();
+		manager->fireBind(clearedCopy, HotkeyManager::Phase::Press);
+		QVERIFY(std::ranges::any_of(captured, [](const QString& message) {
+			return message.contains("stale tiling");
+		}));
+		manager->onHookEvent(HookPressed, 0, queuedSerial);
+		QVERIFY(manager->triggers.isEmpty());
+
+		// A file reload drops the overlay and restores shipped binds.
+		{
+			QTemporaryDir root;
+			QVERIFY(root.isValid());
+			const auto originalOverride = qgetenv("CAELESTIA_WINDOWS_KEYBINDS");
+			const auto revert = qScopeGuard([&] {
+				if (originalOverride.isNull()) qunsetenv("CAELESTIA_WINDOWS_KEYBINDS");
+				else qputenv("CAELESTIA_WINDOWS_KEYBINDS", originalOverride);
+				manager->watcher.removePaths(manager->watcher.files() + manager->watcher.directories());
+				manager->reloadTimer.stop();
+				manager->shellDir.clear();
+				manager->loaded = manager->parsed = false;
+			});
+			QVERIFY(QDir(root.path()).mkpath("defaults/windows"));
+			QFile defaults(root.filePath("defaults/windows/keybinds.json"));
+			const auto shipped = QByteArray(R"({"binds":[
+				{"keys":"Super+A","action":"global","name":"caelestia:dashboard"}
+			]})");
+			QVERIFY(defaults.open(QIODevice::WriteOnly));
+			QCOMPARE(defaults.write(shipped), shipped.size());
+			defaults.close();
+			qunsetenv("CAELESTIA_WINDOWS_KEYBINDS");
+			manager->setShellDir(root.path());
+			QVERIFY(manager->setPolicyBinds({tilingEntry("Super+BracketLeft", "movefocus l")}));
+			QVERIFY(std::ranges::any_of(manager->binds, [](const Bind& bind) { return bind.policy; }));
+			manager->reload();
+			QVERIFY(std::ranges::none_of(manager->binds, [](const Bind& bind) { return bind.policy; }));
+			QCOMPARE(manager->binds.size(), 1);
+			QCOMPARE(manager->binds.first().keys, QString("Super+A"));
+		}
+	}
+
+	// A facade that no longer owns the policy must not clear the new
+	// owner's preset, whether it clears explicitly (the QML destruction
+	// path calls stop() -> clearPolicyBinds()) or is destroyed. Transfer by
+	// identical reapply and by a changed combined policy both move
+	// ownership. The manager-level clear stays authoritative.
+	void nonOwnerFacadeClearDoesNotDropTransferredPolicy() {
+		using namespace qs::windows::hotkeys;
+		auto* manager = HotkeyManager::instance();
+		auto captured = QStringList();
+		capturedLogSink = &captured;
+		const auto previousHandler = qInstallMessageHandler(captureLogMessage);
+		const auto restoreHandler = qScopeGuard([previousHandler] {
+			capturedLogSink = nullptr;
+			qInstallMessageHandler(previousHandler);
+		});
+		const auto restoreScrolling = qScopeGuard([] {
+			hotkey_fixture::tilingScrollingActive = false;
+		});
+		hotkey_fixture::tilingScrollingActive = true;
+
+		RoutingShortcut alpha("alpha"), beta("beta");
+		manager->registerShortcut(&alpha);
+		manager->registerShortcut(&beta);
+
+		const auto triggerFor = [manager](const KeyCombo& combo) -> qsizetype {
+			for (qsizetype i = 0; i < manager->triggers.size(); ++i) {
+				if (manager->triggers.at(i).combo == combo) return i;
+			}
+			return -1;
+		};
+		const auto comboFor = [](const QString& keys) {
+			auto combo = KeyCombo();
+			auto error = QString();
+			return parseKeys(keys, combo, error) ? combo : KeyCombo {.vk = 0xFF};
+		};
+		const auto policyKeys = [manager] {
+			auto keys = QStringList();
+			for (const auto& bind: manager->binds) {
+				if (bind.policy) keys.append(bind.keys);
+			}
+			keys.sort();
+			return keys;
+		};
+		const auto logContains = [&captured](const QString& text) {
+			return std::ranges::any_of(captured, [&text](const QString& message) {
+				return message.contains(text);
+			});
+		};
+
+		const QVariantList identical {
+		    policyEntry("Super+X", "alpha"),
+		    tilingEntry("Super+BracketLeft", "movefocus l"),
+		};
+		const QVariantList identicalReleases {"Super+N"};
+		const QStringList identicalKeys {"Super+BracketLeft", "Super+X"};
+
+		// Identical reapply transfers ownership without rebuilding routing.
+		auto* facadeA = new Hotkeys(nullptr);
+		auto* facadeB = new Hotkeys(nullptr);
+		QVERIFY(facadeA->setPolicyBinds(identical, identicalReleases));
+		QVERIFY(manager->policyOwner == static_cast<QObject*>(facadeA));
+		const auto identicalSerial = manager->serial;
+		QVERIFY(facadeB->setPolicyBinds(identical, identicalReleases));
+		QVERIFY(manager->policyOwner == static_cast<QObject*>(facadeB));
+		QCOMPARE(manager->serial, identicalSerial);
+
+		facadeA->clearPolicyBinds();
+		QVERIFY(manager->policyOwner == static_cast<QObject*>(facadeB));
+		QVERIFY(policyKeys() == identicalKeys);
+		QCOMPARE(manager->policyReleases.size(), 1);
+		QCOMPARE(manager->policyReleases.first().keys, QString("Super+N"));
+		QCOMPARE(manager->serial, identicalSerial);
+		QVERIFY(manager->policyApplied());
+
+		delete facadeA;
+		QVERIFY(manager->policyOwner == static_cast<QObject*>(facadeB));
+		QVERIFY(policyKeys() == identicalKeys);
+		QCOMPARE(manager->policyReleases.size(), 1);
+
+		const auto alphaTrigger = triggerFor(comboFor("Super+X"));
+		QVERIFY(alphaTrigger >= 0);
+		manager->onHookEvent(HookPressed, static_cast<quint32>(alphaTrigger), manager->serial);
+		manager->onHookEvent(HookReleased, static_cast<quint32>(alphaTrigger), manager->serial);
+		QCOMPARE(alpha.presses, 1);
+		QCOMPARE(alpha.releases, 1);
+		QVERIFY(manager->pressedGlobals.isEmpty());
+
+		captured.clear();
+		const auto leftTrigger = triggerFor(comboFor("Super+BracketLeft"));
+		QVERIFY(leftTrigger >= 0);
+		manager->onHookEvent(HookPressed, static_cast<quint32>(leftTrigger), manager->serial);
+		QVERIFY(logContains("No shell generation"));
+		QVERIFY(!logContains("stale tiling"));
+
+		// The owner still clears and tears down cleanly.
+		facadeB->clearPolicyBinds();
+		QVERIFY(manager->policyOwner == nullptr);
+		QVERIFY(policyKeys().isEmpty());
+		QVERIFY(manager->policyReleases.isEmpty());
+		QVERIFY(manager->triggers.isEmpty());
+		delete facadeB;
+		QVERIFY(manager->triggers.isEmpty());
+
+		// A changed combined policy takes ownership the same way.
+		const QVariantList changed {
+		    policyEntry("Super+Y", "beta"),
+		    tilingEntry("Super+BracketRight", "movefocus r"),
+		};
+		const QStringList changedKeys {"Super+BracketRight", "Super+Y"};
+		auto* facadeA2 = new Hotkeys(nullptr);
+		auto* facadeB2 = new Hotkeys(nullptr);
+		QVERIFY(facadeA2->setPolicyBinds(identical, identicalReleases));
+		QVERIFY(manager->policyOwner == static_cast<QObject*>(facadeA2));
+		QVERIFY(facadeB2->setPolicyBinds(changed, {"Super+M"}));
+		QVERIFY(manager->policyOwner == static_cast<QObject*>(facadeB2));
+		QVERIFY(policyKeys() == changedKeys);
+		QCOMPARE(manager->policyReleases.size(), 1);
+		QCOMPARE(manager->policyReleases.first().keys, QString("Super+M"));
+
+		facadeA2->clearPolicyBinds();
+		delete facadeA2;
+		QVERIFY(manager->policyOwner == static_cast<QObject*>(facadeB2));
+		QVERIFY(policyKeys() == changedKeys);
+		QCOMPARE(manager->policyReleases.size(), 1);
+		QCOMPARE(manager->policyReleases.first().keys, QString("Super+M"));
+
+		const auto betaTrigger = triggerFor(comboFor("Super+Y"));
+		QVERIFY(betaTrigger >= 0);
+		QVERIFY(triggerFor(comboFor("Super+X")) < 0);
+		manager->onHookEvent(HookPressed, static_cast<quint32>(betaTrigger), manager->serial);
+		manager->onHookEvent(HookReleased, static_cast<quint32>(betaTrigger), manager->serial);
+		QCOMPARE(beta.presses, 1);
+		QCOMPARE(beta.releases, 1);
+
+		captured.clear();
+		const auto rightTrigger = triggerFor(comboFor("Super+BracketRight"));
+		QVERIFY(rightTrigger >= 0);
+		QVERIFY(triggerFor(comboFor("Super+BracketLeft")) < 0);
+		manager->onHookEvent(HookPressed, static_cast<quint32>(rightTrigger), manager->serial);
+		QVERIFY(logContains("No shell generation"));
+		QVERIFY(!logContains("stale tiling"));
+
+		// A refused apply never takes ownership, so its clear is harmless.
+		auto* facadeRefused = new Hotkeys(nullptr);
+		const auto snapshotBefore = hotkey_fixture::snapshot;
+		const auto serialBefore = manager->serial;
+		QVERIFY(!facadeRefused->setPolicyBinds({policyEntry("Super+L", "beta")}));
+		QVERIFY(!facadeRefused->setPolicyBinds({tilingEntry("Super+BracketLeft", "movefocus r")}));
+		QVERIFY(manager->policyOwner == static_cast<QObject*>(facadeB2));
+		facadeRefused->clearPolicyBinds();
+		delete facadeRefused;
+		QVERIFY(manager->policyOwner == static_cast<QObject*>(facadeB2));
+		QVERIFY(policyKeys() == changedKeys);
+		QCOMPARE(manager->serial, serialBefore);
+		QVERIFY(hotkey_fixture::snapshot == snapshotBefore);
+		manager->onHookEvent(HookPressed, static_cast<quint32>(betaTrigger), manager->serial);
+		manager->onHookEvent(HookReleased, static_cast<quint32>(betaTrigger), manager->serial);
+		QCOMPARE(beta.presses, 2);
+		QCOMPARE(beta.releases, 2);
+
+		facadeB2->clearPolicyBinds();
+		QVERIFY(manager->policyOwner == nullptr);
+		QVERIFY(policyKeys().isEmpty());
+		delete facadeB2;
+		QVERIFY(manager->triggers.isEmpty());
+
+		// Manager-level clear remains authoritative over a facade owner,
+		// and a facade clear does not remove a manager-applied policy.
+		auto* facadeD = new Hotkeys(nullptr);
+		QVERIFY(facadeD->setPolicyBinds(identical, identicalReleases));
+		QVERIFY(manager->policyOwner == static_cast<QObject*>(facadeD));
+		manager->clearPolicyBinds();
+		QVERIFY(manager->policyOwner == nullptr);
+		QVERIFY(policyKeys().isEmpty());
+		delete facadeD;
+		QVERIFY(manager->triggers.isEmpty());
+
+		QVERIFY(manager->setPolicyBinds(changed, {"Super+M"}));
+		QVERIFY(manager->policyOwner == nullptr);
+		auto* facadeE = new Hotkeys(nullptr);
+		facadeE->clearPolicyBinds();
+		QVERIFY(policyKeys() == changedKeys);
+		delete facadeE;
+		QVERIFY(policyKeys() == changedKeys);
+		manager->clearPolicyBinds();
+		QVERIFY(policyKeys().isEmpty());
+	}
+
+	// Policy installed while Scrolling later disables or changes layout:
+	// every preset drops at execution with no dispatch and no fallback,
+	// while an ordinary user dispatch bind keeps its existing route.
+	void tilingPresetsRequireEffectiveScrolling() {
+		using namespace qs::windows::hotkeys;
+		auto* manager = HotkeyManager::instance();
+		auto captured = QStringList();
+		capturedLogSink = &captured;
+		const auto previousHandler = qInstallMessageHandler(captureLogMessage);
+		const auto restoreHandler = qScopeGuard([previousHandler] {
+			capturedLogSink = nullptr;
+			qInstallMessageHandler(previousHandler);
+		});
+		const auto restoreScrolling = qScopeGuard([] {
+			hotkey_fixture::tilingScrollingActive = false;
+		});
+
+		Hotkeys hotkeys(nullptr);
+		QVariantList binds;
+		for (const auto& [keys, dispatch]: allTilingPresets()) binds.append(tilingEntry(keys, dispatch));
+		QVERIFY(hotkeys.setPolicyBinds(binds));
+
+		auto installed = QList<Bind>();
+		for (const auto& bind: manager->binds) {
+			if (bind.policy && bind.action == Bind::Action::Dispatch && bind.surface == "tiling") {
+				installed.append(bind);
+			}
+		}
+		QCOMPARE(installed.size(), 10);
+		const auto queuedCopy = installed.first();
+
+		const auto logContains = [&captured](const QString& text) {
+			return std::ranges::any_of(captured, [&text](const QString& message) {
+				return message.contains(text);
+			});
+		};
+
+		// Tiling disabled or another layout effective: the policy entries
+		// are still installed, but execution fails closed for all ten.
+		hotkey_fixture::tilingScrollingActive = false;
+		hotkey_fixture::tilingPresetDispatches.clear();
+		for (const auto& bind: installed) {
+			captured.clear();
+			manager->fireBind(bind, HotkeyManager::Phase::Press);
+			QVERIFY2(logContains("Scrolling inactive"), qPrintable(bind.argument));
+			QVERIFY2(!logContains("No shell generation"), qPrintable(bind.argument));
+		}
+		// A copy queued before the disable drops the same way.
+		captured.clear();
+		manager->fireBind(queuedCopy, HotkeyManager::Phase::Press);
+		QVERIFY(logContains("Scrolling inactive"));
+		QVERIFY(hotkey_fixture::tilingPresetDispatches.isEmpty());
+
+		// An ordinary dispatch bind is not gated by the preset rule.
+		auto ordinary = Bind();
+		ordinary.keys = QStringLiteral("Super+L");
+		ordinary.action = Bind::Action::Dispatch;
+		ordinary.argument = QStringLiteral("movewindow l");
+		captured.clear();
+		manager->fireBind(ordinary, HotkeyManager::Phase::Press);
+		QVERIFY(logContains("No shell generation"));
+		QVERIFY(!logContains("Scrolling inactive"));
+
+		// With effective Scrolling the same installed presets pass the
+		// execution gate and reach the shell dispatch check.
+		hotkey_fixture::tilingScrollingActive = true;
+		for (const auto& bind: installed) {
+			captured.clear();
+			manager->fireBind(bind, HotkeyManager::Phase::Press);
+			QVERIFY2(logContains("No shell generation"), qPrintable(bind.argument));
+			QVERIFY2(!logContains("Scrolling inactive"), qPrintable(bind.argument));
+		}
 	}
 
 	void policyListenerDisappearancePassesThroughAndKeepsOff() {

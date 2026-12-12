@@ -71,6 +71,10 @@ public:
 
 	static TilingManager* instance();
 	static TilingManager* active();
+	// True only when tiling is active and the effective layout is Scrolling.
+	// The focused window's live layout tree must be Scrolling too when it is
+	// tiled. Policy tiling shortcuts fail closed when this is false.
+	[[nodiscard]] static bool effectiveScrollingActive();
 
 	[[nodiscard]] bool enabled() const { return this->mEnabled; }
 	// Hands the next generation to a facade lease.
@@ -305,6 +309,9 @@ private:
 		QRect asyncBeforeFrame;
 		QRect asyncSentFrame;
 		qint64 asyncSentAt = 0;
+		// Last observed send-to-land latency for this snap, measured when
+		// stepSnaps() sees the in-flight send clear. Zero when unknown.
+		qint64 lastAsyncLatencyMs = 0;
 		QRect pendingIntermediateFrame;
 		bool edgeDragDeferred = false;
 		qint32 corrections = 0;

@@ -66,6 +66,8 @@ public:
 	[[nodiscard]] QString eventSocketPath() const { return {}; }
 
 	void dispatch(const QString& request);
+	// Internal C++ entry for policy tiling presets. Not invokable from QML.
+	static void dispatchTilingPreset(const QString& request);
 
 	[[nodiscard]] HyprlandMonitor* monitorFor(QuickshellScreenInfo* screen);
 	[[nodiscard]] HyprlandMonitor* monitorForScreen(QScreen* screen) const;

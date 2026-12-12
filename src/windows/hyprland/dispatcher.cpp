@@ -48,6 +48,24 @@ void sendWinShortcut(WORD key) {
 	);
 }
 
+// The exact classic strings behind the policy tiling presets. The preset
+// entry point accepts nothing else, so ordinary dispatch is untouched.
+bool isTilingPresetRequest(const QString& request) {
+	static const QStringList presets = {
+	    QStringLiteral("movefocus l"),
+	    QStringLiteral("movefocus r"),
+	    QStringLiteral("movewindow l"),
+	    QStringLiteral("movewindow r"),
+	    QStringLiteral("layoutmsg movewindowto l"),
+	    QStringLiteral("layoutmsg movewindowto r"),
+	    QStringLiteral("layoutmsg promote"),
+	    QStringLiteral("layoutmsg center"),
+	    QStringLiteral("layoutmsg colresize +conf"),
+	    QStringLiteral("fullscreen 1"),
+	};
+	return presets.contains(request);
+}
+
 std::optional<double> parseFraction(QString text) {
 	text = text.trimmed();
 	auto percent = text.endsWith('%');
@@ -214,8 +232,30 @@ void moveWindowTo(
 } // namespace
 
 void Dispatcher::dispatch(const QString& request) {
+	this->dispatchRequest(request, false);
+}
+
+void Dispatcher::dispatchTilingPreset(const QString& request) {
+	const auto trimmed = request.trimmed();
+	if (!isTilingPresetRequest(trimmed) || !TilingManager::effectiveScrollingActive()) {
+		// Fail closed at execution time, including when this call was queued
+		// behind a disable or layout change. No fallback runs.
+		qCWarning(logDispatch) << "Dropping tiling shortcut dispatch"
+		                       << qs::windows::logId(trimmed);
+		return;
+	}
+	this->dispatchRequest(trimmed, true);
+}
+
+void Dispatcher::dispatchRequest(const QString& request, bool tilingPreset) {
 	auto trimmed = request.trimmed();
 	if (trimmed.isEmpty()) return;
+
+	if (tilingPreset && trimmed.startsWith("hl.")) {
+		qCWarning(logDispatch) << "Dropping tiling shortcut dispatch"
+		                       << qs::windows::logId(trimmed);
+		return;
+	}
 
 	// Only the parsed function or verb name is logged, never its arguments.
 	if (trimmed.startsWith("hl.")) {
@@ -235,7 +275,7 @@ void Dispatcher::dispatch(const QString& request) {
 	auto name = space == -1 ? trimmed : trimmed.left(space);
 	auto args = space == -1 ? QString() : trimmed.mid(space + 1).trimmed();
 	qCDebug(logDispatch) << "dispatch" << name;
-	this->dispatchClassic(name, args);
+	this->dispatchClassic(name, args, tilingPreset);
 }
 
 QString Dispatcher::unquote(QString value) {
@@ -395,7 +435,7 @@ void Dispatcher::dispatchLua(const LuaCall& call) {
 	}
 }
 
-void Dispatcher::dispatchClassic(const QString& name, const QString& args) {
+void Dispatcher::dispatchClassic(const QString& name, const QString& args, bool tilingPreset) {
 	auto* tracker = this->ipc->tracker();
 
 	if (name == "workspace") {
@@ -414,13 +454,25 @@ void Dispatcher::dispatchClassic(const QString& name, const QString& args) {
 	} else if (name == "focuswindow") {
 		if (auto* window = this->resolveWindow(args)) window->activate();
 	} else if (name == "fullscreen" || name == "fullscreenstate") {
-		this->fullscreen({}, args.trimmed() == "1" ? 1 : 0);
+		if (tilingPreset) {
+			dispatchFullscreenPreset(
+			    this->resolveWindow(QString()), {}, args.trimmed() == "1" ? 1 : 0
+			);
+		} else {
+			this->fullscreen({}, args.trimmed() == "1" ? 1 : 0);
+		}
 	} else if (name == "pin") {
 		auto request = parsePinRequest(args);
 		auto selector = request == PinRequest::Toggle ? args : QString();
 		this->pin(this->resolveWindow(selector), request);
 	} else if (name == "movefocus") {
-		this->moveFocus(args);
+		if (tilingPreset) {
+			if (!directional::moveFocusPreset(this->ipc->tracker(), args)) {
+				this->unsupported("movefocus " + args);
+			}
+		} else {
+			this->moveFocus(args);
+		}
 	} else if (name == "focusmonitor") {
 		this->focusMonitor(args);
 	} else if (name == "cyclenext") {
@@ -436,7 +488,13 @@ void Dispatcher::dispatchClassic(const QString& name, const QString& args) {
 			    operation, DesktopCommandOutcome::Observed, {}});
 		}
 	} else if (name == "movewindow") {
-		this->moveWindow(args);
+		if (tilingPreset) {
+			if (!directional::moveWindowPreset(args, sendWinShortcut)) {
+				this->unsupported("movewindow " + args);
+			}
+		} else {
+			this->moveWindow(args);
+		}
 	} else if (name == "movewindowpixel") {
 		auto comma = args.indexOf(',');
 		auto coords = (comma == -1 ? args : args.left(comma)).split(' ', Qt::SkipEmptyParts);
@@ -461,6 +519,11 @@ void Dispatcher::dispatchClassic(const QString& name, const QString& args) {
 	} else if (name == "togglesplit") {
 		this->toggleSplit();
 	} else if (name == "layoutmsg") {
+		if (tilingPreset && !TilingManager::effectiveScrollingActive()) {
+			qCWarning(logDispatch) << "Dropping tiling shortcut dispatch"
+			                       << qs::windows::logId(QStringLiteral("layoutmsg ") + args);
+			return;
+		}
 		this->layoutMessage(args);
 	} else if (name == "splitratio") {
 		// Hyprland also accepts splitratio as a top-level dispatcher.

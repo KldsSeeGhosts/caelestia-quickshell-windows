@@ -63,6 +63,10 @@ public:
 #endif
 
 	void dispatch(const QString& request);
+	// Internal entry for policy tiling presets only. Not exposed to QML.
+	// Accepts only the exact preset strings and drops them unless an
+	// effective Scrolling layout is active at execution time.
+	void dispatchTilingPreset(const QString& request);
 
 private:
 	struct LuaCall {
@@ -76,8 +80,9 @@ private:
 	static LuaCall parseLua(const QString& request);
 	static QString unquote(QString value);
 
+	void dispatchRequest(const QString& request, bool tilingPreset);
 	void dispatchLua(const LuaCall& call);
-	void dispatchClassic(const QString& name, const QString& args);
+	void dispatchClassic(const QString& name, const QString& args, bool tilingPreset = false);
 
 	[[nodiscard]] qsizetype resolveWorkspace(const WorkspaceTarget& target, bool& create) const;
 	[[nodiscard]] qs::windows::TrackedWindow* resolveWindow(const QString& arg) const;

@@ -570,6 +570,22 @@ TilingManager* TilingManager::active() {
 	return gManager != nullptr && gManager->mEnabled ? gManager : nullptr;
 }
 
+bool TilingManager::effectiveScrollingActive() {
+	auto* manager = TilingManager::active();
+	if (manager == nullptr || manager->layoutKind() != tiling::Kind::Scrolling) return false;
+
+	auto* window = manager->focusedWindow();
+	if (window == nullptr) return true;
+
+	const auto iter = manager->managed.find(window);
+	if (iter == manager->managed.end() || iter->second.layout == nullptr
+	    || iter->second.layout->tree == nullptr)
+	{
+		return true;
+	}
+	return iter->second.layout->tree->kind() == tiling::Kind::Scrolling;
+}
+
 TilingManager::TilingManager(QString mutexName): mutexName(std::move(mutexName)) {
 	const auto wasActive = TilingManager::active() != nullptr;
 	gManager = this;
@@ -2499,6 +2515,7 @@ void TilingManager::startSnap(
 	m.snapLeadMs = 0;
 	m.snapStepMs = stepMs;
 	m.snapNextStepAt = now + stepMs;
+	m.lastAsyncLatencyMs = 0;
 	this->refreshSnapTimer();
 }
 
@@ -2531,6 +2548,7 @@ void TilingManager::startInteractiveMotion(
 	m.snapLeadMs = leadMs;
 	m.snapStepMs = stepMs;
 	m.snapNextStepAt = now + stepMs;
+	m.lastAsyncLatencyMs = 0;
 
 	if (!deferInitialSend) {
 		const auto firstProgress = static_cast<double>(leadMs) / durationMs;
@@ -2610,7 +2628,11 @@ void TilingManager::stepSnaps() {
 		m.observed = frame;
 
 		const auto wasInFlight = m.asyncInFlight;
+		const auto sentAtBeforeRefresh = m.asyncSentAt;
 		this->refreshAsyncState(m, frame, now);
+		if (wasInFlight && !m.asyncInFlight && sentAtBeforeRefresh != 0) {
+			m.lastAsyncLatencyMs = now - sentAtBeforeRefresh;
+		}
 		if (wasInFlight && !m.asyncInFlight && m.snapFrom == m.snapLastSent && frame != m.snapFrom) {
 			// A deferred rapid swap waited for a prior async move to land;
 			// re-anchor on the actual frame the window reported.
@@ -2618,7 +2640,7 @@ void TilingManager::stepSnaps() {
 		}
 
 		const auto next = tiling::motion::interpolateRect(m.snapFrom, m.target, progress);
-		const auto action = tiling::motion::decideMotionStep(
+		auto action = tiling::motion::decideMotionStep(
 		    now,
 		    m.snapNextStepAt,
 		    progress,
@@ -2626,6 +2648,18 @@ void TilingManager::stepSnaps() {
 		    next == m.target,
 		    next != m.snapLastSent
 		);
+		if (m.snapInteractive
+		    && action == tiling::motion::MotionStepAction::SendIntermediate
+		    && tiling::motion::finalizeInsteadOfIntermediate(
+		           now, m.lastAsyncLatencyMs, m.snapStart - m.snapLeadMs + duration
+		       ))
+		{
+			// Slow interactive client: this intermediate would land no
+			// earlier than the finalize send, queueing the exact target
+			// behind stale work. Send the final now instead. Self-resize
+			// snaps keep their full easing sequence.
+			action = tiling::motion::MotionStepAction::Finalize;
+		}
 
 		switch (action) {
 		case tiling::motion::MotionStepAction::Finalize:
@@ -2709,6 +2743,7 @@ void TilingManager::clearAsyncState(Managed& m) {
 	m.asyncBeforeFrame = QRect();
 	m.asyncSentFrame = QRect();
 	m.asyncSentAt = 0;
+	m.lastAsyncLatencyMs = 0;
 	m.pendingIntermediateFrame = QRect();
 	m.edgeDragDeferred = false;
 }

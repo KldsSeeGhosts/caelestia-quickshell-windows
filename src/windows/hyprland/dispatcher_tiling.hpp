@@ -2,6 +2,7 @@
 
 #include <limits>
 #include <optional>
+#include <utility>
 
 #include "../tiling.hpp"
 #ifdef QS_TILING_FAKE_DESKTOP
@@ -34,6 +35,13 @@ inline void dispatchFullscreen(windows::TrackedWindow* window, QStringView selec
 	}
 
 	window->setMaximized(!window->maximized());
+}
+
+// Policy tiling presets execute only under an effective Scrolling layout.
+// A gated preset drops here with no fallback action.
+inline void dispatchFullscreenPreset(windows::TrackedWindow* window, QStringView selector, int mode) {
+	if (!windows::TilingManager::effectiveScrollingActive()) return;
+	dispatchFullscreen(window, selector, mode);
 }
 
 } // namespace qs::hyprland::ipc
@@ -169,6 +177,18 @@ inline bool moveWindow(const QString& direction, auto sendWinShortcut) {
 	if (key == 0) return false;
 	sendWinShortcut(key);
 	return true;
+}
+
+// Gated presets report true (handled) so callers emit no fallback.
+inline bool moveFocusPreset(WindowTracker* tracker, const QString& direction) {
+	if (!TilingManager::effectiveScrollingActive()) return true;
+	return moveFocus(tracker, direction);
+}
+
+template<typename SendShortcut>
+inline bool moveWindowPreset(const QString& direction, SendShortcut&& sendWinShortcut) {
+	if (!TilingManager::effectiveScrollingActive()) return true;
+	return moveWindow(direction, std::forward<SendShortcut>(sendWinShortcut));
 }
 
 } // namespace qs::hyprland::ipc::directional

@@ -4,6 +4,7 @@
 
 #include <qcoreapplication.h>
 #include <qprocess.h>
+#include <qstringlist.h>
 #include <qtest.h>
 #include <windows.h>
 
@@ -19,6 +20,8 @@ inline bool registerChords = false;
 inline int registrations = 0;
 inline int unregistrations = 0;
 inline uint64_t generation = 1;
+inline bool tilingScrollingActive = false;
+inline QStringList tilingPresetDispatches;
 inline BOOL WINAPI registerHotkey(HWND, int, UINT, UINT) {
 	registrations++;
 	return registerChords;
@@ -78,6 +81,16 @@ Keyboard::~Keyboard() = default;
 void Keyboard::setActive(bool) {}
 QString Keyboard::activateLayoutAt(int) { return {}; }
 void Keyboard::activateLayout(const QString&) {}
+}
+namespace qs::windows {
+bool TilingManager::effectiveScrollingActive() {
+	return hotkey_fixture::tilingScrollingActive;
+}
+}
+namespace qs::hyprland::ipc {
+void HyprlandIpc::dispatchTilingPreset(const QString& request) {
+	hotkey_fixture::tilingPresetDispatches.append(request);
+}
 }
 namespace qs::windows::hotkeys {
 bool KeyboardHook::start(HWND, UINT) {

@@ -155,6 +155,20 @@ enum class MotionStepAction : quint8 {
 	return MotionStepAction::SendIntermediate;
 }
 
+// True when an intermediate sent at `now` would land no earlier than the
+// finalize send at `finalizeAt`, given the window's last observed
+// send-to-land latency. Such an intermediate is stale work: finalizing now
+// sends the exact target instead, reaching it one client latency sooner
+// and never queueing the final behind an intermediate that the finalize
+// time has already passed. Unknown (non-positive) latency never triggers,
+// so fast clients keep their full intermediate sequence.
+[[nodiscard]] inline bool finalizeInsteadOfIntermediate(
+    qint64 now, qint64 estimatedLatencyMs, qint64 finalizeAt
+) {
+	if (estimatedLatencyMs <= 0) return false;
+	return now + estimatedLatencyMs >= finalizeAt;
+}
+
 // Conservative axis-aligned zone inside `bounds` that contains `cursor` and
 // does not intersect any rectangle in `obstacles`. Used to cache hover zones
 // in gaps and empty monitor regions during live drags without changing drop
