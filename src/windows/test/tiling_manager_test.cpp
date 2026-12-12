@@ -1161,6 +1161,7 @@ private slots:
 		fakeWindow(dragged->hwnd()).frame.moveTopLeft(cursor - QPoint(100, 50));
 		manager->onMoveSizeEnded(dragged);
 		manager->sync();
+		finishSnap();
 		QCOMPARE(manager->managed.at(dragged).layout, destination);
 		QCOMPARE(manager->managed.at(target).layout, destination);
 		QCOMPARE(destination->tree->ids().size(), crossMonitor ? 3 : 4);
@@ -1215,6 +1216,7 @@ private slots:
 		fakeWindow(dragged->hwnd()).frame.moveTopLeft(QPoint(1821, -11));
 		manager->onMoveSizeEnded(dragged);
 		manager->sync();
+		finishSnap();
 		auto* destination = manager->managed.at(dragged).layout;
 		QCOMPARE(destination->screen.data(), platform->screen());
 		QCOMPARE(destination->tree->ids().size(), empty ? 1 : 2);

@@ -58,6 +58,7 @@
 #define MonitorFromWindow fakeMonitorFromWindow
 #define MonitorFromPoint fakeMonitorFromPoint
 #define GetSystemMetrics fakeGetSystemMetrics
+#define SystemParametersInfoW fakeSystemParametersInfoW
 
 namespace qs::windows {
 
@@ -103,6 +104,7 @@ struct FakeWindow {
 	LONG_PTR style = WS_THICKFRAME;
 	LONG_PTR exStyle = 0;
 	int styleReads = 0;
+	int frameReads = 0;
 	int moves = 0;
 	int placements = 0;
 	COLORREF borderColour = 0xffffffff;
@@ -141,6 +143,7 @@ struct FakeDesktop {
 	quint32 threadAwareness = 2;
 	int awarenessSwitches = 0;
 	bool borderSupported = true;
+	bool animationsEnabled = true;
 	HWND active = nullptr;
 };
 
@@ -216,6 +219,7 @@ inline bool isOwnProcessWindow(HWND h) { return fakeWindow(h).own; }
 inline bool isMoreElevated(HWND h) { return fakeWindow(h).elevated; }
 inline BOOL GetWindowRect(HWND h, RECT* r) {
 	auto& window = fakeWindow(h);
+	window.frameReads++;
 	if (!window.exists) {
 		fakeDesktop.error = ERROR_INVALID_WINDOW_HANDLE;
 		return FALSE;
@@ -235,6 +239,7 @@ inline BOOL GetWindowRect(HWND h, RECT* r) {
 inline HRESULT DwmGetWindowAttribute(HWND h, DWORD attribute, void* r, DWORD size) {
 	auto& window = fakeWindow(h);
 	if (attribute == DWMWA_EXTENDED_FRAME_BOUNDS && size == sizeof(RECT)) {
+		window.frameReads++;
 		// The extended frame bounds stay in physical pixels, whatever the caller.
 		*static_cast<RECT*>(r) = toRECT(window.frame);
 		return S_OK;
@@ -371,6 +376,13 @@ inline BOOL GetCursorPos(POINT* p) {
 inline int GetSystemMetrics(int index) {
 	if (index != SM_CXDRAG && index != SM_CYDRAG) qFatal("Unexpected system metric in fixture");
 	return 4;
+}
+inline BOOL SystemParametersInfoW(UINT action, UINT, PVOID param, UINT) {
+	if (action != SPI_GETCLIENTAREAANIMATION || param == nullptr) {
+		qFatal("Unexpected SystemParametersInfoW query in fixture");
+	}
+	*static_cast<BOOL*>(param) = fakeDesktop.animationsEnabled ? TRUE : FALSE;
+	return TRUE;
 }
 inline HANDLE CreateMutexW(LPSECURITY_ATTRIBUTES, BOOL, LPCWSTR name) {
 	fakeDesktop.mutexName = QString::fromWCharArray(name);
