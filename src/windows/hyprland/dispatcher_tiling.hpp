@@ -11,6 +11,29 @@
 #include "../window_tracker.hpp"
 #endif
 
+namespace qs::hyprland::ipc {
+
+inline void dispatchFullscreen(windows::WindowTracker* tracker, windows::TrackedWindow* window, int mode) {
+	if (window == nullptr) return;
+
+	if (mode != 1) {
+		window->setFullscreen(!window->fullscreen());
+		return;
+	}
+
+	auto* tiling = windows::TilingManager::active();
+	if (tiling != nullptr) {
+		auto* focused = window == tracker->activeWindow() ? tiling->focusedWindow() : window;
+		if (!focused || tiling->classifyInteractive(focused) == windows::TilingManager::InteractiveTarget::Protected) return;
+		if (tiling->toggleFullWidth(focused)) return;
+		window = focused;
+	}
+
+	window->setMaximized(!window->maximized());
+}
+
+} // namespace qs::hyprland::ipc
+
 namespace qs::hyprland::ipc::directional {
 
 using qs::windows::TilingManager;

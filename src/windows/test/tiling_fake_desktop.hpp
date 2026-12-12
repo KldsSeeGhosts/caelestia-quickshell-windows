@@ -89,6 +89,7 @@ struct FakeWindow {
 	bool elevated = false;
 	bool minimized = false;
 	bool maximized = false;
+	QList<bool> maximizeRequests;
 	bool fullscreen = false;
 	// DWM cloaking is a visibility change. The tracker keeps the fullscreen
 	// episode and its latch; only shell/foreground consumers look at this. A
@@ -554,6 +555,8 @@ public:
 	}
 	bool minimized() const { return fakeWindow(handle).minimized; }
 	bool maximized() const { return fakeWindow(handle).maximized; }
+	void setMaximized(bool value) { fakeWindow(handle).maximizeRequests.append(value); }
+	void setFullscreen(bool value) { fakeWindow(handle).fullscreen = value; }
 	bool fullscreen() const { return fakeWindow(handle).fullscreen; }
 	bool cloaked() const { return fakeWindow(handle).cloak != FakeWindow::Cloak::None; }
 	bool appCloaked() const { return fakeWindow(handle).cloak == FakeWindow::Cloak::App; }

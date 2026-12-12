@@ -824,22 +824,7 @@ void Dispatcher::moveToWorkspace(TrackedWindow* window, const QString& arg, bool
 }
 
 void Dispatcher::fullscreen(TrackedWindow* window, int mode) {
-	if (window == nullptr) return;
-
-	if (mode != 1) {
-		window->setFullscreen(!window->fullscreen());
-		return;
-	}
-
-	auto* tiling = TilingManager::active();
-	if (tiling != nullptr) {
-		auto* focused = window == this->ipc->tracker()->activeWindow() ? tiling->focusedWindow() : window;
-		if (!focused || tiling->classifyInteractive(focused) == TilingManager::InteractiveTarget::Protected) return;
-		if (tiling->toggleFullWidth(focused)) return;
-		window = focused;
-	}
-
-	window->setMaximized(!window->maximized());
+	dispatchFullscreen(this->ipc->tracker(), window, mode);
 }
 
 void Dispatcher::focusMonitor(const QString& arg) {

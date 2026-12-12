@@ -44,6 +44,39 @@ private slots:
 		fakeDesktop = {};
 	}
 
+	void maximizeThenRestore_data() {
+		QTest::addColumn<QString>("layout");
+		QTest::addColumn<bool>("floating");
+		QTest::newRow("dwindle") << QStringLiteral("dwindle") << false;
+		QTest::newRow("master") << QStringLiteral("master") << false;
+		QTest::newRow("floating") << QStringLiteral("scrolling") << true;
+	}
+
+	void maximizeThenRestore() {
+		QFETCH(QString, layout);
+		QFETCH(bool, floating);
+		auto* subject = add(1, "editor");
+		auto& native = fakeWindow(subject->hwnd());
+		fakeDesktop.active = fakeDesktop.foreground = subject->hwnd();
+		manager->setLayout(layout);
+		manager->setEnabled(true);
+		manager->sync();
+		if (floating) {
+			QVERIFY(manager->setFloating(subject, true, false));
+			manager->sync();
+		}
+
+		qs::hyprland::ipc::dispatchFullscreen(tracker, subject, 1);
+		QCOMPARE(native.maximizeRequests, QList<bool> {true});
+		native.maximized = true;
+		native.frame = fakeDesktop.monitors.front().work;
+		emit subject->maximizedChanged();
+		manager->sync();
+		QCOMPARE(manager->classifyInteractive(subject), TilingManager::InteractiveTarget::Protected);
+		qs::hyprland::ipc::dispatchFullscreen(tracker, subject, 1);
+		QCOMPARE(native.maximizeRequests, (QList<bool> {true, false}));
+	}
+
 	void protectedForeground_data() {
 		QTest::addColumn<QString>("kind");
 		for (auto name: {"fullscreen", "borderless", "excluded", "unmanaged", "suspended", "untracked"})
