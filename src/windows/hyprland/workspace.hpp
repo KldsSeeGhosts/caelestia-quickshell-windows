@@ -8,11 +8,11 @@
 #include <qtypes.h>
 
 #include "connection.hpp"
-#include "hyprland_toplevel.hpp"
 
 namespace qs::hyprland::ipc {
 
 class HyprlandMonitor;
+class HyprlandToplevel;
 
 class HyprlandWorkspace: public QObject {
 	Q_OBJECT;

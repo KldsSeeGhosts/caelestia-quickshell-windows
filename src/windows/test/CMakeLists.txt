@@ -497,7 +497,7 @@ add_library(toplevel_compile_check OBJECT
 	${QS_WINDOWS_SRC}/hyprland/qml.cpp
 )
 target_compile_definitions(toplevel_compile_check PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
-target_include_directories(toplevel_compile_check PRIVATE ${QS_WINDOWS_SRC})
+target_include_directories(toplevel_compile_check PRIVATE ${QS_WINDOWS_SRC} "${QS_WINDOWS_SRC}/hyprland")
 target_link_libraries(toplevel_compile_check PRIVATE Qt6::Quick Qt6::Qml)
 
 add_library(process_launch_compile_check OBJECT ${QS_WINDOWS_SRC}/process_launch.cpp)
