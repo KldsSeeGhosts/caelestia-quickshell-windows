@@ -4257,14 +4257,18 @@ bool TilingManager::canToggleMaximize(TrackedWindow* window) const {
 		return false;
 	}
 
+	auto* screen = window->screen();
+	if (window->desktop() < 0 || !QGuiApplication::screens().contains(screen)) return false;
+	auto facts = this->factsOf(m);
+	// A saved layout's destination is not necessarily the monitor receiving
+	// the native command. Check the window's current screen.
+	if (m.restoreScreen) facts.screenName = screenName(screen);
+	if (this->outsideScope(m, facts) || this->scopeRules.matchesExcluded(facts)) return false;
 	if (!window->maximized()) return this->classifyInteractive(window) != InteractiveTarget::Protected;
 
 	// Only this command may restore a suspended maximized window. It may have
 	// no layout slot (floating or already maximized when tracking started).
-	if (window->desktop() < 0 || !QGuiApplication::screens().contains(window->screen())) return false;
-	const auto facts = this->factsOf(m);
-	return !this->outsideScope(m, facts) && !this->scopeRules.matchesExcluded(facts)
-	    && !this->isBorderlessFullscreen(m, facts);
+	return !this->isBorderlessFullscreen(m, facts);
 }
 
 bool TilingManager::canFocusCandidate(TrackedWindow* window, bool floatingOnly) const {

@@ -4464,6 +4464,14 @@ private slots:
 		qs::hyprland::ipc::dispatchFullscreen(subject, u"address:2", 1);
 		if (kind == "maximized") QCOMPARE(native.maximizeRequests, QList<bool> {false});
 		else QVERIFY(native.maximizeRequests.isEmpty());
+
+		if (secondary) {
+			// A saved slot on the allowed monitor must not authorize a
+			// restore on the currently excluded monitor.
+			manager->managed.at(subject).restoreScreen = tiledPeer->screen();
+			qs::hyprland::ipc::dispatchFullscreen(subject, u"address:2", 1);
+			QVERIFY(native.maximizeRequests.isEmpty());
+		}
 	}
 
 	void eligibleFloatingAndTiledNavigationPreserveLegitimateOperations() {
