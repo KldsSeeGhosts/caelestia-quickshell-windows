@@ -5,16 +5,13 @@ To ensure nobody's time is wasted, please follow the rules below.
 
 ## Acceptable Code Contributions
 
-- All changes submitted MUST be **fully understood by the submitter**. If you do not know why or how
-  your change works, do not submit it to be merged. You must be able to explain your reasoning
-  for every change.
+- This Windows fork allows AI-assisted work, AI-written descriptions and submissions by
+  agents or automation when a responsible human authorizes them. Upstream contributions
+  must follow the upstream project's rules.
 
-- Change descriptions MUST NOT be written by AI. Summarize what you changed in your own words.
-  If you think an AI summary of a chat session etc may provide useful context, include it in a spoiler.
-
-- Changes MUST be submitted by a human who will be responsible for them. Changes submitted without
-  a human in the loop such as automated tooling and AI Agents are **strictly disallowed**. Accounts
-  responsible for such contribution attempts **will be banned**.
+- For every submission, the responsible human must understand, verify and take responsibility
+  for both the changes and their description. They must be able to explain both, including
+  the reasoning behind each change.
 
 - Changes MUST respect Quickshell's license and the license of any source works. Changes including
   code from any other works must disclose the source of the code, explain why it was used, and
