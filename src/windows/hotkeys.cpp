@@ -800,13 +800,29 @@ void HotkeyManager::loadFile() {
 
 	const auto userConfig = !path.isEmpty() && path == this->userFilePath();
 	auto extends = false;
+	auto seededDefaults = false;
 	if (userConfig) {
-		auto user = QJsonDocument::fromJson(data).object();
-		if (user.value("extends").toString() == "defaults") {
-			auto defaults = QFile(this->defaultFilePath());
-			if (defaults.open(QFile::ReadOnly)) {
-				data = extendDefaults(user, defaults.readAll(), defaultIds);
-				extends = true;
+		QJsonParseError userError {};
+		const auto userDoc = QJsonDocument::fromJson(data, &userError);
+		if (userError.error == QJsonParseError::NoError && userDoc.isObject()) {
+			const auto user = userDoc.object();
+			auto defaultsFile = QFile(this->defaultFilePath());
+			if (user.value("extends").toString() == "defaults") {
+				if (defaultsFile.open(QFile::ReadOnly)) {
+					data = extendDefaults(user, defaultsFile.readAll(), defaultIds);
+					extends = true;
+				}
+			} else if (!user.contains("extends") && !this->defaultFilePath().isEmpty()
+			           && defaultsFile.open(QFile::ReadOnly))
+			{
+				QJsonParseError defaultsError {};
+				const auto defaultsDoc = QJsonDocument::fromJson(defaultsFile.readAll(), &defaultsError);
+				if (defaultsError.error == QJsonParseError::NoError
+				    && isSeededDefaultsDocument(userDoc, defaultsDoc))
+				{
+					defaultIds = defaultBindIds(defaultsDoc.object().value("binds").toArray());
+					seededDefaults = true;
+				}
 			}
 		}
 	} else if (!path.isEmpty()) {
@@ -834,7 +850,7 @@ void HotkeyManager::loadFile() {
 		this->unregisterAll(true, !drainHook);
 		this->resetPolicy();
 		this->parse(data, path, defaultIds);
-		if (!extends && userConfig) this->mergeDefaults();
+		if (!extends && !seededDefaults && userConfig) this->mergeDefaults();
 		this->registerAll(drainHook);
 		for (const auto& [appid, name]: pressed) this->emitGlobal(appid, name, false);
 		emit this->bindsChanged();

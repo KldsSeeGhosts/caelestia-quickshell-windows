@@ -2,11 +2,38 @@
 
 #include <algorithm>
 #include <qjsonarray.h>
+#include <qjsondocument.h>
 #include <qjsonobject.h>
+#include <qjsonvalue.h>
 
 #include "hotkeys.hpp"
 
 namespace qs::windows::hotkeys {
+
+// True only when a user keybinds document is a semantically identical complete
+// copy of the shipped defaults document (ignoring JSON formatting/key order),
+// with no "extends" directive. Any edit to top-level keys, bind count/order, or
+// any bind field returns false so user profiles keep explicit ownership.
+inline bool isSeededDefaultsDocument(const QJsonDocument& userDoc, const QJsonDocument& defaultDoc) {
+	if (userDoc.isNull() || !userDoc.isObject() || defaultDoc.isNull() || !defaultDoc.isObject()) {
+		return false;
+	}
+
+	const auto user = userDoc.object();
+	const auto defaults = defaultDoc.object();
+	if (user.contains("extends")) return false;
+
+	const auto defaultBinds = defaults.value("binds");
+	if (!defaultBinds.isArray()) return false;
+	const auto bindsArray = defaultBinds.toArray();
+	if (bindsArray.isEmpty()
+	    || !std::ranges::all_of(bindsArray, [](const QJsonValue& entry) { return entry.isObject(); }))
+	{
+		return false;
+	}
+
+	return user == defaults;
+}
 
 inline void parseGlobalName(const QJsonObject& object, Bind& bind) {
 	bind.name = object.value("name").toString();
