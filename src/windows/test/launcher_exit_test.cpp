@@ -96,7 +96,7 @@ private slots:
 		QTest::newRow("wallpaper") << QStringLiteral("wallpaper") << 1;
 		QTest::newRow("notifications") << QStringLiteral("notification_settings") << 1;
 		QTest::newRow("network") << QStringLiteral("network") << 2;
-		QTest::newRow("wifi-fallbacks") << QStringLiteral("network_wifi") << 2;
+		QTest::newRow("wifi-fallbacks") << QStringLiteral("network_wifi") << 1;
 	}
 
 	void settingsLaunchesUseTheLauncherPool() {

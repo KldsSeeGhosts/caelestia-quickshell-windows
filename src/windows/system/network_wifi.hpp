@@ -16,6 +16,8 @@ namespace qs::windows::sys {
 
 class Network;
 
+enum class WifiRadioSubmission { Accepted, NoAdapter, AccessDenied, Failed };
+
 class NetworkWifiBackend: public QObject {
 	Q_OBJECT;
 
@@ -28,6 +30,7 @@ public:
 
 	void refreshRadioState();
 	void setRadioEnabled(bool enabled);
+	[[nodiscard]] WifiRadioSubmission submitRadioEnabled(bool enabled);
 	void scan();
 	void refreshAvailableNetworks();
 	void refreshCurrentConnection();

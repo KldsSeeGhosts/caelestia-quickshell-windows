@@ -50,6 +50,26 @@ Network::~Network() = default;
 
 void Network::setWifiRadioEnabled(bool enabled) { this->mWifi->setRadioEnabled(enabled); }
 
+QVariantMap Network::requestWifiRadioEnabled(bool enabled) {
+	const auto submission = this->mWifi->submitRadioEnabled(enabled);
+	auto status = QStringLiteral("denied");
+	auto reason = QStringLiteral("");
+
+	switch (submission) {
+	case WifiRadioSubmission::Accepted:
+		status = QStringLiteral("accepted");
+		break;
+	case WifiRadioSubmission::NoAdapter: reason = QStringLiteral("no-adapter"); break;
+	case WifiRadioSubmission::AccessDenied: reason = QStringLiteral("access-denied"); break;
+	case WifiRadioSubmission::Failed: reason = QStringLiteral("request-failed"); break;
+	}
+
+	return {
+	    {QStringLiteral("status"), status},
+	    {QStringLiteral("reason"), reason},
+	};
+}
+
 void Network::scanWifiNetworks() { this->mWifi->scan(); }
 
 NetworkWifiNetwork* Network::findNetwork(const QString& ssid) const {

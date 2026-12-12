@@ -96,6 +96,9 @@ public:
 	}
 
 	Q_INVOKABLE void setWifiRadioEnabled(bool enabled);
+	/// Submit a Wi-Fi radio change without opening Settings.
+	/// `accepted` means submission only, never an observed radio state.
+	Q_INVOKABLE QVariantMap requestWifiRadioEnabled(bool enabled);
 	Q_INVOKABLE void scanWifiNetworks();
 	Q_INVOKABLE void connectToNetwork(const QString& ssid, const QString& password);
 	Q_INVOKABLE void connectToNetworkById(const QString& selectionId, const QString& password);

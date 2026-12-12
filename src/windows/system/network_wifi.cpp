@@ -247,14 +247,27 @@ void NetworkWifiBackend::refreshRadioState() {
 }
 
 void NetworkWifiBackend::setRadioEnabled(bool enabled) {
-	if (!this->mHasAdapter) {
-		runLauncher([](const LaunchDeadline& deadline) {
-			process::shellExecuteTargetWithin(
-			    QStringLiteral("ms-settings:network-wifi"), {}, {}, QStringLiteral("open"), nullptr, false, true, deadline
-			);
-		}, launchRequestKey(QStringLiteral("shell-open"), QStringLiteral("ms-settings:network-wifi")));
-		return;
-	}
+	if (this->submitRadioEnabled(enabled) == WifiRadioSubmission::Accepted) return;
+
+	runLauncher(
+	    [](const LaunchDeadline& deadline) {
+		    process::shellExecuteTargetWithin(
+		        QStringLiteral("ms-settings:network-wifi"),
+		        {},
+		        {},
+		        QStringLiteral("open"),
+		        nullptr,
+		        false,
+		        true,
+		        deadline
+		    );
+	    },
+	    launchRequestKey(QStringLiteral("shell-open"), QStringLiteral("ms-settings:network-wifi"))
+	);
+}
+
+WifiRadioSubmission NetworkWifiBackend::submitRadioEnabled(bool enabled) {
+	if (!this->mHasAdapter) return WifiRadioSubmission::NoAdapter;
 
 	WLAN_PHY_RADIO_STATE state {};
 	state.dwPhyIndex = 0;
@@ -268,18 +281,14 @@ void NetworkWifiBackend::setRadioEnabled(bool enabled) {
 	    &state,
 	    nullptr
 	);
-	if (result != ERROR_SUCCESS) {
-		qCWarning(logWifi) << "WlanSetInterface(radio_state) failed (needs admin?):" << result
-		                   << "-- opening Wi-Fi settings instead";
-		runLauncher([](const LaunchDeadline& deadline) {
-			process::shellExecuteTargetWithin(
-			    QStringLiteral("ms-settings:network-wifi"), {}, {}, QStringLiteral("open"), nullptr, false, true, deadline
-			);
-		}, launchRequestKey(QStringLiteral("shell-open"), QStringLiteral("ms-settings:network-wifi")));
-		return;
+	if (result == ERROR_SUCCESS) {
+		this->refreshRadioState();
+		return WifiRadioSubmission::Accepted;
 	}
 
-	this->refreshRadioState();
+	qCWarning(logWifi) << "WlanSetInterface(radio_state) failed:" << result;
+	return result == ERROR_ACCESS_DENIED ? WifiRadioSubmission::AccessDenied
+	                                     : WifiRadioSubmission::Failed;
 }
 
 void NetworkWifiBackend::scan() {
