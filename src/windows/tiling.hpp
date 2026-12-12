@@ -582,7 +582,9 @@ private:
 	template <typename Fn>
 	bool runScrollingCommand(TrackedWindow* window, bool animate, Fn&& fn);
 	[[nodiscard]] Managed* neighbour(const Managed& from, Edge direction);
-	[[nodiscard]] QScreen* screenInDirection(QScreen* from, Edge direction) const;
+	[[nodiscard]] QScreen* screenInDirection(
+	    QScreen* from, Edge direction, QScreen* preferred = nullptr
+	) const;
 	void swapWindows(Managed& a, Managed& b, bool interactive = true);
 	void moveToLayout(Managed& m, Layout* layout, TrackedWindow* target,
 	                  std::optional<Edge> side = std::nullopt, bool interactive = false);

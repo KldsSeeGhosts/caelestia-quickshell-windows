@@ -4442,7 +4442,7 @@ TilingManager::Managed* TilingManager::neighbour(const Managed& from, Edge direc
 	return best;
 }
 
-QScreen* TilingManager::screenInDirection(QScreen* from, Edge direction) const {
+QScreen* TilingManager::screenInDirection(QScreen* from, Edge direction, QScreen* preferred) const {
 	auto source = physicalMonitor(from);
 	QScreen* best = nullptr;
 	auto bestDistance = std::numeric_limits<int>::max();
@@ -4473,7 +4473,7 @@ QScreen* TilingManager::screenInDirection(QScreen* from, Edge direction) const {
 		}
 
 		if (distance < 0 || overlap <= 0) continue;
-		if (distance < bestDistance) {
+		if (distance < bestDistance || (distance == bestDistance && screen == preferred)) {
 			best = screen;
 			bestDistance = distance;
 		}
@@ -4597,16 +4597,19 @@ bool TilingManager::moveDirection(Edge direction) {
 
 	if (next != nullptr && next->layout == m->layout) {
 		this->swapWindows(*m, *next, true);
-	} else if (next != nullptr) {
-		this->moveToLayout(*m, next->layout, next->window, std::nullopt, true);
-	} else if (auto* screen = this->screenInDirection(m->layout->screen, direction);
-	           screen != nullptr && this->canTileOnScreen(*m, screen))
-	{
-		this->moveToLayout(
-		    *m, this->layoutAt(m->layout->desktop, screen, true), nullptr, std::nullopt, true
-		);
+		return true;
 	}
 
+	// A distant tile must not bypass an empty or excluded monitor. Use its
+	// alignment only to break ties between equally close screens.
+	auto* preferred = next != nullptr ? next->layout->screen.data() : nullptr;
+	auto* screen = this->screenInDirection(m->layout->screen, direction, preferred);
+	if (!this->canTileOnScreen(*m, screen)) return true;
+
+	auto* target = next != nullptr && screen == preferred ? next->window : nullptr;
+	this->moveToLayout(
+	    *m, this->layoutAt(m->layout->desktop, screen, true), target, std::nullopt, true
+	);
 	return true;
 }
 
