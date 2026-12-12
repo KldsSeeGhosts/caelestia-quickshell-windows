@@ -305,6 +305,9 @@ private:
 		QRect asyncBeforeFrame;
 		QRect asyncSentFrame;
 		qint64 asyncSentAt = 0;
+		// Last observed send-to-land latency for this snap, measured when
+		// stepSnaps() sees the in-flight send clear. Zero when unknown.
+		qint64 lastAsyncLatencyMs = 0;
 		QRect pendingIntermediateFrame;
 		bool edgeDragDeferred = false;
 		qint32 corrections = 0;
