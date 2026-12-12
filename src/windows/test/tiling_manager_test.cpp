@@ -4456,6 +4456,14 @@ private slots:
 		QCOMPARE(fakeWindow(subject->hwnd()).moves, beforeMoves);
 		QCOMPARE(fakeWindow(tiledPeer->hwnd()).moves, peerMovesBefore);
 		QCOMPARE(fakeDesktop.active, subject->hwnd());
+
+		// Maximization alone permits restore. It must not override any of
+		// the other protections, even for an explicit window selector.
+		auto& native = fakeWindow(subject->hwnd());
+		native.maximized = true;
+		qs::hyprland::ipc::dispatchFullscreen(subject, u"address:2", 1);
+		if (kind == "maximized") QCOMPARE(native.maximizeRequests, QList<bool> {false});
+		else QVERIFY(native.maximizeRequests.isEmpty());
 	}
 
 	void eligibleFloatingAndTiledNavigationPreserveLegitimateOperations() {

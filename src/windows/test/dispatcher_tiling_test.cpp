@@ -15,6 +15,7 @@ class DispatcherTilingTest: public QObject {
 	TilingManager* manager = nullptr;
 	QList<HWND> activations;
 	QList<WORD> shortcuts;
+	bool refreshRequested = false;
 
 	TrackedWindow* add(quintptr id, const QString& app) {
 		auto* window = new TrackedWindow(id);
@@ -33,6 +34,8 @@ private slots:
 		activations.clear();
 		shortcuts.clear();
 		fakeDesktop.activations = &activations;
+		refreshRequested = false;
+		fakeDesktop.refreshRequested = &refreshRequested;
 		DecorationManager::instance();
 		manager = new TilingManager(QStringLiteral("Local\\QuickshellTiling-fixture"));
 	}
@@ -74,8 +77,107 @@ private slots:
 		emit subject->maximizedChanged();
 		manager->sync();
 		QCOMPARE(manager->classifyInteractive(subject), TilingManager::InteractiveTarget::Protected);
+		QVERIFY(!manager->canFocusCandidate(subject));
+		QVERIFY(!manager->resizeTiled(subject, 80, 0));
+		const auto moves = native.moves;
+		QVERIFY(moveRight());
+		QCOMPARE(native.moves, moves);
+		QVERIFY(shortcuts.isEmpty());
 		dispatchFullscreen(subject, {}, 1);
 		QCOMPARE(native.maximizeRequests, (QList<bool> {true, false}));
+	}
+
+	void scrollingTogglesColumnOnly() {
+		auto* subject = add(1, "editor");
+		fakeDesktop.active = fakeDesktop.foreground = subject->hwnd();
+		manager->setLayout("scrolling");
+		manager->setEnabled(true);
+		manager->sync();
+		TilingManager::Layout* layout = nullptr;
+		auto* scroll = manager->scrollingFor(subject, &layout);
+		QVERIFY(scroll);
+		const auto width = scroll->columnWidth(0);
+		QVERIFY(width < 1.0);
+		dispatchFullscreen(subject, {}, 1);
+		QCOMPARE(scroll->columnWidth(0), 1.0);
+		dispatchFullscreen(subject, {}, 1);
+		QCOMPARE(scroll->columnWidth(0), width);
+		QVERIFY(fakeWindow(subject->hwnd()).maximizeRequests.isEmpty());
+	}
+
+	void explicitSelectorDoesNotFollowForeground() {
+		auto* cached = add(1, "editor");
+		auto* current = add(2, "notes");
+		auto& editor = fakeWindow(cached->hwnd());
+		auto& notes = fakeWindow(current->hwnd());
+		editor.maximized = notes.maximized = true;
+		manager->setEnabled(true);
+		manager->sync();
+		fakeDesktop.active = cached->hwnd();
+		fakeDesktop.foreground = current->hwnd();
+
+		dispatchFullscreen(nullptr, u"address:dead", 1);
+		dispatchFullscreen(cached, u"address:1", 1);
+		QCOMPARE(editor.maximizeRequests, QList<bool> {false});
+		QVERIFY(notes.maximizeRequests.isEmpty());
+		QVERIFY(!refreshRequested);
+		dispatchFullscreen(tracker->activeWindow(), u" activewindow ", 1);
+		QVERIFY(refreshRequested);
+		QCOMPARE(notes.maximizeRequests, QList<bool> {false});
+		QCOMPARE(editor.maximizeRequests.size(), 1);
+
+		// An untracked foreground must not fall back to the cached maximized editor.
+		manager->unmanage(current);
+		tracker->fixtures.removeOne(current);
+		current->setParent(this);
+		dispatchFullscreen(tracker->activeWindow(), {}, 1);
+		QCOMPARE(editor.maximizeRequests.size(), 1);
+		QCOMPARE(notes.maximizeRequests.size(), 1);
+	}
+
+	void refusesUnsafeRestore_data() {
+		QTest::addColumn<QString>("kind");
+		for (auto name: {"owner-changed", "invisible", "cloaked", "invalid-desktop", "native-restored",
+		                 "native-maximized", "fullscreen-suspended", "fullscreen-recovery"})
+			QTest::newRow(name) << QString::fromLatin1(name);
+	}
+
+	void refusesUnsafeRestore() {
+		QFETCH(QString, kind);
+		auto* subject = add(1, "editor");
+		auto& native = fakeWindow(subject->hwnd());
+		fakeDesktop.active = fakeDesktop.foreground = subject->hwnd();
+		manager->setEnabled(true);
+		manager->sync();
+		auto& managed = manager->managed.at(subject);
+		native.maximized = kind != "native-maximized";
+		if (kind == "owner-changed") native.currentOwner = false;
+		if (kind == "invisible") native.visible = false;
+		if (kind == "cloaked") native.cloak = FakeWindow::Cloak::App;
+		if (kind == "invalid-desktop") native.desktop = -1;
+		if (kind == "native-restored") native.nativeZoomed = false;
+		if (kind == "native-maximized") native.nativeZoomed = true;
+		if (kind == "fullscreen-suspended") managed.fullscreenSuspended = true;
+		if (kind == "fullscreen-recovery") managed.fullscreenRecoveryUntil = fakeDesktop.now + 100;
+		dispatchFullscreen(subject, {}, 1);
+		QVERIFY(native.maximizeRequests.isEmpty());
+	}
+
+	void disabledTilerAndRealFullscreen() {
+		auto* subject = add(1, "editor");
+		auto& native = fakeWindow(subject->hwnd());
+		fakeDesktop.active = subject->hwnd();
+		dispatchFullscreen(subject, {}, 1);
+		native.maximized = true;
+		dispatchFullscreen(subject, {}, 1);
+		QCOMPARE(native.maximizeRequests, (QList<bool> {true, false}));
+		manager->setEnabled(true);
+		manager->sync();
+		dispatchFullscreen(subject, {}, 0);
+		QVERIFY(native.fullscreen);
+		dispatchFullscreen(subject, {}, 0);
+		QVERIFY(!native.fullscreen);
+		QCOMPARE(native.maximizeRequests.size(), 2);
 	}
 
 	void protectedForeground_data() {
