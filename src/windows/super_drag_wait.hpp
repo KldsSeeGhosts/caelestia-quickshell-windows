@@ -236,6 +236,16 @@ enum class DragBatchPumpAction : uint8_t {
 	FinishCancel,
 };
 
+// Bound one PeekMessageW drain pass before running pumpDrag() so sustained
+// high-rate input or WinEvent bursts cannot starve placement, cancel, or end
+// progress. MsgWaitForMultipleObjectsEx(MWMO_INPUTAVAILABLE) wakes immediately
+// on the next iteration if messages remain queued.
+constexpr uint32_t MAX_WORKER_DRAIN_BATCH = 32;
+
+[[nodiscard]] inline bool dragDrainShouldContinue(uint32_t drained) {
+	return drained < MAX_WORKER_DRAIN_BATCH;
+}
+
 inline DragBatchPumpAction dragBatchPumpAction(
     bool active,
     bool cancelling,

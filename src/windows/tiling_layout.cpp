@@ -897,6 +897,10 @@ bool ScrollingLayout::columnVisible(qsizetype index) const {
 	return false;
 }
 
+bool ScrollingLayout::hasOtherVisibleRow(const Position& position) const {
+	return this->nextRow(position, 1, false) != -1 || this->nextRow(position, -1, false) != -1;
+}
+
 qsizetype ScrollingLayout::nextVisible(qsizetype from, int step, bool wrap) const {
 	auto count = this->columns.length();
 	auto index = from;
@@ -957,7 +961,9 @@ ScrollingLayout::Metrics ScrollingLayout::metrics() const {
 
 	auto cumulative = 0.0;
 	auto previous = 0;
+	auto carry = 0;
 	auto any = false;
+	const auto minPitch = 2 * this->gapsIn + 1;
 
 	for (qsizetype i = 0; i < this->columns.length(); i++) {
 		m.x.append(previous);
@@ -968,8 +974,12 @@ ScrollingLayout::Metrics ScrollingLayout::metrics() const {
 		}
 
 		cumulative += this->columns[i].width;
-		auto next = static_cast<int>(std::lround(cumulative * m.base));
-		auto pitch = qMax(2 * this->gapsIn + 1, next - previous);
+		auto ideal = static_cast<int>(std::lround(cumulative * m.base)) + carry;
+		auto pitch = ideal - previous;
+		if (pitch < minPitch) {
+			carry += minPitch - pitch;
+			pitch = minPitch;
+		}
 		m.width.append(pitch - 2 * this->gapsIn);
 		m.strip = previous + pitch - 2 * this->gapsIn;
 		previous += pitch;
@@ -1016,6 +1026,41 @@ int ScrollingLayout::centerView(const Metrics& m, qsizetype index) {
 int ScrollingLayout::clampView(const Metrics& m, int view) const {
 	if (this->mCenterMode == CenterMode::Always) return view;
 	return qBound(0, view, qMax(0, m.strip - m.view));
+}
+
+int ScrollingLayout::boundView(const Metrics& m, int view) const {
+	if (this->mCenterMode != CenterMode::Always) {
+		return qBound(0, view, qMax(0, m.strip - m.view));
+	}
+
+	qsizetype first = -1;
+	qsizetype last = -1;
+	for (qsizetype c = 0; c < this->columns.length(); c++) {
+		if (!this->columnVisible(c)) continue;
+		if (first == -1) first = c;
+		last = c;
+	}
+
+	if (first == -1) return 0;
+	return qBound(ScrollingLayout::centerView(m, first), view, ScrollingLayout::centerView(m, last));
+}
+
+void ScrollingLayout::settleView(const Metrics& m, int view) {
+	auto active = this->activeColumn();
+	if (active != -1 && this->columnVisible(active)) {
+		if (this->mCenterMode == CenterMode::Always) {
+			this->setViewX(m, ScrollingLayout::centerView(m, active));
+			return;
+		}
+		view = this->clampView(m, view);
+		if (!this->fullyVisible(m, active, view)) {
+			view = this->clampView(m, ScrollingLayout::fitView(m, active, view));
+		}
+		this->setViewX(m, view);
+		return;
+	}
+
+	this->setViewX(m, this->boundView(m, view));
 }
 
 int ScrollingLayout::targetView(const Metrics& m, qsizetype from, qsizetype to, int view) const {
@@ -1067,7 +1112,14 @@ QList<QRect> ScrollingLayout::frames(qsizetype index, int left, int width) const
 		sum += qMax(windows[i].weight, 0.01);
 		seen++;
 
-		auto end = seen == count ? available : static_cast<int>(std::lround(available * sum / total));
+		auto remaining = static_cast<int>(count - seen);
+		auto end = seen == count
+		             ? available
+		             : qBound(
+		                   previous + 1,
+		                   static_cast<int>(std::lround(available * sum / total)),
+		                   available - remaining
+		               );
 		auto y = top + previous + static_cast<int>(seen - 1) * 2 * this->gapsIn;
 		out[i] = QRect(left, y, width, qMax(1, end - previous));
 		previous = end;
@@ -1214,7 +1266,7 @@ void ScrollingLayout::remove(Id id) {
 
 	auto returnTo = Id(0);
 	if (wasActive && this->openedChild == id && this->openedParent != id
-	    && this->contains(this->openedParent))
+	    && this->contains(this->openedParent) && !this->hidden.contains(this->openedParent))
 	{
 		returnTo = this->openedParent;
 	}
@@ -1226,7 +1278,10 @@ void ScrollingLayout::remove(Id id) {
 
 	this->takeWindow(position);
 
-	if (alone && width > 0 && before.x[c] + width <= view) view -= width + 2 * this->gapsIn;
+	auto colGone = alone || !this->columnVisible(c);
+	if (colGone && width > 0 && before.x[c] < view && (!wasActive || before.x[c] + width <= view)) {
+		view -= width + 2 * this->gapsIn;
+	}
 
 	if (this->columns.isEmpty()) {
 		this->activeId = 0;
@@ -1249,13 +1304,7 @@ void ScrollingLayout::remove(Id id) {
 		}
 	}
 
-	auto after = this->metrics();
-	auto active = this->activeColumn();
-	if (wasActive && this->mCenterMode == CenterMode::Always && active != -1) {
-		this->setViewX(after, ScrollingLayout::centerView(after, active));
-	} else {
-		this->setViewX(after, this->clampView(after, view));
-	}
+	this->settleView(this->metrics(), view);
 }
 
 void ScrollingLayout::swap(Id a, Id b) {
@@ -1275,9 +1324,11 @@ void ScrollingLayout::swap(Id a, Id b) {
 		auto& columnB = this->columns[positionB.column];
 		if (columnA.focused == a) columnA.focused = b;
 		if (columnB.focused == b) columnB.focused = a;
+		if (this->activeId == a) columnB.focused = a;
+		if (this->activeId == b) columnA.focused = b;
 	}
 
-	this->setViewX(this->metrics(), view);
+	this->settleView(this->metrics(), view);
 }
 
 bool ScrollingLayout::replace(Id id, Id with) {
@@ -1299,18 +1350,47 @@ bool ScrollingLayout::replace(Id id, Id with) {
 }
 
 void ScrollingLayout::setHidden(Id id, bool hidden) {
-	if (hidden && this->contains(id)) this->hidden.insert(id);
+	const auto wasHidden = this->hidden.contains(id);
+	const auto nowHidden = hidden && this->contains(id);
+	if (wasHidden == nowHidden) return;
+
+	if (nowHidden) this->hidden.insert(id);
 	else this->hidden.remove(id);
+
+	if (!this->mArea.isValid() || this->columns.isEmpty()) return;
+	auto after = this->metrics();
+	this->setViewX(after, this->boundView(after, this->viewX(after)));
 }
 
 void ScrollingLayout::configure(const Options& options) {
+	const auto previous = this->mCenterMode;
 	this->defaultWidth = clampWidth(options.columnWidth);
 	this->mCenterMode = options.centerMode;
+	if (previous == this->mCenterMode || !this->mArea.isValid() || this->columns.isEmpty()) return;
+
+	auto m = this->metrics();
+	this->settleView(m, this->viewX(m));
 }
 
 void ScrollingLayout::setGaps(int in, int out) {
-	this->gapsIn = qMax(0, in);
-	this->gapsOut = qMax(0, out);
+	in = qMax(0, in);
+	out = qMax(0, out);
+	if (in == this->gapsIn && out == this->gapsOut) return;
+
+	const auto hadArea = this->mArea.isValid() && !this->columns.isEmpty();
+	const auto oldView = hadArea ? this->metrics().view : 0;
+	this->gapsIn = in;
+	this->gapsOut = out;
+	if (!hadArea) return;
+
+	auto after = this->metrics();
+	if (oldView > 0 && after.view != oldView) {
+		this->offset = static_cast<int>(
+		    std::lround(static_cast<double>(this->offset) * after.view / oldView)
+		);
+	}
+	this->lastView = after.view;
+	this->settleView(after, this->viewX(after));
 }
 
 void ScrollingLayout::setMonitors(const QRect& monitor, const QList<QRect>& others) {
@@ -1319,12 +1399,16 @@ void ScrollingLayout::setMonitors(const QRect& monitor, const QList<QRect>& othe
 }
 
 void ScrollingLayout::compute(const QRect& area) {
+	const auto hadValidArea = this->mArea.isValid();
 	this->mArea = area;
 	this->boxes.clear();
 	this->visible.clear();
 	this->parked.clear();
 
-	if (this->columns.isEmpty()) return;
+	if (this->columns.isEmpty()) {
+		this->lastView = area.isValid() ? this->metrics().view : 0;
+		return;
+	}
 
 	if (this->activeColumn() == -1) {
 		auto first = this->columnVisible(0) ? 0 : this->nextVisible(0, 1, false);
@@ -1333,13 +1417,41 @@ void ScrollingLayout::compute(const QRect& area) {
 	}
 
 	auto m = this->metrics();
-	auto view = this->viewX(m);
 	auto active = this->activeColumn();
+	const auto viewChanged = this->lastView > 0 && m.view != this->lastView;
 
-	if (active != -1 && this->columnVisible(active) && !this->fullyVisible(m, active, view)) {
-		view = ScrollingLayout::fitView(m, active, view);
+	if (viewChanged) {
+		this->offset = static_cast<int>(
+		    std::lround(static_cast<double>(this->offset) * m.view / this->lastView)
+		);
+	}
+
+	auto view = this->viewX(m);
+	if (active != -1 && this->columnVisible(active)) {
+		if (this->mCenterMode == CenterMode::Always
+		    && (!hadValidArea || viewChanged || !this->fullyVisible(m, active, view)))
+		{
+			view = ScrollingLayout::centerView(m, active);
+			this->setViewX(m, view);
+		} else if (viewChanged) {
+			view = this->clampView(m, view);
+			if (!this->fullyVisible(m, active, view)) {
+				view = this->clampView(m, ScrollingLayout::fitView(m, active, view));
+			}
+			this->setViewX(m, view);
+		} else if (!this->fullyVisible(m, active, view)) {
+			view = this->clampView(m, ScrollingLayout::fitView(m, active, view));
+			this->setViewX(m, view);
+		}
+	} else {
+		view = this->boundView(m, view);
 		this->setViewX(m, view);
 	}
+
+	this->lastView = area.isValid() ? m.view : 0;
+
+	const auto viewLeft = area.left() + this->gapsOut;
+	const auto viewRight = viewLeft + m.view;
 
 	for (qsizetype c = 0; c < this->columns.length(); c++) {
 		if (!this->columnVisible(c)) continue;
@@ -1348,8 +1460,8 @@ void ScrollingLayout::compute(const QRect& area) {
 		auto width = m.width[c];
 		auto rows = this->frames(c, left, width);
 
-		auto inside = left >= area.left() - 1 && left + width <= rightOf(area) + 1;
-		auto partial = !inside && left < rightOf(area) && left + width > area.left();
+		auto inside = left >= viewLeft - 1 && left + width <= viewRight + 1;
+		auto partial = !inside && left < viewRight && left + width > viewLeft;
 
 		auto span = QRect();
 		for (const auto& row: rows) {
@@ -1398,7 +1510,9 @@ bool ScrollingLayout::moveEdge(Id id, Edge edge, int position) {
 		auto newWidth = left + width - (position + this->gapsIn);
 		this->setWidth(c, static_cast<double>(newWidth + 2 * this->gapsIn) / m.base);
 		auto after = this->metrics();
-		this->setViewX(after, view + after.width[c] - width);
+		auto nextView = view + after.width[c] - width;
+		if (this->mCenterMode != CenterMode::Always) nextView = qMax(0, nextView);
+		this->setViewX(after, nextView);
 		return true;
 	}
 	case Edge::Top:
@@ -1436,10 +1550,15 @@ bool ScrollingLayout::resize(Id id, int dx, int dy) {
 	auto changed = false;
 
 	if (dx != 0) {
-		auto m = this->metrics();
-		auto view = this->viewX(m);
-		this->setWidth(c, static_cast<double>(m.width[c] + dx + 2 * this->gapsIn) / m.base);
-		this->setViewX(this->metrics(), view);
+		auto before = this->metrics();
+		auto view = this->viewX(before);
+		auto active = this->activeColumn();
+		this->setWidth(c, static_cast<double>(before.width[c] + dx + 2 * this->gapsIn) / before.base);
+		auto after = this->metrics();
+		if (active != -1 && c < active && before.x[c] < view) {
+			view += after.x[active] - before.x[active];
+		}
+		this->settleView(after, view);
 		changed = true;
 	}
 
@@ -1523,11 +1642,11 @@ bool ScrollingLayout::moveWindow(Id id, Edge direction) {
 	auto view = this->viewX(this->metrics());
 	auto step = direction == Edge::Left ? -1 : 1;
 
-	if (this->columns[at.column].windows.length() > 1) {
+	if (this->hasOtherVisibleRow(at)) {
 		auto width = this->columns[at.column].width;
 		auto window = this->takeWindow(at);
 		this->insertColumn(step < 0 ? at.column : at.column + 1, window, width);
-		this->setViewX(this->metrics(), view);
+		this->settleView(this->metrics(), view);
 		return true;
 	}
 
@@ -1535,7 +1654,7 @@ bool ScrollingLayout::moveWindow(Id id, Edge direction) {
 	if (target == -1) return false;
 
 	this->columns.swapItemsAt(at.column, target);
-	this->setViewX(this->metrics(), view);
+	this->settleView(this->metrics(), view);
 	return true;
 }
 
@@ -1551,11 +1670,11 @@ bool ScrollingLayout::moveInto(Id id, Edge direction) {
 	auto alone = this->columns[at.column].windows.length() == 1;
 
 	if (target == -1) {
-		if (alone) return true;
+		if (!this->hasOtherVisibleRow(at)) return true;
 		auto width = this->columns[at.column].width;
 		auto window = this->takeWindow(at);
 		this->insertColumn(step < 0 ? 0 : this->columns.length(), window, width);
-		this->setViewX(this->metrics(), view);
+		this->settleView(this->metrics(), view);
 		return true;
 	}
 
@@ -1565,39 +1684,41 @@ bool ScrollingLayout::moveInto(Id id, Edge direction) {
 	auto& column = this->columns[target];
 	column.windows.append(Window {.id = window.id, .weight = 1.0});
 	column.focused = window.id;
-	this->setViewX(this->metrics(), view);
+	this->settleView(this->metrics(), view);
 	return true;
 }
 
 bool ScrollingLayout::swapColumn(Id id, Edge direction) {
 	auto at = this->find(id);
-	if (at.column == -1 || !isVerticalEdge(direction) || this->columns.length() < 2) return false;
+	if (at.column == -1 || !isVerticalEdge(direction)) return false;
+
+	auto step = direction == Edge::Left ? -1 : 1;
+	if (this->nextVisible(at.column, step, true) == -1) return false;
 
 	auto view = this->viewX(this->metrics());
-	auto step = direction == Edge::Left ? -1 : 1;
 	auto target = this->nextVisible(at.column, step, false);
 
 	if (target == -1) this->columns.move(at.column, step < 0 ? this->columns.length() - 1 : 0);
 	else this->columns.swapItemsAt(at.column, target);
 
-	this->setViewX(this->metrics(), view);
+	this->settleView(this->metrics(), view);
 	return true;
 }
 
 bool ScrollingLayout::promote(Id id) {
 	auto at = this->find(id);
-	if (at.column == -1 || this->columns[at.column].windows.length() < 2) return false;
+	if (at.column == -1 || !this->hasOtherVisibleRow(at)) return false;
 
 	auto view = this->viewX(this->metrics());
 	auto window = this->takeWindow(at);
 	this->insertColumn(at.column + 1, window, this->defaultWidth);
-	this->setViewX(this->metrics(), view);
+	this->settleView(this->metrics(), view);
 	return true;
 }
 
 bool ScrollingLayout::center(Id id) {
 	auto at = this->find(id);
-	if (at.column == -1) return false;
+	if (at.column == -1 || this->hidden.contains(id)) return false;
 
 	this->activate(id);
 	auto m = this->metrics();
@@ -1625,7 +1746,9 @@ bool ScrollingLayout::scrollBy(int pixels) {
 	if (active == -1 || pixels == 0) return false;
 
 	auto m = this->metrics();
-	auto view = this->viewX(m) + pixels;
+	if (m.strip == 0) return false;
+
+	auto view = this->boundView(m, this->viewX(m) + pixels);
 
 	if (!this->columnVisible(active) || !this->fullyVisible(m, active, view)) {
 		qsizetype best = -1;
@@ -1643,7 +1766,7 @@ bool ScrollingLayout::scrollBy(int pixels) {
 			this->openedChild = 0;
 			this->openedParent = 0;
 		} else if (this->columnVisible(active)) {
-			view = ScrollingLayout::fitView(m, active, view);
+			view = this->boundView(m, ScrollingLayout::fitView(m, active, view));
 		}
 	}
 
@@ -1682,7 +1805,12 @@ bool ScrollingLayout::fit(Id id, FitMode mode) {
 	for (auto c: chosen) this->setWidth(c, 1.0 / static_cast<double>(chosen.length()));
 
 	auto after = this->metrics();
-	this->setViewX(after, after.x[chosen.first()]);
+	auto nextView = this->boundView(after, after.x[chosen.first()]);
+	auto active = this->activeColumn();
+	if (active != -1 && this->columnVisible(active) && !this->fullyVisible(after, active, nextView)) {
+		nextView = this->boundView(after, ScrollingLayout::fitView(after, active, nextView));
+	}
+	this->setViewX(after, nextView);
 	return true;
 }
 
@@ -1690,16 +1818,24 @@ bool ScrollingLayout::setColumnWidth(Id id, double value, bool relative) {
 	auto at = this->find(id);
 	if (at.column == -1) return false;
 
-	auto view = this->viewX(this->metrics());
+	auto before = this->metrics();
+	auto view = this->viewX(before);
+	auto active = this->activeColumn();
 	auto current = this->columns[at.column].width;
 	this->setWidth(at.column, relative ? current + value : value);
-	this->setViewX(this->metrics(), view);
+	auto after = this->metrics();
+	if (active != -1 && at.column < active && before.x[at.column] < view) {
+		view += after.x[active] - before.x[active];
+	}
+	this->settleView(after, view);
 	return true;
 }
 
 bool ScrollingLayout::setAllWidths(double value) {
 	if (this->columns.isEmpty()) return false;
 	for (qsizetype c = 0; c < this->columns.length(); c++) this->setWidth(c, value);
+	auto after = this->metrics();
+	this->settleView(after, this->viewX(after));
 	return true;
 }
 
@@ -1735,7 +1871,9 @@ bool ScrollingLayout::toggleFullWidth(Id id) {
 	if (at.column == -1) return false;
 
 	auto c = at.column;
-	auto view = this->viewX(this->metrics());
+	auto before = this->metrics();
+	auto view = this->viewX(before);
+	auto active = this->activeColumn();
 	auto restore = this->columns[c].restoreWidth;
 	auto current = this->columns[c].width;
 
@@ -1748,7 +1886,11 @@ bool ScrollingLayout::toggleFullWidth(Id id) {
 		this->columns[c].restoreWidth = current;
 	}
 
-	this->setViewX(this->metrics(), view);
+	auto after = this->metrics();
+	if (active != -1 && c < active && before.x[c] < view) {
+		view += after.x[active] - before.x[active];
+	}
+	this->settleView(after, view);
 	return true;
 }
 

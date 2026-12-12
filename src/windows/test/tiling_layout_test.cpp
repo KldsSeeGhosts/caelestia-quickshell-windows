@@ -113,6 +113,15 @@ private slots:
 	void neighboursWrapOnRequest();
 	void swapKeepsTheView();
 	void adoptedWindowsHaveNeighbours();
+	void widerThanScreenBidirectionalReveal();
+	void stackedColumnNavigationReorderAndExtremeWeights();
+	void scrollByClampsAtStripBounds();
+	void shrinkingAndMergingCloseRightDeadSpace();
+	void viewportAndGapChangesScaleAndKeepAlwaysCentered();
+	void outerGapParkingAndConstrainedWidths();
+	void hiddenWindowsAndPeekingRemoval();
+	void nonzeroAndNegativeOriginViewportsAndMultiMonitor();
+	void insertionEdgesAndReorderPreservation();
 };
 
 void TestTilingLayout::restorePlanning_data() {
@@ -1080,6 +1089,733 @@ void TestTilingLayout::adoptedWindowsHaveNeighbours() {
 	layout.compute(AREA);
 	QCOMPARE(layout.box(D), QRect(500, 0, 500, 800));
 	QVERIFY(layout.isParked(A));
+}
+
+void TestTilingLayout::widerThanScreenBidirectionalReveal() {
+	constexpr Id E = 5;
+	constexpr Id F = 6;
+	const QList<Id> order {A, B, C, D, E, F};
+	const QList<double> widths {0.5, 0.7, 0.4, 0.8, 0.6, 0.5};
+
+	for (auto mode: {CenterMode::Overflow, CenterMode::Never, CenterMode::Always}) {
+		ScrollingLayout layout;
+		setup(layout, {}, mode);
+		fill(layout, order);
+		for (qsizetype i = 0; i < order.size(); ++i) {
+			layout.setColumnWidth(order[i], widths[i], false);
+		}
+		layout.activate(A);
+		layout.compute(AREA);
+
+		auto verifyActiveVisible = [&](Id id) {
+			QCOMPARE(layout.active(), id);
+			QVERIFY(!layout.isParked(id));
+			const auto box = layout.box(id);
+			QVERIFY(box.left() >= AREA.left());
+			QVERIFY(rightOf(box) <= rightOf(AREA));
+			QCOMPARE(box.height(), AREA.height());
+			if (mode == CenterMode::Always) {
+				const auto expectedLeft = (AREA.width() - box.width()) / 2;
+				QVERIFY(qAbs(box.left() - expectedLeft) <= 1);
+			}
+			// Non-parked visible boxes must never overlap each other.
+			QList<QRect> visibleRects;
+			for (auto other: order) {
+				if (!layout.isParked(other)) visibleRects.append(layout.box(other));
+			}
+			for (qsizetype i = 0; i < visibleRects.size(); ++i) {
+				for (qsizetype j = i + 1; j < visibleRects.size(); ++j) {
+					QVERIFY(!touches(visibleRects[i], visibleRects[j]));
+				}
+			}
+		};
+
+		verifyActiveVisible(A);
+		// Walk forward through the entire strip with scrollColumns.
+		for (qsizetype i = 1; i < order.size(); ++i) {
+			QVERIFY(layout.scrollColumns(1));
+			layout.compute(AREA);
+			verifyActiveVisible(order[i]);
+		}
+		QVERIFY(!layout.scrollColumns(1));
+
+		// Walk backward through the entire strip with scrollColumns.
+		for (qsizetype i = order.size() - 2; i >= 0; --i) {
+			QVERIFY(layout.scrollColumns(-1));
+			layout.compute(AREA);
+			verifyActiveVisible(order[i]);
+		}
+		QVERIFY(!layout.scrollColumns(-1));
+
+		// Non-adjacent jumps across the strip in both directions.
+		for (auto target: {E, B, F, A, D, C}) {
+			QVERIFY(layout.activate(target));
+			layout.compute(AREA);
+			verifyActiveVisible(target);
+		}
+	}
+
+	// Overflow mode must center symmetrically on overflowing neighbors (0.7 + 0.4 = 1.1 > 1.0)
+	// and avoid re-centering when consecutive columns fit (0.4 + 0.5 = 0.9 <= 1.0).
+	ScrollingLayout overflow;
+	setup(overflow, {}, CenterMode::Overflow);
+	fill(overflow, {A, B, C, D});
+	overflow.setColumnWidth(A, 0.7, false);
+	overflow.setColumnWidth(B, 0.4, false);
+	overflow.setColumnWidth(C, 0.5, false);
+	overflow.setColumnWidth(D, 0.7, false);
+	overflow.activate(A);
+	overflow.compute(AREA);
+	QCOMPARE(overflow.view(), 0);
+
+	// A (700) + B (400) > 1000 => B centers at [300, 700] => view = 400.
+	overflow.activate(B);
+	overflow.compute(AREA);
+	QCOMPARE(overflow.view(), 400);
+	QCOMPARE(overflow.box(B), QRect(300, 0, 400, 800));
+
+	// B (400) + C (500) = 900 <= 1000 => C fits at right edge [500, 1000] without centering => view = 600.
+	overflow.activate(C);
+	overflow.compute(AREA);
+	QCOMPARE(overflow.view(), 600);
+	QCOMPARE(overflow.box(B), QRect(100, 0, 400, 800));
+	QCOMPARE(overflow.box(C), QRect(500, 0, 500, 800));
+
+	// Returning to B while B is already fully visible must not scroll at all.
+	overflow.activate(B);
+	overflow.compute(AREA);
+	QCOMPARE(overflow.view(), 600);
+
+	// Moving back to A (0.7 + 0.4 > 1.0) clamps to left edge 0.
+	overflow.activate(A);
+	overflow.compute(AREA);
+	QCOMPARE(overflow.view(), 0);
+}
+
+void TestTilingLayout::stackedColumnNavigationReorderAndExtremeWeights() {
+	constexpr Id E = 5;
+	ScrollingLayout layout;
+	setup(layout);
+	fill(layout, {A, B, C});
+	layout.insert(D, A, nullptr, Edge::Bottom);
+	layout.insert(E, B, nullptr, Edge::Bottom);
+	layout.activate(A);
+	layout.compute(AREA);
+
+	const auto viewBefore = layout.view();
+	QCOMPARE(layout.neighbor(A, Edge::Bottom, false), D);
+	QCOMPARE(layout.neighbor(D, Edge::Bottom, false), Id(0));
+	QCOMPARE(layout.neighbor(D, Edge::Bottom, true), A);
+	QCOMPARE(layout.neighbor(A, Edge::Top, true), D);
+
+	// Switching focus within a stacked column must not move the viewport horizontally.
+	QVERIFY(layout.activate(D));
+	layout.compute(AREA);
+	QCOMPARE(layout.view(), viewBefore);
+	QCOMPARE(layout.box(A), QRect(0, 0, 500, 400));
+	QCOMPARE(layout.box(D), QRect(0, 400, 500, 400));
+
+	// Focus right into col 1 lands on col 1's remembered focused window (B), then down to E.
+	QCOMPARE(layout.neighbor(D, Edge::Right, false), B);
+	QVERIFY(layout.activate(E));
+	QCOMPARE(layout.neighbor(D, Edge::Right, false), E);
+
+	// Swapping active window D (col 0) with non-focused window B (col 1) must update col 1's focused
+	// row to D so navigating away and back returns to D rather than stale E.
+	QVERIFY(layout.activate(D));
+	layout.swap(D, B);
+	QCOMPARE(layout.active(), D);
+	QCOMPARE(layout.column(0), (QList<Id> {A, B}));
+	QCOMPARE(layout.column(1), (QList<Id> {D, E}));
+	QCOMPARE(layout.neighbor(B, Edge::Right, false), D);
+
+	// Vertical reorder preserves stack height coverage without gaps or overlaps.
+	QVERIFY(layout.moveWindow(D, Edge::Bottom));
+	QCOMPARE(layout.column(1), (QList<Id> {E, D}));
+	layout.compute(AREA);
+	QVERIFY(!touches(layout.box(E), layout.box(D)));
+	QCOMPARE(layout.box(E).height() + layout.box(D).height(), AREA.height());
+
+	// Extreme height weights on a tiny viewport must still yield strictly positive, non-overlapping boxes.
+	ScrollingLayout tight;
+	setup(tight);
+	tight.insert(A, 0, nullptr);
+	tight.insert(B, A, nullptr, Edge::Bottom);
+	tight.insert(C, B, nullptr, Edge::Bottom);
+	tight.compute(QRect(0, 0, 400, 100));
+	// Push A tiny and C tiny via repeated edge moves, then shrink viewport to 10px tall.
+	QVERIFY(tight.moveEdge(A, Edge::Bottom, 1));
+	tight.compute(QRect(0, 0, 400, 100));
+	QVERIFY(tight.moveEdge(C, Edge::Top, 99));
+	tight.compute(QRect(0, 0, 400, 10));
+	const auto aBox = tight.box(A);
+	const auto bBox = tight.box(B);
+	const auto cBox = tight.box(C);
+	QVERIFY(aBox.height() >= 1);
+	QVERIFY(bBox.height() >= 1);
+	QVERIFY(cBox.height() >= 1);
+	QVERIFY(!touches(aBox, bBox));
+	QVERIFY(!touches(bBox, cBox));
+	QVERIFY(!touches(aBox, cBox));
+	QCOMPARE(aBox.top(), 0);
+	QCOMPARE(bottomOf(cBox), 10);
+}
+
+void TestTilingLayout::scrollByClampsAtStripBounds() {
+	ScrollingLayout layout;
+	setup(layout);
+	fill(layout, {A, B, C, D});
+	QCOMPARE(layout.view(), 0);
+
+	// Scrolling left at the start must not enter negative empty space.
+	layout.scrollBy(-100);
+	layout.compute(AREA);
+	QCOMPARE(layout.view(), 0);
+	QCOMPARE(layout.box(A), QRect(0, 0, 500, 800));
+	QCOMPARE(layout.box(B), QRect(500, 0, 500, 800));
+
+	// Large scroll right must clamp to the strip end instead of snapping back to column 0.
+	layout.scrollBy(5000);
+	layout.compute(AREA);
+	QCOMPARE(layout.view(), 1000);
+	QCOMPARE(layout.box(C), QRect(0, 0, 500, 800));
+	QCOMPARE(layout.box(D), QRect(500, 0, 500, 800));
+
+	// Scrolling further right past the strip end must not create dead space on the right.
+	layout.activate(D);
+	layout.scrollBy(300);
+	layout.compute(AREA);
+	QCOMPARE(layout.view(), 1000);
+	QCOMPARE(layout.box(C), QRect(0, 0, 500, 800));
+	QCOMPARE(layout.box(D), QRect(500, 0, 500, 800));
+
+	// CenterMode::Always bounds scrollBy between first and last column centers.
+	ScrollingLayout always;
+	setup(always, {}, CenterMode::Always);
+	fill(always, {A, B, C});
+	always.scrollBy(-5000);
+	QCOMPARE(always.view(), -250);
+	QCOMPARE(always.active(), A);
+	always.scrollBy(5000);
+	QCOMPARE(always.view(), 750);
+	QCOMPARE(always.active(), C);
+
+	// Hidden-only strip returns false from scrollBy without corrupting offset.
+	ScrollingLayout hidden;
+	setup(hidden);
+	fill(hidden, {A});
+	hidden.setHidden(A, true);
+	QVERIFY(!hidden.scrollBy(100));
+}
+
+void TestTilingLayout::shrinkingAndMergingCloseRightDeadSpace() {
+	// toggleFullWidth on/off on the rightmost column must restore the view with no dead space.
+	{
+		ScrollingLayout layout;
+		setup(layout);
+		fill(layout, {A, B});
+		layout.activate(B);
+		QVERIFY(layout.toggleFullWidth(B));
+		layout.compute(AREA);
+		QCOMPARE(layout.box(B), QRect(0, 0, 1000, 800));
+		QVERIFY(layout.isParked(A));
+
+		QVERIFY(layout.toggleFullWidth(B));
+		layout.compute(AREA);
+		QCOMPARE(layout.view(), 0);
+		QVERIFY(!layout.isParked(A));
+		QCOMPARE(layout.box(A), QRect(0, 0, 500, 800));
+		QCOMPARE(layout.box(B), QRect(500, 0, 500, 800));
+	}
+
+	// cycleWidth from 1.0 -> 1/3 on the rightmost column must pull neighbors back in.
+	{
+		ScrollingLayout layout;
+		setup(layout);
+		fill(layout, {A, B, C});
+		layout.activate(C);
+		layout.setColumnWidth(C, 1.0, false);
+		layout.compute(AREA);
+		QCOMPARE(layout.view(), 1000);
+
+		layout.cycleWidth(C, 1);
+		layout.compute(AREA);
+		QCOMPARE(layout.view(), 333);
+		QCOMPARE(rightOf(layout.box(C)), 1000);
+		QVERIFY(!layout.isParked(B));
+	}
+
+	// setAllWidths shrinking all columns to fit on screen must clamp view to 0 and unpark all.
+	{
+		ScrollingLayout layout;
+		setup(layout);
+		fill(layout, {A, B, C, D});
+		layout.activate(D);
+		layout.compute(AREA);
+		QCOMPARE(layout.view(), 1000);
+
+		QVERIFY(layout.setAllWidths(0.25));
+		layout.compute(AREA);
+		QCOMPARE(layout.view(), 0);
+		for (auto id: {A, B, C, D}) QVERIFY(!layout.isParked(id));
+		QCOMPARE(layout.box(A), QRect(0, 0, 250, 800));
+		QCOMPARE(layout.box(D), QRect(750, 0, 250, 800));
+	}
+
+	// moveInto merging the rightmost column left must clamp view and unpark A.
+	{
+		ScrollingLayout layout;
+		setup(layout);
+		fill(layout, {A, B, C});
+		layout.activate(C);
+		layout.compute(AREA);
+		QCOMPARE(layout.view(), 500);
+		QVERIFY(layout.isParked(A));
+
+		QVERIFY(layout.moveInto(C, Edge::Left));
+		layout.compute(AREA);
+		QCOMPARE(layout.view(), 0);
+		QVERIFY(!layout.isParked(A));
+		QCOMPARE(layout.box(A), QRect(0, 0, 500, 800));
+		QCOMPARE(layout.box(B), QRect(500, 0, 500, 400));
+		QCOMPARE(layout.box(C), QRect(500, 400, 500, 400));
+	}
+
+	// Resizing a parked column left of the view must not jump on-screen columns.
+	{
+		ScrollingLayout layout;
+		setup(layout);
+		fill(layout, {A, B, C, D});
+		layout.activate(D);
+		layout.compute(AREA);
+		QCOMPARE(layout.box(C), QRect(0, 0, 500, 800));
+		QCOMPARE(layout.box(D), QRect(500, 0, 500, 800));
+
+		QVERIFY(layout.setColumnWidth(A, 0.8, false));
+		layout.compute(AREA);
+		QCOMPARE(layout.box(C), QRect(0, 0, 500, 800));
+		QCOMPARE(layout.box(D), QRect(500, 0, 500, 800));
+	}
+
+	// Dragging a left edge rightward past view=0 must not create a negative-view void on the left.
+	{
+		ScrollingLayout layout;
+		setup(layout);
+		fill(layout, {A, B});
+		QVERIFY(layout.moveEdge(A, Edge::Left, 200));
+		layout.compute(AREA);
+		QCOMPARE(layout.view(), 0);
+		QCOMPARE(layout.box(A), QRect(0, 0, 300, 800));
+		QCOMPARE(layout.box(B), QRect(300, 0, 500, 800));
+	}
+}
+
+void TestTilingLayout::viewportAndGapChangesScaleAndKeepAlwaysCentered() {
+	// Widening, narrowing, and restoring the viewport must scale view cleanly without right dead space.
+	{
+		ScrollingLayout layout;
+		setup(layout);
+		fill(layout, {A, B, C});
+		layout.activate(C);
+		layout.compute(AREA);
+		QCOMPARE(layout.box(B), QRect(0, 0, 500, 800));
+		QCOMPARE(layout.box(C), QRect(500, 0, 500, 800));
+
+		const QRect wide(0, 0, 1600, 800);
+		layout.setMonitors(wide, {});
+		layout.compute(wide);
+		QCOMPARE(layout.view(), 800);
+		QCOMPARE(layout.box(B), QRect(0, 0, 800, 800));
+		QCOMPARE(layout.box(C), QRect(800, 0, 800, 800));
+
+		const QRect narrow(0, 0, 600, 800);
+		layout.setMonitors(narrow, {});
+		layout.compute(narrow);
+		QCOMPARE(layout.view(), 300);
+		QCOMPARE(layout.box(B), QRect(0, 0, 300, 800));
+		QCOMPARE(layout.box(C), QRect(300, 0, 300, 800));
+
+		layout.setMonitors(AREA, {});
+		layout.compute(AREA);
+		QCOMPARE(layout.view(), 500);
+		QCOMPARE(layout.box(B), QRect(0, 0, 500, 800));
+		QCOMPARE(layout.box(C), QRect(500, 0, 500, 800));
+	}
+
+	// Inserting the first window in CenterMode::Always BEFORE compute(area) must still center it.
+	{
+		ScrollingLayout always;
+		Options opts;
+		opts.centerMode = CenterMode::Always;
+		always.configure(opts);
+		always.insert(A, 0, nullptr);
+		always.compute(AREA);
+		QCOMPARE(always.view(), -250);
+		QCOMPARE(always.box(A), QRect(250, 0, 500, 800));
+	}
+
+	// Toggling centerMode via configure() (as layoutmsg togglefit does) must immediately update view.
+	{
+		ScrollingLayout layout;
+		setup(layout, {}, CenterMode::Overflow);
+		fill(layout, {A, B, C});
+		QCOMPARE(layout.box(A), QRect(0, 0, 500, 800));
+
+		Options alwaysOpts;
+		alwaysOpts.centerMode = CenterMode::Always;
+		layout.configure(alwaysOpts);
+		layout.compute(AREA);
+		QCOMPARE(layout.view(), -250);
+		QCOMPARE(layout.box(A), QRect(250, 0, 500, 800));
+
+		// Viewport resize, width change, and column swap in Always mode must keep active centered.
+		const QRect wide(0, 0, 2000, 800);
+		layout.setMonitors(wide, {});
+		layout.compute(wide);
+		QCOMPARE(layout.box(A), QRect(500, 0, 1000, 800));
+
+		layout.setMonitors(AREA, {});
+		layout.compute(AREA);
+		QCOMPARE(layout.box(A), QRect(250, 0, 500, 800));
+
+		QVERIFY(layout.setColumnWidth(A, 0.4, false));
+		layout.compute(AREA);
+		QCOMPARE(layout.box(A), QRect(300, 0, 400, 800));
+
+		QVERIFY(layout.swapColumn(A, Edge::Right));
+		layout.compute(AREA);
+		QCOMPARE(layout.box(A), QRect(300, 0, 400, 800));
+
+		// Switching back to Overflow must clamp away the negative view.
+		layout.activate(B);
+		layout.compute(AREA);
+		QCOMPARE(layout.box(B), QRect(250, 0, 500, 800));
+		Options overflowOpts;
+		overflowOpts.centerMode = CenterMode::Overflow;
+		layout.configure(overflowOpts);
+		layout.compute(AREA);
+		QCOMPARE(layout.view(), 0);
+		QCOMPARE(layout.box(B), QRect(0, 0, 500, 800));
+	}
+
+	// Runtime gap changes must scale/clamp the view without dead space or parking visible neighbors.
+	{
+		ScrollingLayout layout;
+		setup(layout);
+		fill(layout, {A, B, C});
+		layout.activate(C);
+		layout.compute(AREA);
+		QCOMPARE(layout.box(C), QRect(500, 0, 500, 800));
+
+		layout.setGaps(5, 20);
+		layout.compute(AREA);
+		const auto frameB = layout.box(B).adjusted(5, 5, -5, -5);
+		const auto frameC = layout.box(C).adjusted(5, 5, -5, -5);
+		QCOMPARE(frameB.left(), 20);
+		QCOMPARE(rightOf(frameC), 980);
+		QVERIFY(layout.isParked(A));
+
+		layout.setGaps(0, 0);
+		layout.compute(AREA);
+		QCOMPARE(layout.box(B), QRect(0, 0, 500, 800));
+		QCOMPARE(layout.box(C), QRect(500, 0, 500, 800));
+	}
+}
+
+void TestTilingLayout::outerGapParkingAndConstrainedWidths() {
+	// With gapsOut > 2 * gapsIn, off-viewport columns must park instead of leaking into outer gaps.
+	{
+		ScrollingLayout layout;
+		setup(layout);
+		layout.setGaps(0, 20);
+		fill(layout, {A, B, C});
+
+		QVERIFY(!layout.isParked(A));
+		QVERIFY(!layout.isParked(B));
+		QVERIFY(layout.isParked(C));
+		QCOMPARE(layout.box(A), QRect(20, 20, 480, 760));
+		QCOMPARE(layout.box(B), QRect(500, 20, 480, 760));
+
+		layout.activate(C);
+		layout.compute(AREA);
+		QVERIFY(layout.isParked(A));
+		QVERIFY(!layout.isParked(B));
+		QVERIFY(!layout.isParked(C));
+		QCOMPARE(layout.box(B), QRect(20, 20, 480, 760));
+		QCOMPARE(layout.box(C), QRect(500, 20, 480, 760));
+	}
+
+	// Same check with non-zero gapsIn where gapsOut > 2 * gapsIn (gapsIn=5, gapsOut=20).
+	{
+		ScrollingLayout layout;
+		setup(layout);
+		layout.setGaps(5, 20);
+		fill(layout, {A, B, C});
+		QVERIFY(!layout.isParked(A));
+		QVERIFY(!layout.isParked(B));
+		QVERIFY(layout.isParked(C));
+
+		layout.activate(C);
+		layout.compute(AREA);
+		QVERIFY(layout.isParked(A));
+		QVERIFY(!layout.isParked(B));
+		QVERIFY(!layout.isParked(C));
+	}
+
+	// Constrained viewport where earlier 0.1 columns hit min pitch must not steal width from later columns.
+	{
+		constexpr Id E = 5;
+		constexpr Id F = 6;
+		ScrollingLayout layout;
+		setup(layout);
+		layout.setGaps(20, 10);
+		const QRect narrow(0, 0, 200, 600);
+		layout.setMonitors(narrow, {});
+		layout.compute(narrow);
+		fill(layout, {A, B, C, D, E, F});
+		for (auto id: {A, B, C, D, E}) layout.setColumnWidth(id, ScrollingLayout::MIN_WIDTH, false);
+		layout.setColumnWidth(F, 0.5, false);
+		layout.activate(F);
+		layout.compute(narrow);
+
+		// m.view = 180, m.base = 220 => 0.5 column has pitch 110 => frame width 70 (box width 110).
+		const auto frameF = layout.box(F).adjusted(20, 20, -20, -20);
+		QCOMPARE(frameF.width(), 70);
+		QVERIFY(!layout.isParked(F));
+		QVERIFY(frameF.left() >= narrow.left() + 10);
+		QVERIFY(rightOf(frameF) <= rightOf(narrow) - 10);
+	}
+
+	// Extreme narrow viewport (width <= 2 * gapsOut) must keep positive sizes and reachable active.
+	{
+		ScrollingLayout tiny;
+		setup(tiny);
+		tiny.setGaps(5, 20);
+		const QRect slim(0, 0, 20, 400);
+		tiny.setMonitors(slim, {});
+		tiny.compute(slim);
+		fill(tiny, {A, B});
+		tiny.compute(slim);
+		QVERIFY(!tiny.isParked(A));
+		QVERIFY(tiny.box(A).width() > 0);
+		QVERIFY(tiny.activate(B));
+		tiny.compute(slim);
+		QVERIFY(!tiny.isParked(B));
+		QVERIFY(tiny.box(B).width() > 0);
+	}
+
+	// FitMode::All with more than 10 columns clamps each to MIN_WIDTH and still keeps active visible.
+	{
+		ScrollingLayout many;
+		setup(many);
+		QList<Id> ids;
+		for (Id id = 1; id <= 12; ++id) ids.append(id);
+		fill(many, ids);
+		many.activate(12);
+		many.compute(AREA);
+		QVERIFY(many.fit(12, FitMode::All));
+		QCOMPARE(many.view(), 200);
+		many.compute(AREA);
+		QVERIFY(!many.isParked(12));
+		QCOMPARE(many.box(12), QRect(900, 0, 100, 800));
+	}
+}
+
+void TestTilingLayout::hiddenWindowsAndPeekingRemoval() {
+	constexpr Id E = 5;
+
+	// Hiding the active and trailing columns must never leave all remaining visible windows parked.
+	{
+		ScrollingLayout layout;
+		setup(layout);
+		fill(layout, {A, B, C, D});
+		layout.activate(D);
+		layout.activate(C);
+		layout.compute(AREA);
+		QCOMPARE(layout.view(), 1000);
+
+		layout.setHidden(C, true);
+		layout.setHidden(D, true);
+		layout.compute(AREA);
+		QVERIFY(!layout.isParked(A));
+		QVERIFY(!layout.isParked(B));
+		QCOMPARE(layout.box(A), QRect(0, 0, 500, 800));
+		QCOMPARE(layout.box(B), QRect(500, 0, 500, 800));
+	}
+
+	// A column whose only co-occupant is hidden must behave as a single-window column for moveWindow/promote.
+	{
+		ScrollingLayout layout;
+		setup(layout);
+		fill(layout, {A, B});
+		layout.insert(C, A, nullptr, Edge::Bottom);
+		layout.setHidden(C, true);
+		layout.activate(A);
+		layout.compute(AREA);
+
+		QVERIFY(!layout.promote(A));
+		QVERIFY(layout.moveWindow(A, Edge::Right));
+		layout.compute(AREA);
+		QCOMPARE(layout.columnOf(B), 0);
+		QCOMPARE(layout.columnOf(A), 1);
+
+		// Only one visible column with a hidden column cannot swapColumn.
+		layout.setHidden(B, true);
+		QVERIFY(!layout.swapColumn(A, Edge::Left));
+		QVERIFY(!layout.center(B));
+	}
+
+	// Removing the last visible window of a column with a hidden co-occupant left of view must not jump.
+	{
+		ScrollingLayout layout;
+		setup(layout);
+		fill(layout, {A, B, C, D, E});
+		layout.insert(99, A, nullptr, Edge::Bottom);
+		layout.setHidden(99, true);
+		layout.activate(D);
+		layout.activate(C);
+		layout.compute(AREA);
+		QCOMPARE(layout.box(C), QRect(0, 0, 500, 800));
+		QCOMPARE(layout.box(D), QRect(500, 0, 500, 800));
+
+		layout.remove(A);
+		layout.compute(AREA);
+		QCOMPARE(layout.box(C), QRect(0, 0, 500, 800));
+		QCOMPARE(layout.box(D), QRect(500, 0, 500, 800));
+	}
+
+	// Removing a partially-peeking column on the left of a centered active column must keep active stationary.
+	{
+		ScrollingLayout layout;
+		setup(layout);
+		fill(layout, {A, B, C, D, E});
+		for (auto id: {A, B, C, D, E}) layout.setColumnWidth(id, 0.6, false);
+		layout.activate(C);
+		layout.compute(AREA);
+		const auto boxC = layout.box(C);
+		QCOMPARE(boxC, QRect(200, 0, 600, 800));
+
+		layout.remove(B);
+		layout.compute(AREA);
+		QCOMPARE(layout.box(C), boxC);
+	}
+
+	// Closing a newly-opened window whose opener is now hidden must not activate the hidden opener.
+	{
+		ScrollingLayout layout;
+		setup(layout);
+		fill(layout, {A, B});
+		layout.insert(C, A, nullptr);
+		layout.activate(C);
+		layout.setHidden(A, true);
+		layout.remove(C);
+		layout.compute(AREA);
+		QCOMPARE(layout.active(), B);
+		QVERIFY(!layout.isHidden(layout.active()));
+	}
+}
+
+void TestTilingLayout::nonzeroAndNegativeOriginViewportsAndMultiMonitor() {
+	for (const auto& [origin, leftOther, rightOther]: {
+	         std::tuple {QPoint(-2560, -1440), QRect(-4480, -1440, 1920, 1080), QRect(-1360, -1440, 1920, 1080)},
+	         std::tuple {QPoint(1920, 320), QRect(0, 320, 1920, 1080), QRect(3120, 320, 1920, 1080)},
+	     })
+	{
+		const QRect area(origin, QSize(1200, 800));
+		ScrollingLayout layout;
+		Options opts;
+		opts.centerMode = CenterMode::Overflow;
+		layout.configure(opts);
+		layout.setGaps(5, 10);
+		layout.setMonitors(area, {leftOther, rightOther});
+		layout.compute(area);
+
+		layout.insert(A, 0, nullptr);
+		layout.insert(B, A, nullptr);
+		layout.insert(C, B, nullptr);
+		layout.insert(D, B, nullptr, Edge::Bottom);
+		layout.activate(A);
+		layout.compute(area);
+
+		auto frame = [&](Id id) { return layout.box(id).adjusted(5, 5, -5, -5); };
+		QCOMPARE(frame(A).left(), area.left() + 10);
+		QCOMPARE(frame(A).top(), area.top() + 10);
+		QCOMPARE(rightOf(frame(B)), rightOf(area) - 10);
+		QCOMPARE(bottomOf(frame(D)), bottomOf(area) - 10);
+		QVERIFY(layout.isParked(C));
+		QVERIFY(!touches(frame(C), area));
+		QVERIFY(!touches(frame(C), leftOther));
+		QVERIFY(!touches(frame(C), rightOther));
+
+		// Edge dragging in negative/nonzero coordinates must align accurately.
+		const auto dividerY = bottomOf(frame(B)) + 5;
+		QVERIFY(layout.moveEdge(B, Edge::Bottom, dividerY - 50));
+		layout.compute(area);
+		QCOMPARE(bottomOf(frame(B)) + 5, dividerY - 50);
+
+		const auto rightEdgeA = rightOf(frame(A)) + 5;
+		QVERIFY(layout.moveEdge(A, Edge::Right, rightEdgeA + 100));
+		layout.compute(area);
+		QCOMPARE(rightOf(frame(A)) + 5, rightEdgeA + 100);
+
+		// Centering B with wide columns must park peeking neighbors that would cross other monitors.
+		layout.setColumnWidth(A, 2.0 / 3.0, false);
+		layout.setColumnWidth(B, 2.0 / 3.0, false);
+		layout.setColumnWidth(C, 2.0 / 3.0, false);
+		layout.activate(B);
+		layout.compute(area);
+		QVERIFY(!layout.isParked(B));
+		QVERIFY(!layout.isParked(D));
+		QVERIFY(layout.isParked(A));
+		QVERIFY(layout.isParked(C));
+		for (auto id: {A, C}) {
+			QVERIFY(!touches(frame(id), area));
+			QVERIFY(!touches(frame(id), leftOther));
+			QVERIFY(!touches(frame(id), rightOther));
+		}
+	}
+}
+
+void TestTilingLayout::insertionEdgesAndReorderPreservation() {
+	constexpr Id E = 5;
+	ScrollingLayout layout;
+	setup(layout);
+	fill(layout, {A, B, C});
+	layout.activate(C);
+	layout.compute(AREA);
+	QCOMPARE(layout.box(B), QRect(0, 0, 500, 800));
+	QCOMPARE(layout.box(C), QRect(500, 0, 500, 800));
+
+	// Inserting a column left of active C must keep C anchored at [500, 1000].
+	layout.insert(D, C, nullptr, Edge::Left);
+	layout.compute(AREA);
+	QCOMPARE(layout.ids(), (QList<Id> {A, B, D, C}));
+	QCOMPARE(layout.active(), C);
+	QCOMPARE(layout.box(D), QRect(0, 0, 500, 800));
+	QCOMPARE(layout.box(C), QRect(500, 0, 500, 800));
+
+	// Inserting at Edge::Top of active C stacks E above C without moving the view.
+	layout.insert(E, C, nullptr, Edge::Top);
+	layout.compute(AREA);
+	QCOMPARE(layout.column(3), (QList<Id> {E, C}));
+	QCOMPARE(layout.box(E), QRect(500, 0, 500, 400));
+	QCOMPARE(layout.box(C), QRect(500, 400, 500, 400));
+
+	// swapColumn wrapping active from right edge to column 0 reveals active immediately (even before compute).
+	QVERIFY(layout.swapColumn(C, Edge::Right));
+	QCOMPARE(layout.columnOf(C), 0);
+	QCOMPARE(layout.view(), 0);
+	layout.compute(AREA);
+	QVERIFY(!layout.isParked(C));
+	QCOMPARE(layout.box(C), QRect(0, 400, 500, 400));
+
+	// swapColumn wrapping active from column 0 back to the right end reveals active immediately.
+	QVERIFY(layout.swapColumn(C, Edge::Left));
+	QCOMPARE(layout.columnOf(C), 3);
+	QCOMPARE(layout.view(), 1000);
+	layout.compute(AREA);
+	QVERIFY(!layout.isParked(C));
+	QCOMPARE(layout.box(C), QRect(500, 400, 500, 400));
 }
 
 QTEST_APPLESS_MAIN(TestTilingLayout)

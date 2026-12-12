@@ -100,6 +100,10 @@ class TilingMotionTest: public QObject {
 			native.moves = 0;
 			native.styleReads = 0;
 			native.frameReads = 0;
+			native.maxPendingMoves = 0;
+			native.maxStaleMoves = 0;
+			native.firstMoveAppliedAt = -1;
+			native.lastMoveAppliedAt = -1;
 		}
 	}
 
@@ -107,6 +111,8 @@ class TilingMotionTest: public QObject {
 		int moves = 0;
 		int styleReads = 0;
 		int frameReads = 0;
+		int maxPendingMoves = 0;
+		int maxStaleMoves = 0;
 	};
 
 	Counters sumCounters() const {
@@ -116,8 +122,131 @@ class TilingMotionTest: public QObject {
 			total.moves += native.moves;
 			total.styleReads += native.styleReads;
 			total.frameReads += native.frameReads;
+			total.maxPendingMoves = qMax(total.maxPendingMoves, native.maxPendingMoves);
+			total.maxStaleMoves = qMax(total.maxStaleMoves, native.maxStaleMoves);
 		}
 		return total;
+	}
+
+	int deliverDueMoves(qint64 upTo) {
+		int delivered = 0;
+		for (;;) {
+			TrackedWindow* earliestWindow = nullptr;
+			qint64 earliestAt = upTo + 1;
+			for (auto* w: this->windows) {
+				auto& native = fakeWindow(w->hwnd());
+				if (!native.pendingMoves.isEmpty() && native.pendingMoves.first().applyAt < earliestAt) {
+					earliestAt = native.pendingMoves.first().applyAt;
+					earliestWindow = w;
+				}
+			}
+			if (earliestWindow == nullptr) break;
+			auto& native = fakeWindow(earliestWindow->hwnd());
+			auto move = native.pendingMoves.takeFirst();
+			if (move.applyAt > fakeDesktop.now) fakeDesktop.now = move.applyAt;
+			applyFakeRawMove(native, move.rawRect, fakeDesktop.now);
+			emit earliestWindow->rectChanged();
+			delivered++;
+		}
+		return delivered;
+	}
+
+	void runSimulatedUntilIdle(int maxMs = 2000) {
+		const qint64 limit = fakeDesktop.now + maxMs;
+		qint64 nextSnapAt = -1;
+		qint64 nextVerifyAt = -1;
+		qint64 nextDeadlineAt = -1;
+
+		auto refreshTimers = [&]() {
+			if (!manager->snapTimer.isActive()) {
+				nextSnapAt = -1;
+			} else if (nextSnapAt < fakeDesktop.now) {
+				nextSnapAt = fakeDesktop.now + qMax(1, manager->snapTimer.interval());
+			}
+			if (!manager->verifyTimer.isActive()) {
+				nextVerifyAt = -1;
+			} else if (nextVerifyAt < fakeDesktop.now) {
+				nextVerifyAt = fakeDesktop.now + qMax(1, manager->verifyTimer.interval());
+			}
+			if (!manager->deadlineTimer.isActive()) {
+				nextDeadlineAt = -1;
+			} else if (nextDeadlineAt < fakeDesktop.now) {
+				nextDeadlineAt = fakeDesktop.now + qMax(1, manager->deadlineTimer.interval());
+			}
+		};
+
+		for (int guard = 0; guard < 2000 && fakeDesktop.now <= limit; ++guard) {
+			refreshTimers();
+			qint64 nextEvent = std::numeric_limits<qint64>::max();
+			enum class Event { None, Sync, Verify, Snap, Move, Deadline };
+			Event kind = Event::None;
+			TrackedWindow* moveWindow = nullptr;
+
+			if (manager->syncTimer.isActive()) {
+				const qint64 due = manager->syncDueAt > 0
+				                     ? manager->syncDueAt
+				                     : fakeDesktop.now + manager->syncTimer.interval();
+				if (due < nextEvent) {
+					nextEvent = due;
+					kind = Event::Sync;
+				}
+			}
+			for (auto* w: this->windows) {
+				const auto& native = fakeWindow(w->hwnd());
+				if (!native.pendingMoves.isEmpty() && native.pendingMoves.first().applyAt < nextEvent) {
+					nextEvent = native.pendingMoves.first().applyAt;
+					kind = Event::Move;
+					moveWindow = w;
+				}
+			}
+			if (nextVerifyAt >= 0 && nextVerifyAt < nextEvent) {
+				nextEvent = nextVerifyAt;
+				kind = Event::Verify;
+			}
+			if (nextSnapAt >= 0 && nextSnapAt < nextEvent) {
+				nextEvent = nextSnapAt;
+				kind = Event::Snap;
+			}
+			if (nextDeadlineAt >= 0 && nextDeadlineAt < nextEvent) {
+				nextEvent = nextDeadlineAt;
+				kind = Event::Deadline;
+			}
+			if (kind == Event::None || nextEvent > limit) break;
+
+			if (nextEvent > fakeDesktop.now) fakeDesktop.now = nextEvent;
+			switch (kind) {
+			case Event::Sync:
+				manager->syncTimer.stop();
+				manager->syncDueAt = 0;
+				manager->sync();
+				break;
+			case Event::Move: {
+				auto& native = fakeWindow(moveWindow->hwnd());
+				auto move = native.pendingMoves.takeFirst();
+				applyFakeRawMove(native, move.rawRect, fakeDesktop.now);
+				emit moveWindow->rectChanged();
+				break;
+			}
+			case Event::Verify:
+				manager->verifyTimer.stop();
+				nextVerifyAt = -1;
+				manager->verify();
+				break;
+			case Event::Snap:
+				nextSnapAt = -1;
+				manager->stepSnaps();
+				if (manager->snapTimer.isActive()) {
+					nextSnapAt = fakeDesktop.now + qMax(1, manager->snapTimer.interval());
+				}
+				break;
+			case Event::Deadline:
+				manager->deadlineTimer.stop();
+				nextDeadlineAt = -1;
+				manager->onDeadline();
+				break;
+			case Event::None: break;
+			}
+		}
 	}
 
 	void enable() {
@@ -243,6 +372,32 @@ private slots:
 		checkDisabled([](auto& c) { c.movingTiles = 0; });
 		checkDisabled([](auto& c) { c.movingTiles = motion::MAX_INTERACTIVE_ANIMATED_TILES + 1; });
 		checkDisabled([](auto& c) { c.target = c.from.translated(2, 0); });
+
+		// decideMotionStep policy checks.
+		QCOMPARE(
+		    motion::decideMotionStep(100, 116, 1.0, true, false, false),
+		    motion::MotionStepAction::Finalize
+		);
+		QCOMPARE(
+		    motion::decideMotionStep(108, 116, 0.4, false, false, true),
+		    motion::MotionStepAction::WaitForCadence
+		);
+		QCOMPARE(
+		    motion::decideMotionStep(116, 116, 0.5, true, false, true),
+		    motion::MotionStepAction::WaitForInFlight
+		);
+		QCOMPARE(
+		    motion::decideMotionStep(116, 116, 0.9, false, true, true),
+		    motion::MotionStepAction::Finalize
+		);
+		QCOMPARE(
+		    motion::decideMotionStep(116, 116, 0.5, false, false, false),
+		    motion::MotionStepAction::WaitForCadence
+		);
+		QCOMPARE(
+		    motion::decideMotionStep(116, 116, 0.5, false, false, true),
+		    motion::MotionStepAction::SendIntermediate
+		);
 	}
 
 	void interactiveSwapStartsImmediatelyAndEasesSmoothly() {
@@ -572,6 +727,626 @@ private slots:
 		QCOMPARE(manager->syncTimer.interval(), 0);
 		QCOMPARE(fireScheduledSyncAndMeasureLatency(), 0);
 		settleSnaps();
+	}
+
+	void delayedAsyncClientPreventsStaleBacklogAndLandsAccurately_data() {
+		QTest::addColumn<int>("delayMs");
+		QTest::newRow("slow-50ms") << 50;
+		QTest::newRow("very-slow-150ms") << 150;
+	}
+
+	void delayedAsyncClientPreventsStaleBacklogAndLandsAccurately() {
+		QFETCH(int, delayMs);
+		auto* a = add(1);
+		auto* b = add(2);
+		fakeDesktop.active = a->hwnd();
+		enable();
+		const auto tileA = fakeWindow(a->hwnd()).frame;
+		const auto tileB = fakeWindow(b->hwnd()).frame;
+
+		fakeWindow(a->hwnd()).moveDelayMs = delayMs;
+		fakeWindow(b->hwnd()).moveDelayMs = delayMs;
+		resetCounters();
+
+		QSignalSpy reported(manager->telemetry(), &tiling::TilingTelemetry::placementReported);
+		QVERIFY(manager->swapDirection(Edge::Right));
+		QCOMPARE(fireScheduledSyncAndMeasureLatency(), 0);
+
+		// Initial move is queued asynchronously; frame has not updated yet.
+		QCOMPARE(fakeWindow(a->hwnd()).pendingMoves.size(), 1);
+		QCOMPARE(fakeWindow(b->hwnd()).pendingMoves.size(), 1);
+		QCOMPARE(fakeWindow(a->hwnd()).frame, tileA);
+		QCOMPARE(fakeWindow(b->hwnd()).frame, tileB);
+
+		// Intermediate ticks while the initial move is still unapplied must not pile up moves.
+		const int preApplyTicks = qMin(3, (delayMs - 1) / 16);
+		for (int t = 0; t < preApplyTicks; ++t) {
+			fakeDesktop.now += 16;
+			manager->stepSnaps();
+			QCOMPARE(fakeWindow(a->hwnd()).pendingMoves.size(), 1);
+			QCOMPARE(fakeWindow(b->hwnd()).pendingMoves.size(), 1);
+		}
+
+		runSimulatedUntilIdle(1500);
+		drain();
+
+		QCOMPARE(fakeWindow(a->hwnd()).frame, tileB);
+		QCOMPARE(fakeWindow(b->hwnd()).frame, tileA);
+		QVERIFY(fakeWindow(a->hwnd()).pendingMoves.isEmpty());
+		QVERIFY(fakeWindow(b->hwnd()).pendingMoves.isEmpty());
+		QVERIFY(!manager->snapTimer.isActive());
+		QVERIFY(!manager->syncTimer.isActive());
+
+		// Bounded queue and sends: at most 1 stale move (only if finalize overlaps
+		// an unapplied intermediate), zero false self-resize corrections.
+		QVERIFY(fakeWindow(a->hwnd()).maxStaleMoves <= 1);
+		QVERIFY(fakeWindow(b->hwnd()).maxStaleMoves <= 1);
+		QVERIFY(fakeWindow(a->hwnd()).moves <= (delayMs >= 110 ? 2 : 4));
+		QVERIFY(fakeWindow(b->hwnd()).moves <= (delayMs >= 110 ? 2 : 4));
+		QCOMPARE(manager->managed.at(a).disposition, tiling::PlacementDisposition::Landed);
+		QCOMPARE(manager->managed.at(b).disposition, tiling::PlacementDisposition::Landed);
+		QCOMPARE(manager->managed.at(a).corrections, 0);
+		QCOMPARE(manager->managed.at(b).corrections, 0);
+		QCOMPARE(manager->managed.at(a).snaps, 0);
+		QCOMPARE(manager->managed.at(b).snaps, 0);
+
+		// Verify matching Accepted -> Landed placement identity for both windows.
+		auto verifyAcceptedAndLanded = [&](TrackedWindow* w) {
+			const auto expected = manager->managed.at(w).placement;
+			bool sawAccepted = false;
+			bool sawLanded = false;
+			for (const auto& entry: reported) {
+				const auto outcome = qvariant_cast<tiling::PlacementOutcome>(entry.first());
+				if (outcome.identity != expected) continue;
+				if (outcome.disposition == tiling::PlacementDisposition::Accepted) sawAccepted = true;
+				if (outcome.disposition == tiling::PlacementDisposition::Landed) sawLanded = true;
+			}
+			QVERIFY(sawAccepted);
+			QVERIFY(sawLanded);
+		};
+		verifyAcceptedAndLanded(a);
+		verifyAcceptedAndLanded(b);
+	}
+
+	void rapidReverseSwapsOnDelayedClientNeverLoseFinalTarget() {
+		// Case 1: Reverse back to original tileA before first async move lands.
+		{
+			auto* a = add(1);
+			auto* b = add(2);
+			fakeDesktop.active = a->hwnd();
+			enable();
+			const auto tileA = fakeWindow(a->hwnd()).frame;
+			const auto tileB = fakeWindow(b->hwnd()).frame;
+
+			fakeWindow(a->hwnd()).moveDelayMs = 60;
+			fakeWindow(b->hwnd()).moveDelayMs = 60;
+			resetCounters();
+
+			QVERIFY(manager->swapDirection(Edge::Right));
+			QCOMPARE(fireScheduledSyncAndMeasureLatency(), 0);
+			QCOMPARE(fakeWindow(a->hwnd()).pendingMoves.size(), 1);
+
+			// Reverse at t=10ms while first move is still unapplied (frame is still tileA!).
+			fakeDesktop.now += 10;
+			QVERIFY(manager->swapDirection(Edge::Left));
+			QCOMPARE(fireScheduledSyncAndMeasureLatency(), 0);
+
+			// Must NOT falsely treat pre-move frame==tileA as Landed while move 1 is in flight,
+			// and must NOT stack a second move during the reverse burst.
+			QVERIFY(manager->managed.at(a).disposition != tiling::PlacementDisposition::Landed);
+			QCOMPARE(fakeWindow(a->hwnd()).pendingMoves.size(), 1);
+			QCOMPARE(fakeWindow(b->hwnd()).pendingMoves.size(), 1);
+
+			runSimulatedUntilIdle(1500);
+			drain();
+			QCOMPARE(fakeWindow(a->hwnd()).frame, tileA);
+			QCOMPARE(fakeWindow(b->hwnd()).frame, tileB);
+			QCOMPARE(manager->managed.at(a).disposition, tiling::PlacementDisposition::Landed);
+			QCOMPARE(manager->managed.at(b).disposition, tiling::PlacementDisposition::Landed);
+			QCOMPARE(manager->managed.at(a).corrections, 0);
+			QVERIFY(fakeWindow(a->hwnd()).maxStaleMoves <= 1);
+			QVERIFY(!manager->snapTimer.isActive());
+		}
+		cleanup();
+		init();
+
+		// Case 2: 5-swap burst in 20ms on a 120ms delayed client.
+		{
+			auto* a = add(1);
+			auto* b = add(2);
+			fakeDesktop.active = a->hwnd();
+			enable();
+			const auto tileA = fakeWindow(a->hwnd()).frame;
+			const auto tileB = fakeWindow(b->hwnd()).frame;
+
+			fakeWindow(a->hwnd()).moveDelayMs = 120;
+			fakeWindow(b->hwnd()).moveDelayMs = 120;
+			resetCounters();
+
+			QSignalSpy reported(manager->telemetry(), &tiling::TilingTelemetry::placementReported);
+			for (int i = 0; i < 5; ++i) {
+				if (i > 0) fakeDesktop.now += 5;
+				QVERIFY(manager->swapDirection(i % 2 == 0 ? Edge::Right : Edge::Left));
+				QCOMPARE(fireScheduledSyncAndMeasureLatency(), 0);
+				// Never more than 1 move in flight during the entire burst.
+				QCOMPARE(fakeWindow(a->hwnd()).pendingMoves.size(), 1);
+				QCOMPARE(fakeWindow(b->hwnd()).pendingMoves.size(), 1);
+			}
+			QCOMPARE(fakeWindow(a->hwnd()).maxStaleMoves, 0);
+
+			runSimulatedUntilIdle(1500);
+			drain();
+			QCOMPARE(fakeWindow(a->hwnd()).frame, tileB);
+			QCOMPARE(fakeWindow(b->hwnd()).frame, tileA);
+			QCOMPARE(manager->managed.at(a).disposition, tiling::PlacementDisposition::Landed);
+			QCOMPARE(manager->managed.at(b).disposition, tiling::PlacementDisposition::Landed);
+			QVERIFY(fakeWindow(a->hwnd()).maxStaleMoves <= 1);
+			QVERIFY(fakeWindow(a->hwnd()).moves <= 2);
+			QVERIFY(fakeWindow(b->hwnd()).moves <= 2);
+
+			int supersededCount = 0;
+			for (const auto& entry: reported) {
+				const auto outcome = qvariant_cast<tiling::PlacementOutcome>(entry.first());
+				if (outcome.disposition == tiling::PlacementDisposition::Superseded) supersededCount++;
+			}
+			QVERIFY(supersededCount >= 8);
+		}
+	}
+
+	void midFlightCancellationOnDelayedClientStopsFutureSends() {
+		auto* a = add(1);
+		auto* b = add(2);
+		fakeDesktop.active = a->hwnd();
+		enable();
+
+		fakeWindow(a->hwnd()).moveDelayMs = 60;
+		fakeWindow(b->hwnd()).moveDelayMs = 60;
+		resetCounters();
+
+		QVERIFY(manager->swapDirection(Edge::Right));
+		QCOMPARE(fireScheduledSyncAndMeasureLatency(), 0);
+		QCOMPARE(fakeWindow(a->hwnd()).moves, 1);
+		QCOMPARE(fakeWindow(b->hwnd()).moves, 1);
+
+		// Drag pickup cancels A while its first async move is still queued.
+		fakeDesktop.cursor = fakeWindow(a->hwnd()).frame.center();
+		emit WindowTracker::instance()->moveSizeStarted(a, MoveSizeOperation::Move);
+		QVERIFY(!manager->managed.at(a).snapping);
+
+		// Hide/minimize cancels B while its first async move is still queued.
+		fakeWindow(b->hwnd()).minimized = true;
+		fakeDesktop.now += 16;
+		manager->stepSnaps();
+		QVERIFY(!manager->managed.at(b).snapping);
+		QVERIFY(!manager->snapTimer.isActive());
+
+		// No additional moves sent to either cancelled window.
+		QCOMPARE(fakeWindow(a->hwnd()).moves, 1);
+		QCOMPARE(fakeWindow(b->hwnd()).moves, 1);
+
+		// Vanish during an active delayed snap also stops cleanly and reports Vanished.
+		cleanup();
+		init();
+		auto* c = add(1);
+		auto* d = add(2);
+		fakeDesktop.active = c->hwnd();
+		enable();
+		fakeWindow(c->hwnd()).moveDelayMs = 60;
+		fakeWindow(d->hwnd()).moveDelayMs = 60;
+		resetCounters();
+		QSignalSpy reported(manager->telemetry(), &tiling::TilingTelemetry::placementReported);
+		QVERIFY(manager->swapDirection(Edge::Right));
+		QCOMPARE(fireScheduledSyncAndMeasureLatency(), 0);
+		fakeWindow(c->hwnd()).exists = false;
+		fakeDesktop.now += 16;
+		manager->stepSnaps();
+		QVERIFY(!manager->managed.at(c).snapping);
+		QCOMPARE(manager->managed.at(c).disposition, tiling::PlacementDisposition::Vanished);
+		QCOMPARE(fakeWindow(c->hwnd()).moves, 1);
+	}
+
+	void slowResizeEdgeDragAppliesBackpressureAndFlushesOnRelease() {
+		addMonitor(QRect(1920, 0, 1920, 1080), 1.0, 144.0, QStringLiteral("slow-edge-144hz"));
+		auto* a = add(1, 1);
+		auto* b = add(2, 1);
+		enable();
+
+		fakeWindow(a->hwnd()).resizeDelayMs = 50;
+		fakeWindow(b->hwnd()).resizeDelayMs = 50;
+		resetCounters();
+
+		QVERIFY(manager->beginEdgeDrag(a, false, false));
+		for (int step = 1; step <= 40; ++step) {
+			manager->edgeDrag(QPoint(step * 4, 0));
+			if (manager->syncTimer.isActive() && manager->syncDueAt <= fakeDesktop.now) {
+				manager->syncTimer.stop();
+				manager->syncDueAt = 0;
+				manager->sync();
+			}
+			for (int ms = 0; ms < 2; ++ms) {
+				fakeDesktop.now += 1;
+				deliverDueMoves(fakeDesktop.now);
+				if (manager->syncTimer.isActive() && manager->syncDueAt <= fakeDesktop.now) {
+					manager->syncTimer.stop();
+					manager->syncDueAt = 0;
+					manager->sync();
+				}
+			}
+		}
+
+		// Backpressure prevented 144Hz flood: only ~2 resizes per window during 80ms drag.
+		QVERIFY(fakeWindow(a->hwnd()).moves <= 4);
+		QVERIFY(fakeWindow(b->hwnd()).moves <= 4);
+		QCOMPARE(fakeWindow(a->hwnd()).maxStaleMoves, 0);
+		QCOMPARE(fakeWindow(b->hwnd()).maxStaleMoves, 0);
+
+		// Release schedules immediate 0ms flush and delivers the final geometry cleanly.
+		manager->endEdgeDrag();
+		QVERIFY(manager->syncTimer.isActive());
+		QCOMPARE(manager->syncTimer.interval(), 0);
+		runSimulatedUntilIdle(1000);
+		drain();
+
+		const auto expectedA = manager->tileRect(manager->managed.at(a).layout, a);
+		const auto expectedB = manager->tileRect(manager->managed.at(b).layout, b);
+		QVERIFY(expectedA.width() > 1050);
+		QCOMPARE(fakeWindow(a->hwnd()).frame, expectedA);
+		QCOMPARE(fakeWindow(b->hwnd()).frame, expectedB);
+		QCOMPARE(manager->managed.at(a).disposition, tiling::PlacementDisposition::Landed);
+		QCOMPARE(manager->managed.at(b).disposition, tiling::PlacementDisposition::Landed);
+		QVERIFY(fakeWindow(a->hwnd()).maxStaleMoves <= 1);
+		QVERIFY(!manager->snapTimer.isActive());
+		QVERIFY(!manager->syncTimer.isActive());
+	}
+
+	void midFlightFrameInsetChangeLandsOnExactTarget() {
+		auto* a = add(1);
+		auto* b = add(2);
+		fakeDesktop.active = a->hwnd();
+		fakeWindow(a->hwnd()).frameInsets = QMargins(7, 0, 7, 7);
+		fakeWindow(b->hwnd()).frameInsets = QMargins(7, 0, 7, 7);
+		enable();
+		const auto tileA = fakeWindow(a->hwnd()).frame;
+		const auto tileB = fakeWindow(b->hwnd()).frame;
+
+		QVERIFY(manager->swapDirection(Edge::Right));
+		QCOMPARE(fireScheduledSyncAndMeasureLatency(), 0);
+		fakeDesktop.now += 16;
+		manager->stepSnaps();
+
+		// Frame borders change mid-flight (e.g. chrome/DPI/style update).
+		fakeWindow(a->hwnd()).frameInsets = QMargins(12, 4, 12, 12);
+		fakeWindow(b->hwnd()).frameInsets = QMargins(2, 0, 2, 2);
+
+		settleSnaps();
+		QCOMPARE(fakeWindow(a->hwnd()).frame, tileB);
+		QCOMPARE(fakeWindow(b->hwnd()).frame, tileA);
+		QVERIFY(!manager->snapTimer.isActive());
+
+		manager->onRectChanged(a);
+		manager->onRectChanged(b);
+		manager->verify();
+		QCOMPARE(manager->managed.at(a).disposition, tiling::PlacementDisposition::Landed);
+		QCOMPARE(manager->managed.at(b).disposition, tiling::PlacementDisposition::Landed);
+	}
+
+	void mixedRefreshRatesPaceIndependentlyAndRelaxTimer() {
+		addMonitor(QRect(1920, 0, 1920, 1080), 1.0, 240.0, QStringLiteral("fast-240hz"));
+		auto* a = add(1, 0); // 60Hz monitor
+		auto* b = add(2, 0);
+		auto* c = add(3, 1); // 240Hz monitor
+		auto* d = add(4, 1);
+		enable();
+
+		const auto tileA = fakeWindow(a->hwnd()).frame;
+		const auto tileB = fakeWindow(b->hwnd()).frame;
+		const auto tileC = fakeWindow(c->hwnd()).frame;
+		const auto tileD = fakeWindow(d->hwnd()).frame;
+
+		resetCounters();
+		fakeDesktop.active = a->hwnd();
+		QVERIFY(manager->swapDirection(Edge::Right));
+		fakeDesktop.active = c->hwnd();
+		QVERIFY(manager->swapDirection(Edge::Right));
+		QCOMPARE(fireScheduledSyncAndMeasureLatency(), 0);
+
+		// Timer runs at 4ms for the 240Hz monitor.
+		QVERIFY(manager->snapTimer.isActive());
+		QCOMPARE(manager->snapTimer.interval(), 4);
+		QCOMPARE(fakeWindow(a->hwnd()).moves, 1);
+		QCOMPARE(fakeWindow(c->hwnd()).moves, 1);
+
+		// Three 4ms ticks (t=4, 8, 12): 240Hz windows step every 4ms, 60Hz windows wait!
+		for (int i = 0; i < 3; ++i) {
+			fakeDesktop.now += 4;
+			manager->stepSnaps();
+		}
+		QCOMPARE(fakeWindow(a->hwnd()).moves, 1);
+		QCOMPARE(fakeWindow(b->hwnd()).moves, 1);
+		QCOMPARE(fakeWindow(c->hwnd()).moves, 4);
+		QCOMPARE(fakeWindow(d->hwnd()).moves, 4);
+
+		// At t=16ms: 60Hz windows take their next step.
+		fakeDesktop.now += 4;
+		manager->stepSnaps();
+		QCOMPARE(fakeWindow(a->hwnd()).moves, 2);
+		QCOMPARE(fakeWindow(b->hwnd()).moves, 2);
+
+		// Cancel 240Hz windows mid-flight: snapTimer must immediately relax from 4ms to 16ms.
+		emit WindowTracker::instance()->moveSizeStarted(c, MoveSizeOperation::Move);
+		fakeWindow(d->hwnd()).minimized = true;
+		manager->stepSnaps();
+		QVERIFY(manager->snapTimer.isActive());
+		QCOMPARE(manager->snapTimer.interval(), 16);
+
+		// Finish 60Hz windows and verify bounded 60Hz move count and idle timer stop.
+		settleSnaps();
+		QVERIFY(!manager->snapTimer.isActive());
+		QCOMPARE(fakeWindow(a->hwnd()).frame, tileB);
+		QCOMPARE(fakeWindow(b->hwnd()).frame, tileA);
+		QCOMPARE(fakeWindow(a->hwnd()).moves, 7);
+		QCOMPARE(fakeWindow(b->hwnd()).moves, 7);
+		QVERIFY(fakeWindow(c->hwnd()).frame != tileD); // Dragged window was not moved after pickup
+		QVERIFY(fakeWindow(d->hwnd()).frame != tileC); // Minimized window was not moved
+	}
+
+	void precomputedApplyStateCannotBypassFullscreenReentryProtection() {
+		fakeDesktop.monitors[0].work = {0, 0, 1920, 1040};
+		auto* a = add(1);
+		auto* b = add(2);
+		fakeDesktop.active = a->hwnd();
+		enable();
+
+		// Case 1: Concurrent cross-process fullscreen transition mid-apply().
+		// apply() precomputes states[A] == Tiled and states[B] == Tiled at entry.
+		// While apply() places the first window in tree order, the second window
+		// transitions to fullscreen before place() runs on it.
+		TrackedWindow* transitioned = nullptr;
+		int movesBefore = 0;
+		bool armed = true;
+		fakeDesktop.onSetWindowPos = [&](HWND firstPlaced) {
+			if (!armed) return;
+			armed = false;
+			transitioned = (firstPlaced == a->hwnd()) ? b : a;
+			auto& nativeOther = fakeWindow(transitioned->hwnd());
+			movesBefore = nativeOther.moves;
+			nativeOther.fullscreen = true;
+			nativeOther.frame = fakeDesktop.monitors[0].monitor;
+			nativeOther.style &= ~WS_THICKFRAME;
+		};
+
+		fakeDesktop.animationsEnabled = false;
+		QVERIFY(manager->swapDirection(Edge::Right));
+		QCOMPARE(fireScheduledSyncAndMeasureLatency(), 0);
+		fakeDesktop.onSetWindowPos = nullptr;
+
+		QVERIFY(!armed);
+		QVERIFY(transitioned != nullptr);
+		QCOMPARE(fakeWindow(transitioned->hwnd()).moves, movesBefore);
+		QCOMPARE(fakeWindow(transitioned->hwnd()).frame, fakeDesktop.monitors[0].monitor);
+
+		// Case 2: Style-exit revocation (fullscreen re-entry) mid-apply() before place().
+		// Start with B in fullscreen style-exit (fullscreen=true, style regained WS_THICKFRAME,
+		// fullscreenExitNotBefore elapsed), so apply() precomputes State::Tiled for B, then
+		// B drops WS_THICKFRAME again while A is being placed.
+		cleanup();
+		init();
+		fakeDesktop.monitors[0].work = {0, 0, 1920, 1040};
+		auto* c = add(1);
+		auto* d = add(2);
+		fakeDesktop.active = c->hwnd();
+		enable();
+
+		auto& mD = manager->managed.at(d);
+		auto& nativeD = fakeWindow(d->hwnd());
+		nativeD.fullscreen = true;
+		nativeD.frame = fakeDesktop.monitors[0].monitor;
+		nativeD.style &= ~WS_THICKFRAME;
+		manager->markWindow(d);
+		manager->sync();
+		QVERIFY(mD.fullscreenSuspended);
+		QVERIFY(mD.fullscreenStyleValid);
+
+		// Regain WS_THICKFRAME and let fullscreenExitNotBefore elapse -> stateOf(d) == Tiled.
+		nativeD.style |= WS_THICKFRAME;
+		manager->markWindow(d);
+		manager->sync();
+		fakeDesktop.now += 500;
+		QCOMPARE(manager->stateOf(mD), TilingManager::State::Tiled);
+
+		// Now trigger a swap where apply() precomputes Tiled for both, and while the first
+		// window is placed, the second window re-enters borderless fullscreen.
+		TrackedWindow* transitioned2 = nullptr;
+		int movesBefore2 = 0;
+		bool armed2 = true;
+		fakeDesktop.onSetWindowPos = [&](HWND firstPlaced) {
+			if (!armed2) return;
+			armed2 = false;
+			transitioned2 = (firstPlaced == c->hwnd()) ? d : c;
+			auto& nativeOther = fakeWindow(transitioned2->hwnd());
+			movesBefore2 = nativeOther.moves;
+			nativeOther.fullscreen = true;
+			nativeOther.frame = fakeDesktop.monitors[0].monitor;
+			nativeOther.style &= ~WS_THICKFRAME;
+		};
+		QVERIFY(manager->swapDirection(Edge::Right));
+		QCOMPARE(fireScheduledSyncAndMeasureLatency(), 0);
+		fakeDesktop.onSetWindowPos = nullptr;
+
+		QVERIFY(!armed2);
+		QVERIFY(transitioned2 != nullptr);
+		QCOMPARE(fakeWindow(transitioned2->hwnd()).moves, movesBefore2);
+		QCOMPARE(fakeWindow(transitioned2->hwnd()).frame, fakeDesktop.monitors[0].monitor);
+		QVERIFY(!manager->managed.at(transitioned2).snapping);
+
+		// Case 3: Direct send() without stateChecked=true also blocks fullscreen sends.
+		const int movesBeforeDirect = fakeWindow(transitioned2->hwnd()).moves;
+		manager->send(
+		    manager->managed.at(transitioned2), fakeWindow(transitioned2->hwnd()).frame, std::nullopt, true, false
+		);
+		QCOMPARE(fakeWindow(transitioned2->hwnd()).moves, movesBeforeDirect);
+		QCOMPARE(fakeWindow(transitioned2->hwnd()).frame, fakeDesktop.monitors[0].monitor);
+	}
+
+	void benchmarkNormalVsDelayedClients() {
+		constexpr int ITERS = 40;
+
+		// Compare normal (0ms, 4ms) vs delayed (50ms, 120ms) simulated clients on 60Hz swap.
+		// Note: sim_first_applied_ms and sim_final_landed_ms measure simulated fakeDesktop.now
+		// timer intervals, not real wall time or DWM display scanout.
+		for (const int delayMs: {0, 4, 50, 120}) {
+			auto* a = add(1);
+			auto* b = add(2);
+			add(3);
+			add(4);
+			fakeDesktop.active = a->hwnd();
+			enable();
+			for (auto* w: this->windows) emit w->rectChanged();
+			manager->verify();
+
+			fakeWindow(a->hwnd()).deferMoves = true;
+			fakeWindow(b->hwnd()).deferMoves = true;
+			fakeWindow(a->hwnd()).moveDelayMs = delayMs;
+			fakeWindow(b->hwnd()).moveDelayMs = delayMs;
+
+			std::vector<double> wallUs;
+			std::vector<double> firstAppliedMs;
+			std::vector<double> finalLandedMs;
+			int totalMoves = 0;
+			int maxStale = 0;
+
+			for (int i = 0; i < ITERS; ++i) {
+				const auto dir = (i % 2 == 0) ? Edge::Right : Edge::Left;
+				resetCounters();
+				const qint64 simStart = fakeDesktop.now;
+				const auto t0 = std::chrono::steady_clock::now();
+				QVERIFY(manager->swapDirection(dir));
+				runSimulatedUntilIdle(2500);
+				const auto t1 = std::chrono::steady_clock::now();
+
+				const auto counts = sumCounters();
+				wallUs.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
+				const qint64 firstAt = qMin(
+				    fakeWindow(a->hwnd()).firstMoveAppliedAt,
+				    fakeWindow(b->hwnd()).firstMoveAppliedAt
+				);
+				const qint64 finalAt = qMax(
+				    fakeWindow(a->hwnd()).lastMoveAppliedAt,
+				    fakeWindow(b->hwnd()).lastMoveAppliedAt
+				);
+				firstAppliedMs.push_back(static_cast<double>(firstAt - simStart));
+				finalLandedMs.push_back(static_cast<double>(finalAt - simStart));
+				totalMoves += counts.moves;
+				maxStale = qMax(maxStale, counts.maxStaleMoves);
+
+				QCOMPARE(manager->managed.at(a).disposition, tiling::PlacementDisposition::Landed);
+				QCOMPARE(manager->managed.at(b).disposition, tiling::PlacementDisposition::Landed);
+			}
+
+			const auto wall = percentiles(wallUs);
+			const auto first = percentiles(firstAppliedMs);
+			const auto fin = percentiles(finalLandedMs);
+			qInfo().noquote() << QStringLiteral(
+			    "BENCH async_swap_delay_%1ms: wall_us p50=%2 p95=%3 | "
+			    "avg_moves=%4 max_stale_queue=%5 | "
+			    "sim_first_applied_ms p50=%6 p95=%7 | sim_final_landed_ms p50=%8 p95=%9"
+			)
+			    .arg(delayMs)
+			    .arg(wall.p50, 0, 'f', 1).arg(wall.p95, 0, 'f', 1)
+			    .arg(static_cast<double>(totalMoves) / ITERS, 0, 'f', 2)
+			    .arg(maxStale)
+			    .arg(first.p50, 0, 'f', 1).arg(first.p95, 0, 'f', 1)
+			    .arg(fin.p50, 0, 'f', 1).arg(fin.p95, 0, 'f', 1);
+
+			cleanup();
+			init();
+		}
+
+		// Compare normal (0ms) vs slow-resizing (50ms) client on 144Hz edge-drag burst.
+		for (const int resizeDelayMs: {0, 50}) {
+			addMonitor(QRect(1920, 0, 1920, 1080), 1.0, 144.0, QStringLiteral("bench-edge-async"));
+			auto* a = add(1, 1);
+			auto* b = add(2, 1);
+			add(3, 1);
+			add(4, 1);
+			enable();
+			for (auto* w: this->windows) emit w->rectChanged();
+			manager->verify();
+
+			for (auto* w: this->windows) {
+				fakeWindow(w->hwnd()).deferMoves = true;
+				fakeWindow(w->hwnd()).resizeDelayMs = resizeDelayMs;
+			}
+
+			std::vector<double> wallUs;
+			std::vector<double> firstAppliedMs;
+			std::vector<double> finalLandedMs;
+			int totalMoves = 0;
+			int maxStale = 0;
+			constexpr int EDGE_ITERS = 20;
+
+			for (int iter = 0; iter < EDGE_ITERS; ++iter) {
+				const int sign = (iter % 2 == 0) ? 1 : -1;
+				resetCounters();
+				const qint64 simStart = fakeDesktop.now;
+				const auto t0 = std::chrono::steady_clock::now();
+				QVERIFY(manager->beginEdgeDrag(a, false, false));
+				for (int step = 1; step <= 40; ++step) {
+					manager->edgeDrag(QPoint(sign * step * 4, 0));
+					if (manager->syncTimer.isActive() && manager->syncDueAt <= fakeDesktop.now) {
+						manager->syncTimer.stop();
+						manager->syncDueAt = 0;
+						manager->sync();
+					}
+					for (int ms = 0; ms < 2; ++ms) {
+						fakeDesktop.now += 1;
+						deliverDueMoves(fakeDesktop.now);
+						if (manager->syncTimer.isActive() && manager->syncDueAt <= fakeDesktop.now) {
+							manager->syncTimer.stop();
+							manager->syncDueAt = 0;
+							manager->sync();
+						}
+					}
+				}
+				manager->endEdgeDrag();
+				runSimulatedUntilIdle(1500);
+				const auto t1 = std::chrono::steady_clock::now();
+
+				const auto counts = sumCounters();
+				wallUs.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
+				qint64 firstAt = std::numeric_limits<qint64>::max();
+				qint64 finalAt = simStart;
+				for (auto* w: this->windows) {
+					const auto& n = fakeWindow(w->hwnd());
+					if (n.firstMoveAppliedAt >= 0) firstAt = qMin(firstAt, n.firstMoveAppliedAt);
+					if (n.lastMoveAppliedAt >= 0) finalAt = qMax(finalAt, n.lastMoveAppliedAt);
+				}
+				firstAppliedMs.push_back(static_cast<double>(firstAt - simStart));
+				finalLandedMs.push_back(static_cast<double>(finalAt - simStart));
+				totalMoves += counts.moves;
+				maxStale = qMax(maxStale, counts.maxStaleMoves);
+				QCOMPARE(manager->managed.at(a).disposition, tiling::PlacementDisposition::Landed);
+				QCOMPARE(manager->managed.at(b).disposition, tiling::PlacementDisposition::Landed);
+			}
+
+			const auto wall = percentiles(wallUs);
+			const auto first = percentiles(firstAppliedMs);
+			const auto fin = percentiles(finalLandedMs);
+			qInfo().noquote() << QStringLiteral(
+			    "BENCH edge_drag_144hz_delay_%1ms: wall_us p50=%2 p95=%3 | "
+			    "avg_moves=%4 max_stale_queue=%5 | "
+			    "sim_first_applied_ms p50=%6 p95=%7 | sim_final_landed_ms p50=%8 p95=%9"
+			)
+			    .arg(resizeDelayMs)
+			    .arg(wall.p50, 0, 'f', 1).arg(wall.p95, 0, 'f', 1)
+			    .arg(static_cast<double>(totalMoves) / EDGE_ITERS, 0, 'f', 2)
+			    .arg(maxStale)
+			    .arg(first.p50, 0, 'f', 1).arg(first.p95, 0, 'f', 1)
+			    .arg(fin.p50, 0, 'f', 1).arg(fin.p95, 0, 'f', 1);
+
+			cleanup();
+			init();
+		}
 	}
 
 	void benchmarkInteractiveMotion() {

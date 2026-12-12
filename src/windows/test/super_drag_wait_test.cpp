@@ -302,6 +302,42 @@ private slots:
 		    "BENCH super_drag_release_batch: per_message_placements=%1 post_drain_placements=%2 (-50.0%)"
 		).arg(perMessagePlacements).arg(postDrainPlacements);
 	}
+
+	void workerDrainBatchBoundPreventsBurstStarvation() {
+		using qs::windows::DragBatchPumpAction;
+		using qs::windows::MAX_WORKER_DRAIN_BATCH;
+		using qs::windows::dragBatchPumpAction;
+		using qs::windows::dragDrainShouldContinue;
+
+		QVERIFY(MAX_WORKER_DRAIN_BATCH > 0);
+		for (uint32_t i = 0; i < MAX_WORKER_DRAIN_BATCH; ++i) {
+			QVERIFY(dragDrainShouldContinue(i));
+		}
+		QVERIFY(!dragDrainShouldContinue(MAX_WORKER_DRAIN_BATCH));
+		QVERIFY(!dragDrainShouldContinue(MAX_WORKER_DRAIN_BATCH + 100));
+
+		// Simulate a 1000-message burst of mouse moves while a drag is active:
+		// bounded draining yields to pumpDrag() every MAX_WORKER_DRAIN_BATCH
+		// messages instead of starving until the burst ends.
+		uint32_t remaining = 1000;
+		uint32_t pumps = 0;
+		uint32_t maxBatch = 0;
+		while (remaining > 0) {
+			uint32_t drained = 0;
+			bool dirty = false;
+			while (dragDrainShouldContinue(drained) && remaining > 0) {
+				++drained;
+				--remaining;
+				dirty = true;
+			}
+			if (drained > maxBatch) maxBatch = drained;
+			if (dragBatchPumpAction(true, false, false, false, dirty) == DragBatchPumpAction::FlushMove) {
+				++pumps;
+			}
+		}
+		QCOMPARE(maxBatch, MAX_WORKER_DRAIN_BATCH);
+		QCOMPARE(pumps, (1000u + MAX_WORKER_DRAIN_BATCH - 1u) / MAX_WORKER_DRAIN_BATCH);
+	}
 };
 
 QTEST_GUILESS_MAIN(SuperDragWaitTest)
