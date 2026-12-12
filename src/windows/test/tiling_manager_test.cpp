@@ -31,7 +31,8 @@ public:
 	QRect geometry() const override { return this->rect; }
 	int depth() const override { return 32; }
 	QImage::Format format() const override { return QImage::Format_RGB32; }
-	QString name() const override { return QStringLiteral("fixture-secondary"); }
+	QString name() const override { return screenName; }
+	QString screenName = QStringLiteral("fixture-secondary");
 	qreal devicePixelRatio() const override { return 1.0; }
 	QDpi logicalDpi() const override { return {96, 96}; }
 
@@ -108,6 +109,40 @@ class TilingManagerTest: public QObject {
 	}
 
 private slots:
+	void directionalMoveStopsAtAdjacentMonitor_data() {
+		QTest::addColumn<bool>("excluded");
+		QTest::newRow("empty") << false;
+		QTest::newRow("excluded") << true;
+	}
+
+	void directionalMoveStopsAtAdjacentMonitor() {
+		QFETCH(bool, excluded);
+		auto* middle = addLeftMonitor();
+		const auto cleanupMiddle = qScopeGuard([&] { removeMonitor(middle); });
+		auto* outer = new FakeScreen(QRect(-3840, 0, 1920, 1080));
+		outer->screenName = QStringLiteral("fixture-far");
+		QWindowSystemInterface::handleScreenAdded(outer);
+		QWindowSystemInterface::flushWindowSystemEvents();
+		const auto cleanupFar = qScopeGuard([&] { removeMonitor(outer); });
+		fakeDesktop.monitors.append({outer->geometry(), outer->geometry(), true});
+		fakeDesktop.screens.append(outer->screen());
+
+		if (excluded) manager->setExcluded({QStringLiteral("screen:fixture-secondary")});
+		auto* source = add(1);
+		auto* distant = add(2);
+		fakeWindow(distant->hwnd()).monitor = 2;
+		enable();
+		QVERIFY(manager->isTiled(source));
+		QVERIFY(manager->isTiled(distant));
+		QCOMPARE(manager->managed.at(distant).layout->screen.data(), outer->screen());
+		fakeDesktop.active = source->hwnd();
+		QVERIFY(manager->moveDirection(TilingManager::Edge::Left));
+		QCOMPARE(manager->managed.at(source).layout->screen.data(),
+		         excluded ? QGuiApplication::primaryScreen() : middle->screen());
+		QCOMPARE(manager->managed.at(distant).layout->screen.data(), outer->screen());
+		QCOMPARE(fakeDesktop.active, source->hwnd());
+	}
+
 	void snapshotCanonicalizesPendingScrollingWithoutPlacement() {
 		manager->setLayout(QStringLiteral("scrolling"));
 		auto* a = add(1);
