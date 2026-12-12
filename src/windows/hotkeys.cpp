@@ -2053,7 +2053,13 @@ bool Hotkeys::setPolicyBinds(const QVariantList& binds, const QVariantList& rele
 	return HotkeyManager::instance()->applyPolicyBinds(binds, release, this);
 }
 
-void Hotkeys::clearPolicyBinds() { HotkeyManager::instance()->clearPolicyBinds(); }
+// Only the owning facade clears. A superseded generation's explicit
+// clear (QML destruction stops its controller) must not drop the new
+// owner's preset; the manager-level clear stays authoritative.
+void Hotkeys::clearPolicyBinds() {
+	auto* manager = HotkeyManager::instance();
+	if (manager->policyOwner == this) manager->clearPolicyBinds();
+}
 
 QVariantList Hotkeys::loadedBinds() const { return HotkeyManager::instance()->describeBinds(false); }
 

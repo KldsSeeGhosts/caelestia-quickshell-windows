@@ -1265,6 +1265,194 @@ private slots:
 		}
 	}
 
+	// A facade that no longer owns the policy must not clear the new
+	// owner's preset, whether it clears explicitly (the QML destruction
+	// path calls stop() -> clearPolicyBinds()) or is destroyed. Transfer by
+	// identical reapply and by a changed combined policy both move
+	// ownership. The manager-level clear stays authoritative.
+	void nonOwnerFacadeClearDoesNotDropTransferredPolicy() {
+		using namespace qs::windows::hotkeys;
+		auto* manager = HotkeyManager::instance();
+		auto captured = QStringList();
+		capturedLogSink = &captured;
+		const auto previousHandler = qInstallMessageHandler(captureLogMessage);
+		const auto restoreHandler = qScopeGuard([previousHandler] {
+			capturedLogSink = nullptr;
+			qInstallMessageHandler(previousHandler);
+		});
+		const auto restoreScrolling = qScopeGuard([] {
+			hotkey_fixture::tilingScrollingActive = false;
+		});
+		hotkey_fixture::tilingScrollingActive = true;
+
+		RoutingShortcut alpha("alpha"), beta("beta");
+		manager->registerShortcut(&alpha);
+		manager->registerShortcut(&beta);
+
+		const auto triggerFor = [manager](const KeyCombo& combo) -> qsizetype {
+			for (qsizetype i = 0; i < manager->triggers.size(); ++i) {
+				if (manager->triggers.at(i).combo == combo) return i;
+			}
+			return -1;
+		};
+		const auto comboFor = [](const QString& keys) {
+			auto combo = KeyCombo();
+			auto error = QString();
+			return parseKeys(keys, combo, error) ? combo : KeyCombo {.vk = 0xFF};
+		};
+		const auto policyKeys = [manager] {
+			auto keys = QStringList();
+			for (const auto& bind: manager->binds) {
+				if (bind.policy) keys.append(bind.keys);
+			}
+			keys.sort();
+			return keys;
+		};
+		const auto logContains = [&captured](const QString& text) {
+			return std::ranges::any_of(captured, [&text](const QString& message) {
+				return message.contains(text);
+			});
+		};
+
+		const QVariantList identical {
+		    policyEntry("Super+X", "alpha"),
+		    tilingEntry("Super+BracketLeft", "movefocus l"),
+		};
+		const QVariantList identicalReleases {"Super+N"};
+		const QStringList identicalKeys {"Super+BracketLeft", "Super+X"};
+
+		// Identical reapply transfers ownership without rebuilding routing.
+		auto* facadeA = new Hotkeys(nullptr);
+		auto* facadeB = new Hotkeys(nullptr);
+		QVERIFY(facadeA->setPolicyBinds(identical, identicalReleases));
+		QVERIFY(manager->policyOwner == static_cast<QObject*>(facadeA));
+		const auto identicalSerial = manager->serial;
+		QVERIFY(facadeB->setPolicyBinds(identical, identicalReleases));
+		QVERIFY(manager->policyOwner == static_cast<QObject*>(facadeB));
+		QCOMPARE(manager->serial, identicalSerial);
+
+		facadeA->clearPolicyBinds();
+		QVERIFY(manager->policyOwner == static_cast<QObject*>(facadeB));
+		QVERIFY(policyKeys() == identicalKeys);
+		QCOMPARE(manager->policyReleases.size(), 1);
+		QCOMPARE(manager->policyReleases.first().keys, QString("Super+N"));
+		QCOMPARE(manager->serial, identicalSerial);
+		QVERIFY(manager->policyApplied());
+
+		delete facadeA;
+		QVERIFY(manager->policyOwner == static_cast<QObject*>(facadeB));
+		QVERIFY(policyKeys() == identicalKeys);
+		QCOMPARE(manager->policyReleases.size(), 1);
+
+		const auto alphaTrigger = triggerFor(comboFor("Super+X"));
+		QVERIFY(alphaTrigger >= 0);
+		manager->onHookEvent(HookPressed, static_cast<quint32>(alphaTrigger), manager->serial);
+		manager->onHookEvent(HookReleased, static_cast<quint32>(alphaTrigger), manager->serial);
+		QCOMPARE(alpha.presses, 1);
+		QCOMPARE(alpha.releases, 1);
+		QVERIFY(manager->pressedGlobals.isEmpty());
+
+		captured.clear();
+		const auto leftTrigger = triggerFor(comboFor("Super+BracketLeft"));
+		QVERIFY(leftTrigger >= 0);
+		manager->onHookEvent(HookPressed, static_cast<quint32>(leftTrigger), manager->serial);
+		QVERIFY(logContains("No shell generation"));
+		QVERIFY(!logContains("stale tiling"));
+
+		// The owner still clears and tears down cleanly.
+		facadeB->clearPolicyBinds();
+		QVERIFY(manager->policyOwner == nullptr);
+		QVERIFY(policyKeys().isEmpty());
+		QVERIFY(manager->policyReleases.isEmpty());
+		QVERIFY(manager->triggers.isEmpty());
+		delete facadeB;
+		QVERIFY(manager->triggers.isEmpty());
+
+		// A changed combined policy takes ownership the same way.
+		const QVariantList changed {
+		    policyEntry("Super+Y", "beta"),
+		    tilingEntry("Super+BracketRight", "movefocus r"),
+		};
+		const QStringList changedKeys {"Super+BracketRight", "Super+Y"};
+		auto* facadeA2 = new Hotkeys(nullptr);
+		auto* facadeB2 = new Hotkeys(nullptr);
+		QVERIFY(facadeA2->setPolicyBinds(identical, identicalReleases));
+		QVERIFY(manager->policyOwner == static_cast<QObject*>(facadeA2));
+		QVERIFY(facadeB2->setPolicyBinds(changed, {"Super+M"}));
+		QVERIFY(manager->policyOwner == static_cast<QObject*>(facadeB2));
+		QVERIFY(policyKeys() == changedKeys);
+		QCOMPARE(manager->policyReleases.size(), 1);
+		QCOMPARE(manager->policyReleases.first().keys, QString("Super+M"));
+
+		facadeA2->clearPolicyBinds();
+		delete facadeA2;
+		QVERIFY(manager->policyOwner == static_cast<QObject*>(facadeB2));
+		QVERIFY(policyKeys() == changedKeys);
+		QCOMPARE(manager->policyReleases.size(), 1);
+		QCOMPARE(manager->policyReleases.first().keys, QString("Super+M"));
+
+		const auto betaTrigger = triggerFor(comboFor("Super+Y"));
+		QVERIFY(betaTrigger >= 0);
+		QVERIFY(triggerFor(comboFor("Super+X")) < 0);
+		manager->onHookEvent(HookPressed, static_cast<quint32>(betaTrigger), manager->serial);
+		manager->onHookEvent(HookReleased, static_cast<quint32>(betaTrigger), manager->serial);
+		QCOMPARE(beta.presses, 1);
+		QCOMPARE(beta.releases, 1);
+
+		captured.clear();
+		const auto rightTrigger = triggerFor(comboFor("Super+BracketRight"));
+		QVERIFY(rightTrigger >= 0);
+		QVERIFY(triggerFor(comboFor("Super+BracketLeft")) < 0);
+		manager->onHookEvent(HookPressed, static_cast<quint32>(rightTrigger), manager->serial);
+		QVERIFY(logContains("No shell generation"));
+		QVERIFY(!logContains("stale tiling"));
+
+		// A refused apply never takes ownership, so its clear is harmless.
+		auto* facadeRefused = new Hotkeys(nullptr);
+		const auto snapshotBefore = hotkey_fixture::snapshot;
+		const auto serialBefore = manager->serial;
+		QVERIFY(!facadeRefused->setPolicyBinds({policyEntry("Super+L", "beta")}));
+		QVERIFY(!facadeRefused->setPolicyBinds({tilingEntry("Super+BracketLeft", "movefocus r")}));
+		QVERIFY(manager->policyOwner == static_cast<QObject*>(facadeB2));
+		facadeRefused->clearPolicyBinds();
+		delete facadeRefused;
+		QVERIFY(manager->policyOwner == static_cast<QObject*>(facadeB2));
+		QVERIFY(policyKeys() == changedKeys);
+		QCOMPARE(manager->serial, serialBefore);
+		QVERIFY(hotkey_fixture::snapshot == snapshotBefore);
+		manager->onHookEvent(HookPressed, static_cast<quint32>(betaTrigger), manager->serial);
+		manager->onHookEvent(HookReleased, static_cast<quint32>(betaTrigger), manager->serial);
+		QCOMPARE(beta.presses, 2);
+		QCOMPARE(beta.releases, 2);
+
+		facadeB2->clearPolicyBinds();
+		QVERIFY(manager->policyOwner == nullptr);
+		QVERIFY(policyKeys().isEmpty());
+		delete facadeB2;
+		QVERIFY(manager->triggers.isEmpty());
+
+		// Manager-level clear remains authoritative over a facade owner,
+		// and a facade clear does not remove a manager-applied policy.
+		auto* facadeD = new Hotkeys(nullptr);
+		QVERIFY(facadeD->setPolicyBinds(identical, identicalReleases));
+		QVERIFY(manager->policyOwner == static_cast<QObject*>(facadeD));
+		manager->clearPolicyBinds();
+		QVERIFY(manager->policyOwner == nullptr);
+		QVERIFY(policyKeys().isEmpty());
+		delete facadeD;
+		QVERIFY(manager->triggers.isEmpty());
+
+		QVERIFY(manager->setPolicyBinds(changed, {"Super+M"}));
+		QVERIFY(manager->policyOwner == nullptr);
+		auto* facadeE = new Hotkeys(nullptr);
+		facadeE->clearPolicyBinds();
+		QVERIFY(policyKeys() == changedKeys);
+		delete facadeE;
+		QVERIFY(policyKeys() == changedKeys);
+		manager->clearPolicyBinds();
+		QVERIFY(policyKeys().isEmpty());
+	}
+
 	// Policy installed while Scrolling later disables or changes layout:
 	// every preset drops at execution with no dispatch and no fallback,
 	// while an ordinary user dispatch bind keeps its existing route.
