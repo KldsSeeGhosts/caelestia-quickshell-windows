@@ -1,3 +1,4 @@
+#include <limits>
 #include <tuple>
 
 #include <qlist.h>
@@ -122,6 +123,10 @@ private slots:
 	void hiddenWindowsAndPeekingRemoval();
 	void nonzeroAndNegativeOriginViewportsAndMultiMonitor();
 	void insertionEdgesAndReorderPreservation();
+	void pixelScrollWideColumnsContinuousAndManagerRefresh();
+	void pixelScrollAdjacentMonitorsPreventSpillAndAccumulate();
+	void pixelScrollMixedWidthsAndClearingInvariants();
+	void pixelScrollStatePersistenceAndOvershootBounds();
 };
 
 void TestTilingLayout::restorePlanning_data() {
@@ -941,9 +946,44 @@ void TestTilingLayout::scrollingByColumnsAndPixels() {
 	fill(wide, {A, B});
 	wide.setColumnWidth(A, 1.0, false);
 	wide.setColumnWidth(B, 1.0, false);
+	wide.compute(AREA);
 	QVERIFY(wide.scrollBy(300));
+	wide.compute(AREA);
+	QCOMPARE(wide.active(), A);
+	QCOMPARE(wide.view(), 300);
+	QVERIFY(!wide.isParked(A));
+	QVERIFY(!wide.isParked(B));
+	QCOMPARE(wide.box(A), QRect(-300, 0, 1000, 800));
+	QCOMPARE(wide.box(B), QRect(700, 0, 1000, 800));
+
+	QVERIFY(wide.scrollBy(300));
+	wide.compute(AREA);
+	QCOMPARE(wide.active(), B);
+	QCOMPARE(wide.view(), 600);
+	QCOMPARE(wide.box(A), QRect(-600, 0, 1000, 800));
+	QCOMPARE(wide.box(B), QRect(400, 0, 1000, 800));
+
+	QVERIFY(wide.scrollBy(400));
+	wide.compute(AREA);
+	QCOMPARE(wide.active(), B);
+	QCOMPARE(wide.view(), 1000);
+	QVERIFY(wide.isParked(A));
+	QCOMPARE(wide.box(B), QRect(0, 0, 1000, 800));
+
+	QVERIFY(wide.scrollBy(-300));
+	wide.compute(AREA);
+	QCOMPARE(wide.active(), B);
+	QCOMPARE(wide.view(), 700);
+	QVERIFY(wide.scrollBy(-300));
+	wide.compute(AREA);
+	QCOMPARE(wide.active(), A);
+	QCOMPARE(wide.view(), 400);
+	QVERIFY(wide.scrollBy(-400));
+	wide.compute(AREA);
 	QCOMPARE(wide.active(), A);
 	QCOMPARE(wide.view(), 0);
+	QVERIFY(wide.isParked(B));
+	QCOMPARE(wide.box(A), QRect(0, 0, 1000, 800));
 }
 
 void TestTilingLayout::resizingAndEdges() {
@@ -1816,6 +1856,734 @@ void TestTilingLayout::insertionEdgesAndReorderPreservation() {
 	layout.compute(AREA);
 	QVERIFY(!layout.isParked(C));
 	QCOMPARE(layout.box(C), QRect(500, 400, 500, 400));
+}
+
+void TestTilingLayout::pixelScrollWideColumnsContinuousAndManagerRefresh() {
+	auto managerRefresh = [](ScrollingLayout& layout,
+	                         const QRect& area,
+	                         const QList<QRect>& others,
+	                         CenterMode mode,
+	                         int gapsIn,
+	                         int gapsOut) {
+		Options opts;
+		opts.centerMode = mode;
+		layout.configure(opts);
+		layout.setGaps(gapsIn, gapsOut);
+		layout.setMonitors(area, others);
+		for (auto id: layout.ids()) layout.setHidden(id, layout.isHidden(id));
+		layout.compute(area);
+		// Manager onFocusChanged/settle calls activate() with the active window.
+		QVERIFY(!layout.activate(layout.active()));
+		layout.compute(area);
+	};
+
+	// Repeated pixel scroll across 3 full-width columns in all centering modes with manager settle/compute/activate calls between steps.
+	for (auto mode: {CenterMode::Overflow, CenterMode::Always, CenterMode::Never}) {
+		ScrollingLayout layout;
+		setup(layout, {}, mode);
+		fill(layout, {A, B, C});
+		layout.setColumnWidth(A, 1.0, false);
+		layout.setColumnWidth(B, 1.0, false);
+		layout.setColumnWidth(C, 1.0, false);
+		layout.activate(A);
+		managerRefresh(layout, AREA, {}, mode, 0, 0);
+
+		const QList<std::pair<int, Id>> forwardExpected {
+		    {300, A},
+		    {600, B},
+		    {900, B},
+		    {1200, B},
+		    {1500, C},
+		    {1800, C},
+		    {2000, C},
+		};
+		for (const auto& [expectedView, expectedActive]: forwardExpected) {
+			QVERIFY(layout.scrollBy(300));
+			managerRefresh(layout, AREA, {}, mode, 0, 0);
+			QCOMPARE(layout.view(), expectedView);
+			QCOMPARE(layout.active(), expectedActive);
+			QVERIFY(!layout.isParked(expectedActive));
+			QVERIFY(touches(layout.box(expectedActive), AREA));
+		}
+
+		const QList<std::pair<int, Id>> backwardExpected {
+		    {1700, C},
+		    {1400, B},
+		    {1100, B},
+		    {800, B},
+		    {500, A},
+		    {200, A},
+		    {0, A},
+		};
+		for (const auto& [expectedView, expectedActive]: backwardExpected) {
+			QVERIFY(layout.scrollBy(-300));
+			managerRefresh(layout, AREA, {}, mode, 0, 0);
+			QCOMPARE(layout.view(), expectedView);
+			QCOMPARE(layout.active(), expectedActive);
+			QVERIFY(!layout.isParked(expectedActive));
+			QVERIFY(touches(layout.box(expectedActive), AREA));
+		}
+	}
+
+	// Direction reversal mid-transition across wide columns shifts focus cleanly without snapping back.
+	{
+		ScrollingLayout layout;
+		setup(layout);
+		fill(layout, {A, B});
+		layout.setColumnWidth(A, 1.0, false);
+		layout.setColumnWidth(B, 1.0, false);
+		layout.compute(AREA);
+
+		QVERIFY(layout.scrollBy(300));
+		layout.compute(AREA);
+		QCOMPARE(layout.view(), 300);
+		QCOMPARE(layout.active(), A);
+
+		QVERIFY(layout.scrollBy(200));
+		layout.compute(AREA);
+		QCOMPARE(layout.view(), 500);
+		QCOMPARE(layout.active(), B);
+
+		QVERIFY(layout.scrollBy(-1));
+		layout.compute(AREA);
+		QCOMPARE(layout.view(), 499);
+		QCOMPARE(layout.active(), A);
+
+		QVERIFY(layout.scrollBy(-200));
+		layout.compute(AREA);
+		QCOMPARE(layout.view(), 299);
+		QCOMPARE(layout.active(), A);
+	}
+
+	// Stacked full-width columns preserve each column's focused row across midpoint focus transfer.
+	{
+		ScrollingLayout layout;
+		setup(layout);
+		layout.insert(A, 0, nullptr);
+		layout.insert(B, A, nullptr, Edge::Bottom);
+		layout.insert(C, A, nullptr, Edge::Right);
+		layout.insert(D, C, nullptr, Edge::Bottom);
+		layout.setColumnWidth(A, 1.0, false);
+		layout.setColumnWidth(C, 1.0, false);
+		layout.activate(D);
+		layout.activate(B);
+		layout.compute(AREA);
+		QCOMPARE(layout.active(), B);
+
+		QVERIFY(layout.scrollBy(300));
+		layout.compute(AREA);
+		QCOMPARE(layout.active(), B);
+		QCOMPARE(layout.view(), 300);
+
+		QVERIFY(layout.scrollBy(300));
+		layout.compute(AREA);
+		QCOMPARE(layout.active(), D);
+		QCOMPARE(layout.view(), 600);
+
+		QVERIFY(layout.scrollBy(-200));
+		layout.compute(AREA);
+		QCOMPARE(layout.active(), B);
+		QCOMPARE(layout.view(), 400);
+	}
+
+	// Wide 0.6 columns in CenterMode::Always slide continuously across the midpoint when safe.
+	{
+		ScrollingLayout layout;
+		setup(layout, {}, CenterMode::Always);
+		fill(layout, {A, B});
+		layout.setColumnWidth(A, 0.6, false);
+		layout.setColumnWidth(B, 0.6, false);
+		layout.activate(A);
+		layout.compute(AREA);
+		QCOMPARE(layout.view(), -200);
+
+		QVERIFY(layout.scrollBy(150));
+		layout.compute(AREA);
+		QCOMPARE(layout.view(), -50);
+		QCOMPARE(layout.active(), A);
+
+		QVERIFY(layout.scrollBy(150));
+		layout.compute(AREA);
+		QCOMPARE(layout.view(), 100);
+		QCOMPARE(layout.active(), B);
+
+		QVERIFY(layout.scrollBy(150));
+		layout.compute(AREA);
+		QCOMPARE(layout.view(), 250);
+		QCOMPARE(layout.active(), B);
+
+		QVERIFY(layout.scrollBy(150));
+		layout.compute(AREA);
+		QCOMPARE(layout.view(), 400);
+		QCOMPARE(layout.active(), B);
+	}
+}
+
+void TestTilingLayout::pixelScrollAdjacentMonitorsPreventSpillAndAccumulate() {
+	const QRect leftMon(-1000, 0, 1000, 800);
+	const QRect rightMon(1000, 0, 1000, 800);
+	const QRect topMon(0, -800, 1000, 800);
+	const QRect bottomMon(0, 800, 1000, 800);
+
+	auto verifySafe = [](const ScrollingLayout& layout,
+	                     const QRect& area,
+	                     const QList<QRect>& others,
+	                     int gapsIn) {
+		const auto active = layout.active();
+		QVERIFY(active != 0);
+		QVERIFY(!layout.isParked(active));
+		const auto activeFrame = layout.box(active).adjusted(gapsIn, gapsIn, -gapsIn, -gapsIn);
+		QVERIFY(touches(activeFrame, area));
+		for (auto id: layout.ids()) {
+			if (layout.isHidden(id)) continue;
+			const auto frame = layout.box(id).adjusted(gapsIn, gapsIn, -gapsIn, -gapsIn);
+			for (const auto& other: others) {
+				QVERIFY2(!touches(frame, other), "window spilled onto adjacent monitor");
+			}
+		}
+	};
+
+	// Left-only, right-only, and both left+right adjacent monitors block spilling partial views
+	// and accumulate intentional deltas to advance discretely in both directions across all centering modes.
+	const QList<QList<QRect>> horizontalTopologies {
+	    {leftMon},
+	    {rightMon},
+	    {leftMon, rightMon},
+	};
+	for (const auto& others: horizontalTopologies) {
+		for (auto mode: {CenterMode::Overflow, CenterMode::Always, CenterMode::Never}) {
+			ScrollingLayout layout;
+			setup(layout, others, mode);
+			fill(layout, {A, B, C});
+			layout.setColumnWidth(A, 1.0, false);
+			layout.setColumnWidth(B, 1.0, false);
+			layout.setColumnWidth(C, 1.0, false);
+			layout.activate(A);
+			layout.compute(AREA);
+			verifySafe(layout, AREA, others, 0);
+
+			// +300 accumulates carry while staying safely at A; manager refresh preserves carry; second +300 advances to B.
+			QVERIFY(layout.scrollBy(300));
+			Options opts;
+			opts.centerMode = mode;
+			layout.configure(opts);
+			layout.setGaps(0, 0);
+			layout.setMonitors(AREA, others);
+			for (auto id: layout.ids()) layout.setHidden(id, false);
+			layout.compute(AREA);
+			QVERIFY(!layout.activate(A));
+			layout.compute(AREA);
+			QCOMPARE(layout.active(), A);
+			QCOMPARE(layout.view(), 0);
+			verifySafe(layout, AREA, others, 0);
+
+			QVERIFY(layout.scrollBy(300));
+			layout.compute(AREA);
+			QCOMPARE(layout.active(), B);
+			QCOMPARE(layout.view(), 1000);
+			verifySafe(layout, AREA, others, 0);
+
+			// Continue forward to C in two +300 steps.
+			QVERIFY(layout.scrollBy(300));
+			layout.compute(AREA);
+			QCOMPARE(layout.active(), B);
+			QCOMPARE(layout.view(), 1000);
+			verifySafe(layout, AREA, others, 0);
+
+			QVERIFY(layout.scrollBy(300));
+			layout.compute(AREA);
+			QCOMPARE(layout.active(), C);
+			QCOMPARE(layout.view(), 2000);
+			verifySafe(layout, AREA, others, 0);
+
+			// Reverse from C back to B and A in two -300 steps each.
+			QVERIFY(layout.scrollBy(-300));
+			layout.compute(AREA);
+			QCOMPARE(layout.active(), C);
+			QCOMPARE(layout.view(), 2000);
+			verifySafe(layout, AREA, others, 0);
+
+			QVERIFY(layout.scrollBy(-300));
+			layout.compute(AREA);
+			QCOMPARE(layout.active(), B);
+			QCOMPARE(layout.view(), 1000);
+			verifySafe(layout, AREA, others, 0);
+
+			QVERIFY(layout.scrollBy(-300));
+			layout.compute(AREA);
+			QCOMPARE(layout.active(), B);
+			QCOMPARE(layout.view(), 1000);
+			verifySafe(layout, AREA, others, 0);
+
+			QVERIFY(layout.scrollBy(-300));
+			layout.compute(AREA);
+			QCOMPARE(layout.active(), A);
+			QCOMPARE(layout.view(), 0);
+			verifySafe(layout, AREA, others, 0);
+		}
+	}
+
+	// Direction reversal during discrete carry resets stale carry cleanly in both directions.
+	{
+		ScrollingLayout layout;
+		setup(layout, {leftMon, rightMon});
+		fill(layout, {A, B});
+		layout.setColumnWidth(A, 1.0, false);
+		layout.setColumnWidth(B, 1.0, false);
+		layout.compute(AREA);
+
+		QVERIFY(layout.scrollBy(300)); // carry = +300
+		layout.compute(AREA);
+		QCOMPARE(layout.active(), A);
+		QVERIFY(layout.scrollBy(-100)); // reverses and clears carry
+		layout.compute(AREA);
+		QCOMPARE(layout.active(), A);
+		QCOMPARE(layout.view(), 0);
+		QVERIFY(layout.scrollBy(300)); // must start fresh at +300 (< 500), not +600
+		layout.compute(AREA);
+		QCOMPARE(layout.active(), A);
+		QCOMPARE(layout.view(), 0);
+		QVERIFY(layout.scrollBy(300)); // now reaches +600 -> advances to B
+		layout.compute(AREA);
+		QCOMPARE(layout.active(), B);
+		QCOMPARE(layout.view(), 1000);
+
+		// Symmetric reversal check from B.
+		QVERIFY(layout.scrollBy(-300)); // carry = -300
+		QVERIFY(layout.scrollBy(100));  // clears carry
+		QVERIFY(layout.scrollBy(-300)); // fresh -300 (< 500)
+		layout.compute(AREA);
+		QCOMPARE(layout.active(), B);
+		QVERIFY(layout.scrollBy(-300)); // reaches -600 -> advances to A
+		layout.compute(AREA);
+		QCOMPARE(layout.active(), A);
+		QCOMPARE(layout.view(), 0);
+	}
+
+	// Top and bottom adjacent monitors do NOT obstruct horizontal peeking, so continuous scroll remains enabled.
+	{
+		const QList<QRect> verticalOthers {topMon, bottomMon};
+		ScrollingLayout layout;
+		setup(layout, verticalOthers);
+		fill(layout, {A, B});
+		layout.setColumnWidth(A, 1.0, false);
+		layout.setColumnWidth(B, 1.0, false);
+		layout.compute(AREA);
+
+		QVERIFY(layout.scrollBy(300));
+		layout.compute(AREA);
+		QCOMPARE(layout.view(), 300);
+		QCOMPARE(layout.active(), A);
+		QVERIFY(!layout.isParked(A));
+		QVERIFY(!layout.isParked(B));
+		verifySafe(layout, AREA, verticalOthers, 0);
+
+		QVERIFY(layout.scrollBy(300));
+		layout.compute(AREA);
+		QCOMPARE(layout.view(), 600);
+		QCOMPARE(layout.active(), B);
+		verifySafe(layout, AREA, verticalOthers, 0);
+	}
+
+	// Nonzero/negative monitor origin with outer/inner gaps and small steps never lose progress or spill.
+	{
+		const QRect area(-2560, -1440, 1200, 800);
+		const QRect leftAdj(-4480, -1440, 1920, 1080);
+		const QRect rightAdj(-1360, -1440, 1920, 1080);
+		const QList<QRect> others {leftAdj}; // left-only with gapsOut=10 exercises small-step transition into left monitor
+
+		ScrollingLayout layout;
+		Options opts;
+		opts.centerMode = CenterMode::Overflow;
+		layout.configure(opts);
+		layout.setGaps(5, 10);
+		layout.setMonitors(area, others);
+		layout.compute(area);
+		layout.insert(A, 0, nullptr);
+		layout.insert(B, A, nullptr);
+		layout.setColumnWidth(A, 1.0, false);
+		layout.setColumnWidth(B, 1.0, false);
+		layout.activate(A);
+		layout.compute(area);
+
+		// Tiny +5px steps must never loop at the gapsOut boundary; they must reach B without spilling.
+		for (int i = 0; i < 130 && layout.active() != B; i++) {
+			QVERIFY(layout.scrollBy(5));
+			layout.compute(area);
+			verifySafe(layout, area, others, 5);
+		}
+		QCOMPARE(layout.active(), B);
+
+		// Both sides present with gaps: symmetric forward and backward progression.
+		const QList<QRect> both {leftAdj, rightAdj};
+		layout.setMonitors(area, both);
+		layout.activate(A);
+		layout.compute(area);
+		for (int i = 0; i < 6 && layout.active() != B; i++) {
+			QVERIFY(layout.scrollBy(200));
+			layout.compute(area);
+			verifySafe(layout, area, both, 5);
+		}
+		QCOMPARE(layout.active(), B);
+		for (int i = 0; i < 6 && layout.active() != A; i++) {
+			QVERIFY(layout.scrollBy(-200));
+			layout.compute(area);
+			verifySafe(layout, area, both, 5);
+		}
+		QCOMPARE(layout.active(), A);
+	}
+}
+
+void TestTilingLayout::pixelScrollMixedWidthsAndClearingInvariants() {
+	const QList<QRect> adjacent {QRect(-1000, 0, 1000, 800), QRect(1000, 0, 1000, 800)};
+
+	// Mixed widths (0.4 / 1.0 / 0.4) progress symmetrically in both directions in continuous and discrete modes.
+	{
+		ScrollingLayout continuous;
+		setup(continuous);
+		fill(continuous, {A, B, C});
+		continuous.setColumnWidth(A, 0.4, false);
+		continuous.setColumnWidth(B, 1.0, false);
+		continuous.setColumnWidth(C, 0.4, false);
+		continuous.activate(A);
+		continuous.compute(AREA);
+		QCOMPARE(continuous.view(), 0);
+
+		for (int expectedView: {100, 200, 300, 400, 500, 600, 700, 800}) {
+			QVERIFY(continuous.scrollBy(100));
+			continuous.compute(AREA);
+			QCOMPARE(continuous.view(), expectedView);
+			QVERIFY(!continuous.isParked(continuous.active()));
+		}
+		QCOMPARE(continuous.active(), C);
+
+		for (int expectedView: {700, 600, 500, 400, 300, 200, 100, 0}) {
+			QVERIFY(continuous.scrollBy(-100));
+			continuous.compute(AREA);
+			QCOMPARE(continuous.view(), expectedView);
+			QVERIFY(!continuous.isParked(continuous.active()));
+		}
+		QCOMPARE(continuous.active(), A);
+	}
+	{
+		ScrollingLayout discrete;
+		setup(discrete, adjacent);
+		fill(discrete, {A, B, C});
+		discrete.setColumnWidth(A, 0.4, false);
+		discrete.setColumnWidth(B, 1.0, false);
+		discrete.setColumnWidth(C, 0.4, false);
+		discrete.activate(A);
+		discrete.compute(AREA);
+
+		// A -> B distance is 400 (threshold 200); B -> C distance is 400 (threshold 200).
+		QVERIFY(discrete.scrollBy(150));
+		discrete.compute(AREA);
+		QCOMPARE(discrete.active(), A);
+		QVERIFY(discrete.scrollBy(150));
+		discrete.compute(AREA);
+		QCOMPARE(discrete.active(), B);
+		QCOMPARE(discrete.view(), 400);
+
+		QVERIFY(discrete.scrollBy(150));
+		discrete.compute(AREA);
+		QCOMPARE(discrete.active(), B);
+		QVERIFY(discrete.scrollBy(150));
+		discrete.compute(AREA);
+		QCOMPARE(discrete.active(), C);
+		QCOMPARE(discrete.view(), 800);
+
+		// Symmetric return C -> B -> A with -150 steps.
+		QVERIFY(discrete.scrollBy(-150));
+		discrete.compute(AREA);
+		QCOMPARE(discrete.active(), C);
+		QVERIFY(discrete.scrollBy(-150));
+		discrete.compute(AREA);
+		QCOMPARE(discrete.active(), B);
+		QCOMPARE(discrete.view(), 400);
+
+		QVERIFY(discrete.scrollBy(-150));
+		discrete.compute(AREA);
+		QCOMPARE(discrete.active(), B);
+		QVERIFY(discrete.scrollBy(-150));
+		discrete.compute(AREA);
+		QCOMPARE(discrete.active(), A);
+		QCOMPARE(discrete.view(), 0);
+	}
+
+	// Helper verifying that a non-pixel operation clears stale +300 carry on full-width dual-monitor columns.
+	auto assertCarryCleared = [&](const auto& action) {
+		ScrollingLayout layout;
+		setup(layout, adjacent);
+		fill(layout, {A, B});
+		layout.setColumnWidth(A, 1.0, false);
+		layout.setColumnWidth(B, 1.0, false);
+		layout.activate(A);
+		layout.compute(AREA);
+
+		QVERIFY(layout.scrollBy(300)); // prime carry = +300
+		layout.compute(AREA);
+		QCOMPARE(layout.active(), A);
+
+		action(layout);
+		layout.compute(AREA);
+
+		// After the action, a single +300 must NOT advance from A to B if carry was cleared.
+		QCOMPARE(layout.active(), A);
+		QVERIFY(layout.scrollBy(300));
+		layout.compute(AREA);
+		QCOMPARE(layout.active(), A);
+	};
+
+	assertCarryCleared([](ScrollingLayout& l) {
+		QVERIFY(l.activate(B));
+		QVERIFY(l.activate(A));
+	});
+	assertCarryCleared([](ScrollingLayout& l) {
+		QVERIFY(l.scrollColumns(1));
+		QVERIFY(l.scrollColumns(-1));
+	});
+	assertCarryCleared([](ScrollingLayout& l) {
+		QVERIFY(l.center(A)); // explicit center on already-active column clears carry
+	});
+	assertCarryCleared([](ScrollingLayout& l) {
+		QVERIFY(l.setColumnWidth(A, 1.0, false));
+	});
+	assertCarryCleared([](ScrollingLayout& l) {
+		QVERIFY(l.fit(A, FitMode::Active));
+	});
+	assertCarryCleared([](ScrollingLayout& l) {
+		l.setHidden(B, true);
+		l.setHidden(B, false);
+	});
+	assertCarryCleared([](ScrollingLayout& l) {
+		QVERIFY(l.moveEdge(A, Edge::Right, 1000));
+	});
+	assertCarryCleared([](ScrollingLayout& l) {
+		Options opts;
+		opts.centerMode = CenterMode::Never;
+		l.configure(opts);
+		opts.centerMode = CenterMode::Overflow;
+		l.configure(opts);
+	});
+	assertCarryCleared([](ScrollingLayout& l) {
+		l.compute(QRect(0, 0, 1200, 800));
+		l.compute(AREA);
+	});
+
+	// Hidden middle full-width column is skipped cleanly by incremental pixel scrolling.
+	{
+		ScrollingLayout layout;
+		setup(layout, adjacent);
+		fill(layout, {A, B, C});
+		layout.setColumnWidth(A, 1.0, false);
+		layout.setColumnWidth(B, 1.0, false);
+		layout.setColumnWidth(C, 1.0, false);
+		layout.setHidden(B, true);
+		layout.activate(A);
+		layout.compute(AREA);
+
+		QVERIFY(layout.scrollBy(300));
+		layout.compute(AREA);
+		QCOMPARE(layout.active(), A);
+		QVERIFY(layout.scrollBy(300));
+		layout.compute(AREA);
+		QCOMPARE(layout.active(), C);
+		QCOMPARE(layout.view(), 1000);
+	}
+
+	// Removing the active column during a safe partial view settles the remaining column cleanly.
+	{
+		ScrollingLayout layout;
+		setup(layout);
+		fill(layout, {A, B});
+		layout.setColumnWidth(A, 1.0, false);
+		layout.setColumnWidth(B, 1.0, false);
+		layout.compute(AREA);
+
+		QVERIFY(layout.scrollBy(300));
+		layout.compute(AREA);
+		QCOMPARE(layout.view(), 300);
+
+		layout.remove(A);
+		layout.compute(AREA);
+		QCOMPARE(layout.active(), B);
+		QCOMPARE(layout.view(), 0);
+		QCOMPARE(layout.box(B), AREA);
+	}
+
+	// Adding an adjacent monitor while parked at a safe partial view immediately settles on compute.
+	{
+		ScrollingLayout layout;
+		setup(layout);
+		fill(layout, {A, B});
+		layout.setColumnWidth(A, 1.0, false);
+		layout.setColumnWidth(B, 1.0, false);
+		layout.compute(AREA);
+
+		QVERIFY(layout.scrollBy(300));
+		layout.compute(AREA);
+		QCOMPARE(layout.view(), 300);
+
+		layout.setMonitors(AREA, {QRect(1000, 0, 1000, 800)});
+		layout.compute(AREA);
+		QCOMPARE(layout.active(), A);
+		QCOMPARE(layout.view(), 0);
+		QVERIFY(layout.isParked(B));
+		QVERIFY(!touches(layout.box(B), QRect(1000, 0, 1000, 800)));
+	}
+
+	// Dragging right edge of an active wide column past the viewport still fits active instead of leaving it partial.
+	{
+		ScrollingLayout layout;
+		setup(layout);
+		fill(layout, {A, B});
+		layout.setColumnWidth(A, 0.7, false);
+		layout.setColumnWidth(B, 0.6, false);
+		layout.activate(B);
+		layout.compute(AREA);
+		QCOMPARE(layout.box(B), QRect(400, 0, 600, 800));
+
+		QVERIFY(layout.moveEdge(B, Edge::Right, 1100));
+		layout.compute(AREA);
+		QCOMPARE(layout.active(), B);
+		QCOMPARE(layout.box(B), QRect(300, 0, 700, 800));
+	}
+}
+
+void TestTilingLayout::pixelScrollStatePersistenceAndOvershootBounds() {
+	const QList<QRect> adjacent {QRect(-1000, 0, 1000, 800), QRect(1000, 0, 1000, 800)};
+
+	// Discrete carry is never persisted in layout state; restored layout starts with zero carry and settled view.
+	{
+		ScrollingLayout layout;
+		setup(layout, adjacent);
+		fill(layout, {A, B});
+		layout.setColumnWidth(A, 1.0, false);
+		layout.setColumnWidth(B, 1.0, false);
+		layout.compute(AREA);
+
+		QVERIFY(layout.scrollBy(300));
+		layout.compute(AREA);
+		QCOMPARE(layout.view(), 0);
+
+		const QHash<Id, Id> tokens {{A, 101}, {B, 102}};
+		const QHash<Id, Id> live {{101, A}, {102, B}};
+		const auto state = layout.saveState(tokens);
+		QCOMPARE(state.value(QStringLiteral("offset")).toInt(), 0);
+
+		auto restored = LayoutEngine::restoreState(qs::windows::tiling::Kind::Scrolling, state, live);
+		auto& restoredScroll = static_cast<ScrollingLayout&>(*restored);
+		Options opts;
+		restoredScroll.configure(opts);
+		restoredScroll.setGaps(0, 0);
+		restoredScroll.setMonitors(AREA, adjacent);
+		restoredScroll.compute(AREA);
+		QCOMPARE(restoredScroll.active(), A);
+		QCOMPARE(restoredScroll.view(), 0);
+
+		// One +300 on restored layout must not advance because transient carry was not persisted.
+		QVERIFY(restoredScroll.scrollBy(300));
+		restoredScroll.compute(AREA);
+		QCOMPARE(restoredScroll.active(), A);
+		QCOMPARE(restoredScroll.view(), 0);
+	}
+
+	// Restoring a single-monitor partial offset onto a layout with an adjacent monitor settles immediately.
+	{
+		ScrollingLayout single;
+		setup(single);
+		fill(single, {A, B});
+		single.setColumnWidth(A, 1.0, false);
+		single.setColumnWidth(B, 1.0, false);
+		single.compute(AREA);
+		QVERIFY(single.scrollBy(300));
+		single.compute(AREA);
+		QCOMPARE(single.view(), 300);
+
+		const QHash<Id, Id> tokens {{A, 101}, {B, 102}};
+		const QHash<Id, Id> live {{101, A}, {102, B}};
+		const auto state = single.saveState(tokens);
+
+		auto restored = LayoutEngine::restoreState(qs::windows::tiling::Kind::Scrolling, state, live);
+		auto& dual = static_cast<ScrollingLayout&>(*restored);
+		Options opts;
+		dual.configure(opts);
+		dual.setGaps(0, 0);
+		dual.setMonitors(AREA, {QRect(1000, 0, 1000, 800)});
+		dual.compute(AREA);
+		QCOMPARE(dual.active(), A);
+		QCOMPARE(dual.view(), 0);
+		QVERIFY(dual.isParked(B));
+		QVERIFY(!touches(dual.box(B), QRect(1000, 0, 1000, 800)));
+	}
+
+	// Restoring a non-dominant or offscreen offset settles active back into full view.
+	{
+		ScrollingLayout layout;
+		setup(layout);
+		fill(layout, {A, B});
+		layout.setColumnWidth(A, 1.0, false);
+		layout.setColumnWidth(B, 1.0, false);
+		layout.compute(AREA);
+
+		const QHash<Id, Id> tokens {{A, 101}, {B, 102}};
+		const QHash<Id, Id> live {{101, A}, {102, B}};
+		for (int badOffset: {700, 1500, -500}) {
+			auto state = layout.saveState(tokens);
+			state.insert(QStringLiteral("offset"), badOffset);
+			auto restored = LayoutEngine::restoreState(qs::windows::tiling::Kind::Scrolling, state, live);
+			auto& scroll = static_cast<ScrollingLayout&>(*restored);
+			Options opts;
+			scroll.configure(opts);
+			scroll.setGaps(0, 0);
+			scroll.setMonitors(AREA, {});
+			scroll.compute(AREA);
+			QCOMPARE(scroll.active(), A);
+			QCOMPARE(scroll.view(), 0);
+			QCOMPARE(scroll.box(A), AREA);
+		}
+	}
+
+	// Wall overshoot accumulates no carry and extreme deltas clamp without signed overflow.
+	{
+		ScrollingLayout layout;
+		setup(layout, adjacent);
+		fill(layout, {A, B, C});
+		layout.setColumnWidth(A, 1.0, false);
+		layout.setColumnWidth(B, 1.0, false);
+		layout.setColumnWidth(C, 1.0, false);
+		layout.compute(AREA);
+
+		// Overshoot left wall repeatedly, then scroll right.
+		for (int i = 0; i < 5; i++) QVERIFY(layout.scrollBy(-300));
+		layout.compute(AREA);
+		QCOMPARE(layout.active(), A);
+		QCOMPARE(layout.view(), 0);
+
+		QVERIFY(layout.scrollBy(300));
+		layout.compute(AREA);
+		QCOMPARE(layout.active(), A);
+		QVERIFY(layout.scrollBy(300));
+		layout.compute(AREA);
+		QCOMPARE(layout.active(), B);
+		QCOMPARE(layout.view(), 1000);
+
+		// Extreme positive and negative deltas clamp cleanly to strip ends without overflow.
+		QVERIFY(layout.scrollBy(std::numeric_limits<int>::max()));
+		layout.compute(AREA);
+		QCOMPARE(layout.active(), C);
+		QCOMPARE(layout.view(), 2000);
+
+		for (int i = 0; i < 5; i++) QVERIFY(layout.scrollBy(300));
+		layout.compute(AREA);
+		QCOMPARE(layout.active(), C);
+		QCOMPARE(layout.view(), 2000);
+
+		QVERIFY(layout.scrollBy(std::numeric_limits<int>::min()));
+		layout.compute(AREA);
+		QCOMPARE(layout.active(), A);
+		QCOMPARE(layout.view(), 0);
+	}
 }
 
 QTEST_APPLESS_MAIN(TestTilingLayout)
