@@ -492,7 +492,7 @@ private:
 	    QScreen* screen,
 	    const QHash<TrackedWindow*, State>* cachedStates = nullptr
 	) const;
-	void settle(Layout* layout, bool interactive = false, bool animate = false);
+	void settle(Layout* layout, TrackedWindow* origin = nullptr, bool animate = false);
 	void refocus(Layout* layout);
 	bool focusIdleStrip();
 	void markOffscreen(Managed& m, bool offscreen, const QRect& restore);
@@ -607,6 +607,12 @@ private:
 	QSet<Layout*> motionLayouts;
 	QHash<TrackedWindow*, tiling::PlacementIdentity> unverified;
 	QPointer<TrackedWindow> lastBorderFocused;
+	// Activation is asynchronous. Continue scrolling the requested column
+	// only while the foreground still names the source of that request.
+	struct {
+		QPointer<TrackedWindow> origin;
+		QPointer<TrackedWindow> target;
+	} pendingScrollFocus;
 	bool borderRetryNeeded = false;
 	TrackedWindow* dragging = nullptr;
 	Drag drag;

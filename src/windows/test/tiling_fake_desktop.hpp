@@ -584,9 +584,10 @@ public:
 		emit this->fullscreenChanged();
 	}
 	int desktop() const { return fakeWindow(handle).desktop; }
-	void activate() {
+	bool activate() {
 		if (!fakeDesktop.activations) qFatal("Unexpected focus mutation in fixture");
 		fakeDesktop.activations->append(handle);
+		return true;
 	}
 signals:
 	void minimizedChanged();

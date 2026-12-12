@@ -1144,6 +1144,7 @@ void TilingManager::stop() {
 	}
 
 	this->managed.clear();
+	this->pendingScrollFocus = {};
 	this->layouts.clear();
 	this->dirtyWindows.clear();
 	this->dirtyLayouts.clear();
@@ -1416,6 +1417,9 @@ void TilingManager::manage(TrackedWindow* window) {
 void TilingManager::unmanage(TrackedWindow* window) {
 	auto iter = this->managed.find(window);
 	if (iter == this->managed.end()) return;
+	if (window == this->pendingScrollFocus.origin || window == this->pendingScrollFocus.target) {
+		this->pendingScrollFocus = {};
+	}
 
 	auto* from = iter->second.layout;
 	auto refocus = from != nullptr && from->lastFocused == window
@@ -2983,27 +2987,24 @@ void TilingManager::prepareScrolling(
 }
 
 tiling::ScrollingLayout* TilingManager::scrollingFor(TrackedWindow* window, Layout** layout) {
-	auto iter = this->managed.find(window);
-	if (iter == this->managed.end() || iter->second.layout == nullptr) return nullptr;
+	auto* m = this->tiledWindow(window);
+	if (m == nullptr) return nullptr;
+	auto* scroll = TilingManager::scrollingOf(m->layout);
+	if (scroll == nullptr) return nullptr;
 
-	auto& m = iter->second;
-	auto* scroll = TilingManager::scrollingOf(m.layout);
-	if (scroll == nullptr || this->classifyInteractive(window) != InteractiveTarget::Tiled) return nullptr;
-
-	*layout = m.layout;
-	this->prepareScrolling(m.layout);
-	if (scroll->active() != idOf(window)) scroll->activate(idOf(window));
+	*layout = m->layout;
+	this->prepareScrolling(*layout);
 	return scroll;
 }
 
-void TilingManager::settle(Layout* layout, bool interactive, bool animate) {
+void TilingManager::settle(Layout* layout, TrackedWindow* origin, bool animate) {
 	auto* scroll = TilingManager::scrollingOf(layout);
 	if (scroll == nullptr) return;
 
 	this->prepareScrolling(layout);
 	auto rects = monitorRects(monitorForScreen(layout->screen));
 	if (rects.valid) scroll->compute(rects.work);
-	if (interactive) this->markLayoutInteractive(layout, animate);
+	if (origin != nullptr) this->markLayoutInteractive(layout, animate);
 	else this->markLayout(layout);
 
 	auto* window = this->windowOf(scroll->active());
@@ -3011,15 +3012,18 @@ void TilingManager::settle(Layout* layout, bool interactive, bool animate) {
 
 	if (this->hasUnmanagedForeground()) return;
 
+	// An idle refresh may focus an empty desktop, never replace an app.
+	// An interactive command may change focus only from its original window.
 	auto* current = this->focusedWindow();
+	if (current != origin) return;
+	if (current && this->classifyInteractive(current) != InteractiveTarget::Tiled) return;
+	if (current == this->pendingScrollFocus.origin && window == this->pendingScrollFocus.target) return;
+	this->pendingScrollFocus = {};
 	if (window == current) return;
-	if (current != nullptr && this->classifyInteractive(current) == InteractiveTarget::Protected) {
-		return;
-	}
 	if (this->classifyInteractive(window) != InteractiveTarget::Tiled) return;
 
-	layout->lastFocused = window;
-	window->activate();
+	this->pendingScrollFocus = {current, window};
+	if (!window->activate()) this->pendingScrollFocus = {};
 }
 
 bool TilingManager::focusIdleStrip() {
@@ -3204,6 +3208,7 @@ void TilingManager::onScreensChanged() {
 }
 
 void TilingManager::onActiveWindowChanged() {
+	this->pendingScrollFocus = {};
 	auto* window = this->tracker->activeWindow();
 	// Focus alone only changes which window is painted active. Repaint the
 	// window that was focused and the one that is now; every other border is
@@ -4438,7 +4443,7 @@ bool TilingManager::focusDirection(Edge direction) {
 		    && this->classifyInteractive(nextWindow) == InteractiveTarget::Tiled)
 		{
 			scroll->activate(id);
-			this->settle(m->layout, true, true);
+			this->settle(m->layout, m->window, true);
 			return true;
 		}
 	}
@@ -4457,7 +4462,7 @@ bool TilingManager::moveDirection(Edge direction) {
 	if (auto* scroll = TilingManager::scrollingOf(m->layout)) {
 		this->prepareScrolling(m->layout);
 		if (scroll->moveWindow(idOf(m->window), direction)) {
-			this->settle(m->layout, true, true);
+			this->settle(m->layout, m->window, true);
 		} else if (auto* screen = this->screenInDirection(m->layout->screen, direction);
 		           screen != nullptr && this->canTileOnScreen(*m, screen))
 		{
@@ -4496,7 +4501,7 @@ bool TilingManager::swapDirection(Edge direction) {
 		    && this->classifyInteractive(other) == InteractiveTarget::Tiled)
 		{
 			this->swapWindows(*m, this->managed.at(other), true);
-			this->settle(m->layout, true, true);
+			this->settle(m->layout, m->window, true);
 			return true;
 		}
 	}
@@ -4507,21 +4512,20 @@ bool TilingManager::swapDirection(Edge direction) {
 
 template <typename Fn>
 bool TilingManager::runScrollingCommand(TrackedWindow* window, bool animate, Fn&& fn) {
-	auto* m = this->tiledWindow(window);
-	if (m == nullptr) return false;
-
-	auto* layout = m->layout;
-	auto* scroll = TilingManager::scrollingOf(layout);
+	Layout* layout = nullptr;
+	auto* scroll = this->scrollingFor(window, &layout);
 	if (scroll == nullptr) return false;
 
-	this->prepareScrolling(layout);
 	const auto before = ScrollingSnapshot::capture(*scroll);
-	if (scroll->active() != idOf(window)) scroll->activate(idOf(window));
+	const auto& request = this->pendingScrollFocus;
+	const bool pending = request.origin == window && request.target
+	                    && scroll->active() == idOf(request.target);
+	if (!pending && scroll->active() != idOf(window)) scroll->activate(idOf(window));
 
 	fn(*scroll, *layout);
 
 	const auto after = ScrollingSnapshot::capture(*scroll);
-	if (after != before) this->settle(layout, true, animate);
+	if (after != before) this->settle(layout, window, animate);
 	return true;
 }
 
@@ -4532,6 +4536,12 @@ bool TilingManager::scrollColumns(TrackedWindow* window, qint32 delta) {
 }
 
 bool TilingManager::scrollView(TrackedWindow* window, qint32 pixels) {
+	// Do not rebase the strip for a stale command after another app took focus.
+	if (!window || this->currentForeground().focused != window) return false;
+	if (pixels == 0) {
+		Layout* layout = nullptr;
+		return this->scrollingFor(window, &layout) != nullptr;
+	}
 	return this->runScrollingCommand(
 	    window,
 	    false,

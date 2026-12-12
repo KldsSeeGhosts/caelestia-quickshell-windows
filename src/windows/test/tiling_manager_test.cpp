@@ -4569,6 +4569,110 @@ private slots:
 		QCOMPARE(scroll->neighbor(TilingManager::idOf(a), Edge::Left, true), TilingManager::idOf(b));
 	}
 
+	void scrollViewBeforeFocusAcknowledgement_data() {
+		QTest::addColumn<bool>("adjacent");
+		QTest::newRow("continuous") << false;
+		QTest::newRow("adjacent-display") << true;
+	}
+
+	void scrollViewBeforeFocusAcknowledgement() {
+		QFETCH(bool, adjacent);
+		auto* left = adjacent ? addLeftMonitor() : nullptr;
+		auto cleanupMonitor = qScopeGuard([&] { if (left) removeMonitor(left); });
+		QList<HWND> requests;
+		fakeDesktop.activations = &requests;
+		auto stopRecording = qScopeGuard([] { fakeDesktop.activations = nullptr; });
+		manager->setLayout("scrolling");
+		manager->setScrollingColumnWidth(1.0);
+		manager->setGapsIn(0);
+		manager->setGapsOut(0);
+		add(1);
+		add(2);
+		add(3);
+		enable();
+		auto* layout = manager->managed.at(windows.first()).layout;
+		auto* scroll = TilingManager::scrollingOf(layout);
+		QVERIFY(scroll);
+		QCOMPARE(scroll->columnCount(), 3);
+		auto at = [&](int column) { return manager->windowOf(scroll->column(column).first()); };
+		auto* a = at(0);
+		auto* b = at(1);
+		auto* c = at(2);
+		auto* tracker = WindowTracker::instance();
+		tracker->deliverForegroundEvent(a->hwnd());
+		manager->sync();
+		QCOMPARE(scroll->view(), 0);
+
+		auto step = [&](int pixels) {
+			QVERIFY(manager->scrollView(a, pixels));
+			manager->sync();
+			for (auto* w: windows) {
+				const auto frame = fakeWindow(w->hwnd()).frame;
+				if (adjacent) QVERIFY(!frame.intersects(fakeDesktop.monitors[1].monitor));
+			}
+		};
+		step(600);
+		QCOMPARE(scroll->view(), adjacent ? 0 : 600);
+		QVERIFY(requests.isEmpty());
+		// A refresh with unchanged monitor/gap data must preserve accumulated pixels.
+		manager->markLayout(layout);
+		manager->sync();
+		step(600);
+		QCOMPARE(scroll->active(), TilingManager::idOf(b));
+		QCOMPARE(requests, QList<HWND> {b->hwnd()});
+		QCOMPARE(tracker->activeWindow(), a);
+		const auto before = scroll->view();
+		QVERIFY(manager->scrollView(a, 0));
+		QCOMPARE(scroll->view(), before);
+		QVERIFY(manager->dirtyLayouts.isEmpty());
+		step(600);
+		QCOMPARE(requests.size(), 1);
+		step(600);
+		if (!adjacent) step(600);
+		QCOMPARE(scroll->active(), TilingManager::idOf(c));
+		QCOMPARE(requests, (QList<HWND> {b->hwnd(), c->hwnd()}));
+		step(-600);
+		step(-600);
+		QCOMPARE(scroll->active(), TilingManager::idOf(b));
+		QCOMPARE(requests, (QList<HWND> {b->hwnd(), c->hwnd(), b->hwnd()}));
+
+		tracker->deliverForegroundEvent(b->hwnd());
+		const auto acknowledged = scroll->view();
+		QVERIFY(manager->scrollView(b, 0));
+		QCOMPARE(scroll->view(), acknowledged);
+		QCOMPARE(requests.size(), 3);
+	}
+
+	void scrollViewDoesNotReclaimFocusAfterExternalSwitch() {
+		QList<HWND> requests;
+		fakeDesktop.activations = &requests;
+		auto stopRecording = qScopeGuard([] { fakeDesktop.activations = nullptr; });
+		manager->setLayout("scrolling");
+		manager->setScrollingColumnWidth(1.0);
+		auto* a = add(1);
+		add(2);
+		auto* external = add(3);
+		enable();
+		QVERIFY(manager->setFloating(external, true, false));
+		manager->sync();
+		auto* tracker = WindowTracker::instance();
+		tracker->deliverForegroundEvent(a->hwnd());
+		manager->sync();
+		auto* layout = manager->managed.at(a).layout;
+		QVERIFY(manager->scrollView(a, 1920));
+		QCOMPARE(requests.size(), 1);
+		tracker->deliverForegroundEvent(external->hwnd());
+		manager->sync();
+		auto* scroll = TilingManager::scrollingOf(layout);
+		const auto before = scroll->view();
+		QVERIFY(!manager->scrollView(a, -1920));
+		QCOMPARE(scroll->view(), before);
+		manager->refocus(layout);
+		manager->settle(layout);
+		QCOMPARE(requests.size(), 1);
+		QCOMPARE(tracker->activeWindow(), external);
+	}
+
 	void settleAndRefocusNeverStealFocusFromProtectedOrUnmanagedWindows() {
 		manager->setLayout(QStringLiteral("scrolling"));
 		auto* a = add(1, QStringLiteral("editor"));
@@ -4587,7 +4691,7 @@ private slots:
 		fakeDesktop.active = unmanaged->hwnd();
 		QVERIFY(!manager->focusIdleStrip());
 		manager->refocus(layout);
-		manager->settle(layout, false, false);
+		manager->settle(layout);
 		QCOMPARE(fakeDesktop.active, unmanaged->hwnd());
 
 		// Fullscreen active window on the same layout: refocus and settle must not activate b.
@@ -4599,7 +4703,7 @@ private slots:
 		scroll->activate(TilingManager::idOf(b));
 		fakeDesktop.active = a->hwnd();
 		manager->refocus(layout);
-		manager->settle(layout, false, false);
+		manager->settle(layout);
 		QCOMPARE(fakeDesktop.active, a->hwnd());
 	}
 };
