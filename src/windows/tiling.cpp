@@ -1667,13 +1667,14 @@ void TilingManager::scheduleInteractive(int delayMs) {
 	if (!this->mEnabled) return;
 	delayMs = qMax(0, delayMs);
 	const auto due = tilingNow() + delayMs;
-	if (!this->syncTimer.isActive() || due < this->syncDueAt) {
+	if (!this->syncTimer.isActive() || this->syncDueAt == 0 || due < this->syncDueAt) {
 		this->syncDueAt = due;
 		this->syncTimer.start(delayMs);
 	}
 }
 
 void TilingManager::sync() {
+	this->syncTimer.stop();
 	this->syncDueAt = 0;
 	if (!this->mEnabled) return;
 	this->dropGeneration++;
