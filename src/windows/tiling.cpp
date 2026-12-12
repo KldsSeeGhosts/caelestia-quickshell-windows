@@ -1666,8 +1666,11 @@ void TilingManager::schedule() {
 void TilingManager::scheduleInteractive(int delayMs) {
 	if (!this->mEnabled) return;
 	delayMs = qMax(0, delayMs);
-	const auto due = tilingNow() + delayMs;
-	if (!this->syncTimer.isActive() || this->syncDueAt == 0 || due < this->syncDueAt) {
+	const auto now = tilingNow();
+	const auto due = now + delayMs;
+	if (!this->syncTimer.isActive() || this->syncDueAt == 0 || this->syncDueAt <= now
+	    || due < this->syncDueAt)
+	{
 		this->syncDueAt = due;
 		this->syncTimer.start(delayMs);
 	}
@@ -1724,6 +1727,10 @@ void TilingManager::sync() {
 		}
 	}
 	this->motionLayouts.clear();
+	if (this->dirtyWindows.isEmpty() && this->dirtyLayouts.isEmpty()) {
+		this->syncTimer.stop();
+		this->syncDueAt = 0;
+	}
 
 	// Every layout, geometry and state change lands here, so the preview
 	// follows it instead of showing a frame the release would not place.
