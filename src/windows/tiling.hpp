@@ -25,6 +25,7 @@
 
 #include "move_size_operation.hpp"
 #include "tiling_layout.hpp"
+#include "tiling_motion.hpp"
 #include "tiling_persistence.hpp"
 #include "tiling_result.hpp"
 #include "tiling_scope.hpp"
@@ -66,6 +67,7 @@ public:
 	using Edge = tiling::Edge;
 
 	enum class DropMode : quint8 { Home, Swap, Insert, Move };
+	enum class InteractiveTarget : quint8 { None, Tiled, EligibleFloating, Protected };
 
 	static TilingManager* instance();
 	static TilingManager* active();
@@ -122,6 +124,10 @@ public:
 
 	[[nodiscard]] bool isTiled(TrackedWindow* window) const;
 	[[nodiscard]] TrackedWindow* focusedWindow() const;
+	[[nodiscard]] bool hasUnmanagedForeground() const;
+	[[nodiscard]] InteractiveTarget classifyInteractive(TrackedWindow* window) const;
+	[[nodiscard]] bool canToggleMaximize(TrackedWindow* window) const;
+	[[nodiscard]] bool canFocusCandidate(TrackedWindow* window, bool floatingOnly = false) const;
 
 	[[nodiscard]] tiling::TilingTelemetry* telemetry() const { return this->mTelemetry; }
 
@@ -197,8 +203,10 @@ signals:
 
 private:
 	friend class TilingManagerTest;
+	friend class DispatcherTilingTest;
 	friend class TilingReloadTest;
 	friend class TilingDragTest;
+	friend class TilingMotionTest;
 	explicit TilingManager(QString mutexName = QStringLiteral("Local\\QuickshellTiling"));
 	~TilingManager() override;
 	Q_DISABLE_COPY_MOVE(TilingManager);
@@ -225,6 +233,7 @@ private:
 		QRect box;
 		std::optional<Edge> horizontal;
 		std::optional<Edge> vertical;
+		qint64 lastSyncAt = 0;
 	};
 
 	struct Managed {
@@ -279,8 +288,25 @@ private:
 		bool selfResized = false;
 		qint32 snaps = 0;
 		bool snapping = false;
+		bool snapInteractive = false;
 		QRect snapFrom;
+		QRect snapLastSent;
+		tiling::motion::FrameInsets snapInsets;
 		qint64 snapStart = 0;
+		int snapDurationMs = tiling::motion::SELF_RESIZE_SNAP_MS;
+		int snapLeadMs = 0;
+		int snapStepMs = tiling::motion::MAX_STEP_INTERVAL_MS;
+		qint64 snapNextStepAt = 0;
+		// Asynchronous SetWindowPos tracking: prevents piling up stale
+		// intermediate moves while a slow window has not yet applied the last
+		// request, and prevents a rapid reverse swap from falsely treating the
+		// pre-move frame as landed while an earlier move is still queued.
+		bool asyncInFlight = false;
+		QRect asyncBeforeFrame;
+		QRect asyncSentFrame;
+		qint64 asyncSentAt = 0;
+		QRect pendingIntermediateFrame;
+		bool edgeDragDeferred = false;
 		qint32 corrections = 0;
 		// A larger frame was moved back into the work area for this tile.
 		bool overflowClamped = false;
@@ -379,10 +405,15 @@ private:
 
 	[[nodiscard]] State stateOf(const Managed& m) const;
 	[[nodiscard]] bool floatsByRule(const Managed& m) const;
+	[[nodiscard]] bool floatsByRule(const tiling::WindowFacts& facts) const;
 	[[nodiscard]] bool fullscreenLike(const Managed& m) const;
+	[[nodiscard]] bool fullscreenLike(const Managed& m, const tiling::WindowFacts& facts) const;
+	[[nodiscard]] bool isBorderlessFullscreen(const Managed& m, const tiling::WindowFacts& facts) const;
+	[[nodiscard]] bool canTileOnScreen(const Managed& m, QScreen* screen) const;
 	[[nodiscard]] bool exitedFullscreen(const Managed& m) const;
 	[[nodiscard]] tiling::WindowFacts factsOf(const Managed& m) const;
 	[[nodiscard]] bool outsideScope(const Managed& m) const;
+	[[nodiscard]] bool outsideScope(const Managed& m, const tiling::WindowFacts& facts) const;
 	[[nodiscard]] Layout* layoutFor(TrackedWindow* window, bool create);
 	[[nodiscard]] Layout* layoutAt(const GUID& desktop, QScreen* screen, bool create);
 	[[nodiscard]] bool layoutAlive(const Layout* layout) const;
@@ -394,7 +425,9 @@ private:
 
 	void markWindow(TrackedWindow* window);
 	void markLayout(Layout* layout);
+	void markLayoutInteractive(Layout* layout, bool animate);
 	void schedule();
+	void scheduleInteractive(int delayMs = 0);
 	void sync();
 	void syncWindow(TrackedWindow* window);
 	void insertInto(Managed& m, Layout* layout, TrackedWindow* target, const QPoint* cursor);
@@ -403,19 +436,44 @@ private:
 	void apply(Layout* layout);
 	// The tree computation apply() does, for a live tree or a drop simulation.
 	// Returns the work area, or a null rectangle when the monitor is gone.
-	QRect computeTree(tiling::LayoutEngine& tree, QScreen* screen) const;
+	QRect computeTree(
+	    tiling::LayoutEngine& tree,
+	    QScreen* screen,
+	    const QHash<TrackedWindow*, State>* cachedStates = nullptr
+	) const;
 	[[nodiscard]] QRect tileRect(const Layout* layout, TrackedWindow* window) const;
 	struct TileGaps { int inner; int outer; };
-	[[nodiscard]] TileGaps tileGaps(const tiling::LayoutEngine& tree, QScreen* screen) const;
+	[[nodiscard]] TileGaps tileGaps(
+	    const tiling::LayoutEngine& tree,
+	    QScreen* screen,
+	    const QHash<TrackedWindow*, State>* cachedStates = nullptr
+	) const;
 	[[nodiscard]] static QRect tileRect(const tiling::LayoutEngine& tree, tiling::LayoutEngine::Id id, TileGaps gaps);
 	[[nodiscard]] qint32 outerGap(const Layout* layout) const;
-	[[nodiscard]] qint32 outerGap(const tiling::LayoutEngine& tree) const;
+	[[nodiscard]] qint32 outerGap(
+	    const tiling::LayoutEngine& tree,
+	    const QHash<TrackedWindow*, State>* cachedStates = nullptr
+	) const;
 	void refreshBorderColours();
 	void refreshBorderColour(Managed& m, TrackedWindow* active);
 	void restoreBorderColour(Managed& m);
 	void restoreBorderColours();
-	void place(Managed& m, const QRect& tile);
-	void send(Managed& m, const QRect& frame);
+	void place(
+	    Managed& m,
+	    const QRect& tile,
+	    bool animateInteractive = false,
+	    int movingTiles = 0
+	);
+	void send(
+	    Managed& m,
+	    const QRect& frame,
+	    std::optional<tiling::motion::FrameInsets> insets = std::nullopt,
+	    bool availabilityChecked = false,
+	    bool stateChecked = false
+	);
+	bool refreshAsyncState(Managed& m, const QRect& frame, qint64 now);
+	void clearAsyncState(Managed& m);
+	[[nodiscard]] bool hasUnappliedIntermediate(const Managed& m, const QRect& frame) const;
 	void completePlacement(Managed& m, const QRect& frame);
 	void reportPlacement(Managed& m, tiling::PlacementDisposition disposition,
 	                     const QRect& frame = {}, quint32 nativeError = 0);
@@ -430,8 +488,12 @@ private:
 	[[nodiscard]] static tiling::ScrollingLayout* scrollingOf(const Layout* layout);
 	[[nodiscard]] tiling::ScrollingLayout* scrollingFor(TrackedWindow* window, Layout** layout);
 	void prepareScrolling(Layout* layout) const;
-	void prepareScrolling(tiling::LayoutEngine& tree, QScreen* screen) const;
-	void settle(Layout* layout);
+	void prepareScrolling(
+	    tiling::LayoutEngine& tree,
+	    QScreen* screen,
+	    const QHash<TrackedWindow*, State>* cachedStates = nullptr
+	) const;
+	void settle(Layout* layout, TrackedWindow* origin = nullptr, bool animate = false);
 	void refocus(Layout* layout);
 	bool focusIdleStrip();
 	void markOffscreen(Managed& m, bool offscreen, const QRect& restore);
@@ -452,7 +514,14 @@ private:
 	void onScreensChanged();
 	void verify();
 	void onDeadline();
-	void startSnap(Managed& m, const QRect& frame);
+	void startSnap(Managed& m, const QRect& frame, const tiling::motion::FrameInsets& insets);
+	void startInteractiveMotion(
+	    Managed& m,
+	    const QRect& frame,
+	    const tiling::motion::FrameInsets& insets,
+	    bool deferInitialSend = false
+	);
+	void refreshSnapTimer();
 	void stepSnaps();
 	[[nodiscard]] DropPlan planDrop(const Managed& m, const QPoint& cursor, const DropPlan* previous) const;
 	void simulateDrop(const Managed& m, DropPlan& plan) const;
@@ -469,12 +538,31 @@ private:
 	void markAll();
 	void refreshManagedCount();
 
+	struct ForegroundResolution {
+		TrackedWindow* focused = nullptr;
+		bool unmanagedForeground = false;
+		bool refreshNeeded = false;
+	};
+
+	[[nodiscard]] static ForegroundResolution resolveForeground(
+	    HWND hwnd,
+	    TrackedWindow* foreground,
+	    TrackedWindow* active,
+	    bool cloaked,
+	    bool desktopSurface,
+	    bool foregroundManaged,
+	    bool activeManaged
+	);
+	[[nodiscard]] ForegroundResolution currentForeground() const;
+	[[nodiscard]] Managed* tiledWindow(TrackedWindow* window);
 	[[nodiscard]] Managed* tiledActive();
+	template <typename Fn>
+	bool runScrollingCommand(TrackedWindow* window, bool animate, Fn&& fn);
 	[[nodiscard]] Managed* neighbour(const Managed& from, Edge direction);
 	[[nodiscard]] QScreen* screenInDirection(QScreen* from, Edge direction) const;
-	void swapWindows(Managed& a, Managed& b);
+	void swapWindows(Managed& a, Managed& b, bool interactive = true);
 	void moveToLayout(Managed& m, Layout* layout, TrackedWindow* target,
-	                  std::optional<Edge> side = std::nullopt);
+	                  std::optional<Edge> side = std::nullopt, bool interactive = false);
 	void updateCommittedScreen(Managed& m, Layout* layout, const Layout* from);
 
 	WindowTracker* tracker = nullptr;
@@ -517,8 +605,15 @@ private:
 	std::map<QString, std::unique_ptr<Layout>> layouts;
 	QSet<TrackedWindow*> dirtyWindows;
 	QSet<Layout*> dirtyLayouts;
+	QSet<Layout*> motionLayouts;
 	QHash<TrackedWindow*, tiling::PlacementIdentity> unverified;
 	QPointer<TrackedWindow> lastBorderFocused;
+	// Activation is asynchronous. Continue scrolling the requested column
+	// only while the foreground still names the source of that request.
+	struct {
+		QPointer<TrackedWindow> origin;
+		QPointer<TrackedWindow> target;
+	} pendingScrollFocus;
 	bool borderRetryNeeded = false;
 	TrackedWindow* dragging = nullptr;
 	Drag drag;
@@ -533,6 +628,7 @@ private:
 	HANDLE ownerMutex = nullptr;
 	QString mutexName;
 	QTimer syncTimer;
+	qint64 syncDueAt = 0;
 	QTimer verifyTimer;
 	QTimer deadlineTimer;
 	QTimer snapTimer;

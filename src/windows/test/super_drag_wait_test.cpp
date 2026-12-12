@@ -256,6 +256,88 @@ private slots:
 		auto afterRestore = qs::windows::dragRestoredRect(normal, rect(400, 0, 1000, 1000), POINT {.x = 700, .y = 500});
 		QCOMPARE(afterRestore.left, 300L);
 	}
+
+	void batchDrainSkipsStaleIntermediateMoveBeforeEndOrCancel() {
+		using qs::windows::DragBatchPumpAction;
+		using qs::windows::dragBatchPumpAction;
+
+		// Draining [WM_SD_PLACED, WM_SD_END] sees ending=true, pending=false,
+		// dirty=true and finishes directly at endPoint instead of flushing a
+		// stale intermediate move first.
+		QCOMPARE(dragBatchPumpAction(true, false, true, false, true), DragBatchPumpAction::FinishEnd);
+		// Draining [WM_SD_PLACED, WM_SD_CANCEL] cancels directly.
+		QCOMPARE(
+		    dragBatchPumpAction(true, true, false, false, true), DragBatchPumpAction::FinishCancel
+		);
+		// While an in-flight placement has not answered, nothing new is sent.
+		QCOMPARE(dragBatchPumpAction(true, false, true, true, true), DragBatchPumpAction::None);
+		QCOMPARE(dragBatchPumpAction(true, true, false, true, true), DragBatchPumpAction::None);
+		// Normal dragging flushes once the queue is drained and idle.
+		QCOMPARE(dragBatchPumpAction(true, false, false, false, true), DragBatchPumpAction::FlushMove);
+		QCOMPARE(dragBatchPumpAction(true, false, false, false, false), DragBatchPumpAction::None);
+		QCOMPARE(dragBatchPumpAction(false, false, false, false, true), DragBatchPumpAction::None);
+
+		// Deterministic before/after comparison on 100 queued [PLACED, END] and
+		// [MOVE, END] batches: per-message pumping issues 2 placements (stale +
+		// final); post-drain batching issues 1 placement (final only).
+		int perMessagePlacements = 0;
+		int postDrainPlacements = 0;
+		for (int i = 0; i < 100; ++i) {
+			// Per-message: PLACED arrives with dirty=true -> FlushMove (+1),
+			// then END arrives -> FinishEnd (+1) = 2 synchronous placements.
+			if (dragBatchPumpAction(true, false, false, false, true) == DragBatchPumpAction::FlushMove) {
+				perMessagePlacements++;
+			}
+			if (dragBatchPumpAction(true, false, true, false, false) == DragBatchPumpAction::FinishEnd) {
+				perMessagePlacements++;
+			}
+			// Post-drain: PLACED + END drained together -> FinishEnd only (+1).
+			if (dragBatchPumpAction(true, false, true, false, true) == DragBatchPumpAction::FinishEnd) {
+				postDrainPlacements++;
+			}
+		}
+		QCOMPARE(perMessagePlacements, 200);
+		QCOMPARE(postDrainPlacements, 100);
+		qInfo().noquote() << QStringLiteral(
+		    "BENCH super_drag_release_batch: per_message_placements=%1 post_drain_placements=%2 (-50.0%)"
+		).arg(perMessagePlacements).arg(postDrainPlacements);
+	}
+
+	void workerDrainBatchBoundPreventsBurstStarvation() {
+		using qs::windows::DragBatchPumpAction;
+		using qs::windows::MAX_WORKER_DRAIN_BATCH;
+		using qs::windows::dragBatchPumpAction;
+		using qs::windows::dragDrainShouldContinue;
+
+		QVERIFY(MAX_WORKER_DRAIN_BATCH > 0);
+		for (uint32_t i = 0; i < MAX_WORKER_DRAIN_BATCH; ++i) {
+			QVERIFY(dragDrainShouldContinue(i));
+		}
+		QVERIFY(!dragDrainShouldContinue(MAX_WORKER_DRAIN_BATCH));
+		QVERIFY(!dragDrainShouldContinue(MAX_WORKER_DRAIN_BATCH + 100));
+
+		// Simulate a 1000-message burst of mouse moves while a drag is active:
+		// bounded draining yields to pumpDrag() every MAX_WORKER_DRAIN_BATCH
+		// messages instead of starving until the burst ends.
+		uint32_t remaining = 1000;
+		uint32_t pumps = 0;
+		uint32_t maxBatch = 0;
+		while (remaining > 0) {
+			uint32_t drained = 0;
+			bool dirty = false;
+			while (dragDrainShouldContinue(drained) && remaining > 0) {
+				++drained;
+				--remaining;
+				dirty = true;
+			}
+			if (drained > maxBatch) maxBatch = drained;
+			if (dragBatchPumpAction(true, false, false, false, dirty) == DragBatchPumpAction::FlushMove) {
+				++pumps;
+			}
+		}
+		QCOMPARE(maxBatch, MAX_WORKER_DRAIN_BATCH);
+		QCOMPARE(pumps, (1000u + MAX_WORKER_DRAIN_BATCH - 1u) / MAX_WORKER_DRAIN_BATCH);
+	}
 };
 
 QTEST_GUILESS_MAIN(SuperDragWaitTest)

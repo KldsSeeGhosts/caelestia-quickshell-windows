@@ -375,6 +375,7 @@ private:
 
 	[[nodiscard]] Position find(Id id) const;
 	[[nodiscard]] bool columnVisible(qsizetype index) const;
+	[[nodiscard]] bool hasOtherVisibleRow(const Position& position) const;
 	[[nodiscard]] qsizetype nextVisible(qsizetype from, int step, bool wrap) const;
 	[[nodiscard]] qsizetype nextRow(const Position& position, int step, bool wrap) const;
 	[[nodiscard]] Id focusedIn(qsizetype index) const;
@@ -383,9 +384,14 @@ private:
 	[[nodiscard]] int viewX(const Metrics& m) const;
 	void setViewX(const Metrics& m, int view);
 	[[nodiscard]] bool fullyVisible(const Metrics& m, qsizetype index, int view) const;
+	[[nodiscard]] bool safePartialView(const Metrics& m, qsizetype active, int view) const;
+	[[nodiscard]] qsizetype
+	dominantPartialColumn(const Metrics& m, qsizetype active, int view, int pixels) const;
 	[[nodiscard]] static int fitView(const Metrics& m, qsizetype index, int view);
 	[[nodiscard]] static int centerView(const Metrics& m, qsizetype index);
 	[[nodiscard]] int clampView(const Metrics& m, int view) const;
+	[[nodiscard]] int boundView(const Metrics& m, int view) const;
+	void settleView(const Metrics& m, int view);
 	[[nodiscard]] int targetView(const Metrics& m, qsizetype from, qsizetype to, int view) const;
 	[[nodiscard]] QList<QRect> frames(qsizetype index, int left, int width) const;
 	[[nodiscard]] QRect parkedFrame(const QRect& frame, bool left) const;
@@ -413,6 +419,8 @@ private:
 	Id openedChild = 0;
 	Id openedParent = 0;
 	int offset = 0;
+	int lastView = 0;
+	int scrollCarry = 0;
 };
 
 } // namespace qs::windows::tiling

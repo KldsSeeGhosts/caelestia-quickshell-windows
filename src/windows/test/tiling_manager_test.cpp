@@ -10,6 +10,7 @@
 #include <qtemporarydir.h>
 
 #include "../fullscreen_geometry.hpp"
+#include "../hyprland/dispatcher_tiling.hpp"
 #include "../hyprland/pin_support.hpp"
 #include "../tiling.hpp"
 #include "../tiling_scope.hpp"
@@ -1161,6 +1162,7 @@ private slots:
 		fakeWindow(dragged->hwnd()).frame.moveTopLeft(cursor - QPoint(100, 50));
 		manager->onMoveSizeEnded(dragged);
 		manager->sync();
+		finishSnap();
 		QCOMPARE(manager->managed.at(dragged).layout, destination);
 		QCOMPARE(manager->managed.at(target).layout, destination);
 		QCOMPARE(destination->tree->ids().size(), crossMonitor ? 3 : 4);
@@ -1215,6 +1217,7 @@ private slots:
 		fakeWindow(dragged->hwnd()).frame.moveTopLeft(QPoint(1821, -11));
 		manager->onMoveSizeEnded(dragged);
 		manager->sync();
+		finishSnap();
 		auto* destination = manager->managed.at(dragged).layout;
 		QCOMPARE(destination->screen.data(), platform->screen());
 		QCOMPARE(destination->tree->ids().size(), empty ? 1 : 2);
@@ -4208,6 +4211,529 @@ private slots:
 		desktops.setAccessorLoaded(false);
 		drain();
 		QCOMPARE(supported.count(), 2);
+	}
+
+	void interactiveClassificationProtectsIneligibleWindows() {
+		auto* secondary = addLeftMonitor();
+		const auto cleanupMonitor = qScopeGuard([&] { removeMonitor(secondary); });
+		fakeDesktop.monitors[0].work = QRect(0, 0, 1920, 1040);
+
+		manager->setExcluded({QStringLiteral("game"), QStringLiteral("screen:fixture-secondary")});
+
+		auto* tiled = add(1, QStringLiteral("editor"));
+		auto* explicitFloat = add(2, QStringLiteral("editor"));
+		auto* ruleFloat = add(3, QStringLiteral("dialog"));
+		fakeWindow(ruleFloat->hwnd()).style = 0; // non-resizable dialog
+		fakeWindow(ruleFloat->hwnd()).frame = QRect(120, 120, 420, 300);
+
+		auto* fullscreenTiled = add(4, QStringLiteral("editor"));
+		auto* borderlessMonitor = add(5, QStringLiteral("borderless"));
+		fakeWindow(borderlessMonitor->hwnd()).style = 0;
+		fakeWindow(borderlessMonitor->hwnd()).frame = QRect(0, 0, 1920, 1080);
+
+		auto* borderlessWork = add(6, QStringLiteral("borderless_work"));
+		fakeWindow(borderlessWork->hwnd()).style = 0;
+		fakeWindow(borderlessWork->hwnd()).frame = QRect(0, 0, 1920, 1040);
+
+		auto* maximized = add(7, QStringLiteral("editor"));
+		fakeWindow(maximized->hwnd()).maximized = true;
+
+		auto* minimized = add(8, QStringLiteral("editor"));
+		fakeWindow(minimized->hwnd()).minimized = true;
+
+		auto* excluded = add(9, QStringLiteral("game"));
+		auto* disabledMonitor = add(10, QStringLiteral("editor"));
+		fakeWindow(disabledMonitor->hwnd()).monitor = 1;
+
+		auto* elevated = add(11, QStringLiteral("editor"));
+		fakeWindow(elevated->hwnd()).elevated = true;
+
+		auto* own = add(12, QStringLiteral("editor"));
+		fakeWindow(own->hwnd()).own = true;
+
+		auto* unmanaged = add(13, QStringLiteral("editor"));
+
+		enable();
+		QCOMPARE(manager->setFloatingDetailed(explicitFloat, true, false), FloatingChangeResult::Changed);
+		manager->sync();
+
+		fakeWindow(fullscreenTiled->hwnd()).fullscreen = true;
+		fakeWindow(fullscreenTiled->hwnd()).frame = QRect(0, 0, 1920, 1080);
+		emit fullscreenTiled->fullscreenChanged();
+		manager->sync();
+
+		manager->unmanage(unmanaged);
+		manager->sync();
+
+		using Target = TilingManager::InteractiveTarget;
+		QCOMPARE(manager->classifyInteractive(tiled), Target::Tiled);
+		QCOMPARE(manager->classifyInteractive(explicitFloat), Target::EligibleFloating);
+		QCOMPARE(manager->classifyInteractive(ruleFloat), Target::EligibleFloating);
+		QCOMPARE(manager->classifyInteractive(fullscreenTiled), Target::Protected);
+		QCOMPARE(manager->classifyInteractive(borderlessMonitor), Target::Protected);
+		QCOMPARE(manager->classifyInteractive(borderlessWork), Target::Protected);
+		QCOMPARE(manager->classifyInteractive(maximized), Target::Protected);
+		QCOMPARE(manager->classifyInteractive(minimized), Target::Protected);
+		QCOMPARE(manager->classifyInteractive(excluded), Target::Protected);
+		QCOMPARE(manager->classifyInteractive(disabledMonitor), Target::Protected);
+		QCOMPARE(manager->classifyInteractive(elevated), Target::Protected);
+		QCOMPARE(manager->classifyInteractive(own), Target::Protected);
+		QCOMPARE(manager->classifyInteractive(unmanaged), Target::Protected);
+		QCOMPARE(manager->classifyInteractive(nullptr), Target::None);
+
+		// Screen allowlist also protects windows on monitors outside the allowlist.
+		manager->setExcluded({});
+		manager->setIncluded({QStringLiteral("screen:fixture-secondary")});
+		QCOMPARE(manager->includedRuleCount(), 1);
+		manager->sync();
+		QCOMPARE(manager->classifyInteractive(tiled), Target::Protected);
+		QCOMPARE(manager->classifyInteractive(disabledMonitor), Target::Tiled);
+	}
+
+	void foregroundResolutionRejectsUntrackedNonDesktopApps() {
+		auto* active = add(1, QStringLiteral("editor"));
+		auto* other = add(2, QStringLiteral("browser"));
+		auto* untrackedHwnd = reinterpret_cast<HWND>(static_cast<quintptr>(0x9999));
+
+		// Untracked non-desktop foreground window must never fall back to stale active.
+		const auto untracked = TilingManager::resolveForeground(
+		    untrackedHwnd, nullptr, active, false, false, false, true
+		);
+		QCOMPARE(untracked.focused, nullptr);
+		QVERIFY(untracked.unmanagedForeground);
+		QVERIFY(untracked.refreshNeeded);
+
+		// Desktop surface (Progman/WorkerW) means no app is focused, not an unmanaged app.
+		const auto desktop = TilingManager::resolveForeground(
+		    untrackedHwnd, nullptr, active, false, true, false, true
+		);
+		QCOMPARE(desktop.focused, nullptr);
+		QVERIFY(!desktop.unmanagedForeground);
+		QVERIFY(desktop.refreshNeeded);
+
+		// Cloaked foreground falls back to tracked active window.
+		const auto cloaked = TilingManager::resolveForeground(
+		    untrackedHwnd, nullptr, active, true, false, false, true
+		);
+		QCOMPARE(cloaked.focused, active);
+		QVERIFY(!cloaked.unmanagedForeground);
+		QVERIFY(!cloaked.refreshNeeded);
+
+		// Tracked managed foreground ahead of stale active uses foreground and refreshes.
+		const auto ahead = TilingManager::resolveForeground(
+		    other->hwnd(), other, active, false, false, true, true
+		);
+		QCOMPARE(ahead.focused, other);
+		QVERIFY(!ahead.unmanagedForeground);
+		QVERIFY(ahead.refreshNeeded);
+
+		// Tracked unmanaged foreground is flagged unmanaged.
+		const auto unmanagedFg = TilingManager::resolveForeground(
+		    other->hwnd(), other, active, false, false, false, true
+		);
+		QCOMPARE(unmanagedFg.focused, other);
+		QVERIFY(unmanagedFg.unmanagedForeground);
+
+		// Fake desktop (hwnd == nullptr) with unmanaged active window flags unmanaged.
+		const auto fakeUnmanaged = TilingManager::resolveForeground(
+		    nullptr, nullptr, active, false, false, false, false
+		);
+		QCOMPARE(fakeUnmanaged.focused, active);
+		QVERIFY(fakeUnmanaged.unmanagedForeground);
+	}
+
+	void protectedWindowsRefuseInteractiveOperations_data() {
+		QTest::addColumn<QString>("kind");
+		QTest::newRow("fullscreen") << QStringLiteral("fullscreen");
+		QTest::newRow("borderless_monitor") << QStringLiteral("borderless_monitor");
+		QTest::newRow("borderless_workarea") << QStringLiteral("borderless_workarea");
+		QTest::newRow("maximized") << QStringLiteral("maximized");
+		QTest::newRow("minimized") << QStringLiteral("minimized");
+		QTest::newRow("excluded") << QStringLiteral("excluded");
+		QTest::newRow("disabled_monitor_included") << QStringLiteral("disabled_monitor_included");
+		QTest::newRow("disabled_monitor_excluded") << QStringLiteral("disabled_monitor_excluded");
+		QTest::newRow("unmanaged") << QStringLiteral("unmanaged");
+		QTest::newRow("own_process") << QStringLiteral("own_process");
+		QTest::newRow("elevated") << QStringLiteral("elevated");
+	}
+
+	void protectedWindowsRefuseInteractiveOperations() {
+		QFETCH(QString, kind);
+
+		FakeScreen* secondary = nullptr;
+		const auto cleanupMonitor = qScopeGuard([&] {
+			if (secondary != nullptr) removeMonitor(secondary);
+		});
+		if (kind.startsWith(QStringLiteral("disabled_monitor_"))) {
+			secondary = addLeftMonitor();
+		}
+		fakeDesktop.monitors[0].work = QRect(0, 0, 1920, 1040);
+
+		manager->setLayout(QStringLiteral("scrolling"));
+		auto* tiledPeer = add(1, QStringLiteral("editor"));
+		auto* subject = add(2, kind == QStringLiteral("excluded") ? QStringLiteral("game")
+		                                                          : QStringLiteral("subject"));
+
+		if (kind == QStringLiteral("excluded")) {
+			manager->setExcluded({QStringLiteral("game")});
+		} else if (kind == QStringLiteral("disabled_monitor_included")) {
+			manager->setIncluded({QStringLiteral("screen:fixture-secondary")});
+			QCOMPARE(manager->includedRuleCount(), 1);
+			fakeWindow(tiledPeer->hwnd()).monitor = 1;
+			fakeWindow(tiledPeer->hwnd()).frame = QRect(-1800, 100, 800, 600);
+			fakeWindow(subject->hwnd()).monitor = 0;
+			fakeWindow(subject->hwnd()).frame = QRect(100, 100, 800, 600);
+		} else if (kind == QStringLiteral("disabled_monitor_excluded")) {
+			manager->setExcluded({QStringLiteral("screen:fixture-secondary")});
+			fakeWindow(subject->hwnd()).monitor = 1;
+			fakeWindow(subject->hwnd()).frame = QRect(-1800, 100, 800, 600);
+		} else if (kind == QStringLiteral("borderless_monitor")) {
+			fakeWindow(subject->hwnd()).style = 0;
+			fakeWindow(subject->hwnd()).frame = QRect(0, 0, 1920, 1080);
+		} else if (kind == QStringLiteral("borderless_workarea")) {
+			fakeWindow(subject->hwnd()).style = 0;
+			fakeWindow(subject->hwnd()).frame = QRect(0, 0, 1920, 1040);
+		} else if (kind == QStringLiteral("maximized")) {
+			fakeWindow(subject->hwnd()).maximized = true;
+			fakeWindow(subject->hwnd()).frame = QRect(0, 0, 1920, 1040);
+		} else if (kind == QStringLiteral("minimized")) {
+			fakeWindow(subject->hwnd()).minimized = true;
+		} else if (kind == QStringLiteral("own_process")) {
+			fakeWindow(subject->hwnd()).own = true;
+		} else if (kind == QStringLiteral("elevated")) {
+			fakeWindow(subject->hwnd()).elevated = true;
+		}
+
+		enable();
+
+		if (kind == QStringLiteral("fullscreen")) {
+			fakeWindow(subject->hwnd()).fullscreen = true;
+			fakeWindow(subject->hwnd()).frame = QRect(0, 0, 1920, 1080);
+			emit subject->fullscreenChanged();
+			manager->sync();
+		} else if (kind == QStringLiteral("unmanaged")) {
+			manager->unmanage(subject);
+			manager->sync();
+		}
+
+		fakeDesktop.active = subject->hwnd();
+		QCOMPARE(manager->classifyInteractive(subject), TilingManager::InteractiveTarget::Protected);
+		QVERIFY(!manager->canFocusCandidate(subject, false));
+		QVERIFY(!manager->canFocusCandidate(subject, true));
+
+		const auto beforeFrame = fakeWindow(subject->hwnd()).frame;
+		const auto beforeMoves = fakeWindow(subject->hwnd()).moves;
+		const auto peerMovesBefore = fakeWindow(tiledPeer->hwnd()).moves;
+		using Edge = TilingManager::Edge;
+
+		// Exercise the dispatcher's fallback decisions for every protection
+		// reason, including both the monitor allowlist and denylist.
+		for (const auto* direction: {"l", "r"}) {
+			QVERIFY(qs::hyprland::ipc::directional::moveWindow(direction, [](WORD) {
+				QFAIL("A refused move must not send a Windows shortcut");
+			}));
+			QVERIFY(qs::hyprland::ipc::directional::moveFocus(WindowTracker::instance(), direction));
+		}
+		QVERIFY(!manager->moveDirection(Edge::Right));
+		manager->moveFloating(subject, Edge::Right);
+		TilingManager::resizeFloating(subject, 500, 400, true);
+		TilingManager::center(subject);
+		QVERIFY(!manager->swapDirection(Edge::Right));
+		QVERIFY(!manager->focusDirection(Edge::Right));
+		QVERIFY(!manager->focusDirection(Edge::Left));
+		QVERIFY(!manager->moveIntoColumn(subject, Edge::Right));
+		QVERIFY(!manager->scrollColumns(subject, 1));
+		QVERIFY(!manager->focusColumn(subject, Edge::Right));
+		QVERIFY(!manager->toggleSplit(subject));
+		QVERIFY(!manager->swapSplit(subject));
+		QVERIFY(!manager->splitRatio(subject, 0.6, true));
+		QVERIFY(!manager->resizeTiled(subject, 80, 0));
+		QVERIFY(!manager->focusMaster(subject));
+		QVERIFY(!manager->swapWithMaster(subject));
+		QVERIFY(!manager->toggleFullWidth(subject));
+
+		QCOMPARE(fakeWindow(subject->hwnd()).frame, beforeFrame);
+		QCOMPARE(fakeWindow(subject->hwnd()).moves, beforeMoves);
+		QCOMPARE(fakeWindow(tiledPeer->hwnd()).moves, peerMovesBefore);
+		QCOMPARE(fakeDesktop.active, subject->hwnd());
+
+		// Maximization alone permits restore. It must not override any of
+		// the other protections, even for an explicit window selector.
+		auto& native = fakeWindow(subject->hwnd());
+		native.maximized = true;
+		qs::hyprland::ipc::dispatchFullscreen(subject, u"address:2", 1);
+		if (kind == "maximized") QCOMPARE(native.maximizeRequests, QList<bool> {false});
+		else QVERIFY(native.maximizeRequests.isEmpty());
+
+		if (secondary) {
+			// A saved slot on the allowed monitor must not authorize a
+			// restore on the currently excluded monitor.
+			manager->managed.at(subject).restoreScreen = tiledPeer->screen();
+			qs::hyprland::ipc::dispatchFullscreen(subject, u"address:2", 1);
+			QVERIFY(native.maximizeRequests.isEmpty());
+		}
+	}
+
+	void eligibleFloatingAndTiledNavigationPreserveLegitimateOperations() {
+		auto* secondary = addLeftMonitor();
+		const auto cleanupMonitor = qScopeGuard([&] { removeMonitor(secondary); });
+		fakeDesktop.monitors[0].work = QRect(0, 0, 1920, 1040);
+
+		manager->setExcluded({QStringLiteral("screen:fixture-secondary")});
+		manager->setGapsOut(10);
+
+		auto* a = add(1, QStringLiteral("editor"));
+		auto* b = add(2, QStringLiteral("editor"));
+		auto* floating = add(3, QStringLiteral("editor"));
+		enable();
+
+		QCOMPARE(manager->setFloatingDetailed(floating, true, false), FloatingChangeResult::Changed);
+		manager->sync();
+		QCOMPARE(manager->classifyInteractive(floating), TilingManager::InteractiveTarget::EligibleFloating);
+		QVERIFY(manager->canFocusCandidate(floating, true));
+		QVERIFY(manager->canFocusCandidate(floating, false));
+
+		// Eligible floating window can still be explicitly moved, resized, and centered.
+		using Edge = TilingManager::Edge;
+		fakeWindow(floating->hwnd()).frame = QRect(300, 200, 400, 300);
+		fakeDesktop.active = floating->hwnd();
+		manager->moveFloating(floating, Edge::Left);
+		QCOMPARE(fakeWindow(floating->hwnd()).frame.left(), 10);
+		manager->moveFloating(floating, Edge::Right);
+		QCOMPARE(fakeWindow(floating->hwnd()).frame.right(), 1920 - 10 - 1);
+		TilingManager::resizeFloating(floating, 500, 360, true);
+		QCOMPARE(fakeWindow(floating->hwnd()).frame.size(), QSize(500, 360));
+		TilingManager::center(floating);
+		QCOMPARE(fakeWindow(floating->hwnd()).frame, QRect((1920 - 500) / 2, (1040 - 360) / 2, 500, 360));
+
+		// Tiled window moves normally within the layout and stops at a disabled monitor edge.
+		fakeDesktop.active = a->hwnd();
+		auto* layoutBefore = manager->managed.at(a).layout;
+		const auto aMovesBefore = fakeWindow(a->hwnd()).moves;
+		QVERIFY(layoutBefore != nullptr);
+		QVERIFY(qs::hyprland::ipc::directional::moveWindow("l", [](WORD) {
+			QFAIL("A disabled monitor edge must not send a Windows shortcut");
+		}));
+		QCOMPARE(manager->managed.at(a).layout, layoutBefore);
+		QCOMPARE(manager->managed.at(a).layout->screen, QGuiApplication::primaryScreen());
+		QCOMPARE(fakeWindow(a->hwnd()).moves, aMovesBefore);
+
+		// When the adjacent monitor is enabled, moving across the edge moves to it.
+		manager->setExcluded({});
+		manager->sync();
+		QVERIFY(qs::hyprland::ipc::directional::moveWindow("l", [](WORD) {
+			QFAIL("A tiled move must not send a Windows shortcut");
+		}));
+		QCOMPARE(manager->managed.at(a).layout->screen, secondary->screen());
+		QVERIFY(manager->isTiled(b));
+
+		// Screen allowlist also blocks moving back onto a non-allowlisted monitor.
+		fakeWindow(a->hwnd()).monitor = 1;
+		manager->setIncluded({QStringLiteral("screen:fixture-secondary")});
+		QCOMPARE(manager->includedRuleCount(), 1);
+		manager->sync();
+		QVERIFY(manager->isTiled(a));
+		QVERIFY(manager->moveDirection(Edge::Right));
+		QCOMPARE(manager->managed.at(a).layout->screen, secondary->screen());
+	}
+
+	void scrollingNoOpCommandsSkipSettleWhilePreservingHandledAndWrap() {
+		manager->setLayout(QStringLiteral("scrolling"));
+		manager->setScrollingColumnWidth(1.0);
+		auto* a = add(1, QStringLiteral("editor"));
+		enable();
+
+		auto* layout = manager->managed.at(a).layout;
+		QVERIFY(layout != nullptr);
+		fakeDesktop.active = a->hwnd();
+		manager->dirtyLayouts.clear();
+		manager->syncTimer.stop();
+
+		auto assertNoOp = [&](bool handled) {
+			QVERIFY(handled);
+			QVERIFY(manager->dirtyLayouts.isEmpty());
+			QVERIFY(!manager->syncTimer.isActive());
+		};
+		using Edge = TilingManager::Edge;
+
+		assertNoOp(manager->scrollColumns(a, 1));
+		assertNoOp(manager->scrollColumns(a, -1));
+		assertNoOp(manager->scrollView(a, 0));
+		assertNoOp(manager->scrollView(a, -100));
+		assertNoOp(manager->focusColumn(a, Edge::Left));
+		assertNoOp(manager->focusColumn(a, Edge::Right));
+		assertNoOp(manager->moveIntoColumn(a, Edge::Left));
+		assertNoOp(manager->moveIntoColumn(a, Edge::Top));
+		assertNoOp(manager->swapColumn(a, Edge::Left));
+		assertNoOp(manager->swapColumn(a, Edge::Top));
+		assertNoOp(manager->promote(a));
+		assertNoOp(manager->centerColumn(a));
+		assertNoOp(manager->columnWidth(a, 1.0, false));
+		assertNoOp(manager->allColumnsWidth(a, 1.0));
+		assertNoOp(manager->fitColumns(a, tiling::FitMode::Active));
+		assertNoOp(manager->toggleFullWidth(a));
+
+		// With a second column, edge no-ops still skip settle while real changes settle
+		// and focusColumn keeps its wrap rule intact.
+		manager->setScrollingColumnWidth(0.5);
+		auto* b = add(2, QStringLiteral("browser"));
+		manager->manage(b);
+		manager->sync();
+
+		auto* scroll = TilingManager::scrollingOf(layout);
+		QVERIFY(scroll != nullptr);
+		scroll->activate(TilingManager::idOf(a));
+		fakeDesktop.active = a->hwnd();
+		manager->dirtyLayouts.clear();
+		manager->syncTimer.stop();
+
+		assertNoOp(manager->scrollColumns(a, -1));
+		assertNoOp(manager->moveIntoColumn(a, Edge::Left));
+
+		QVERIFY(manager->columnWidth(a, 0.75, false));
+		QVERIFY(manager->dirtyLayouts.contains(layout));
+		manager->sync();
+
+		// Wrap rule on neighbor(..., true) stays enabled (left from col 0 wraps to col 1).
+		QCOMPARE(scroll->neighbor(TilingManager::idOf(a), Edge::Left, true), TilingManager::idOf(b));
+	}
+
+	void scrollViewBeforeFocusAcknowledgement_data() {
+		QTest::addColumn<bool>("adjacent");
+		QTest::newRow("continuous") << false;
+		QTest::newRow("adjacent-display") << true;
+	}
+
+	void scrollViewBeforeFocusAcknowledgement() {
+		QFETCH(bool, adjacent);
+		auto* left = adjacent ? addLeftMonitor() : nullptr;
+		auto cleanupMonitor = qScopeGuard([&] { if (left) removeMonitor(left); });
+		QList<HWND> requests;
+		fakeDesktop.activations = &requests;
+		auto stopRecording = qScopeGuard([] { fakeDesktop.activations = nullptr; });
+		manager->setLayout("scrolling");
+		manager->setScrollingColumnWidth(1.0);
+		manager->setGapsIn(0);
+		manager->setGapsOut(0);
+		add(1);
+		add(2);
+		add(3);
+		enable();
+		auto* layout = manager->managed.at(windows.first()).layout;
+		auto* scroll = TilingManager::scrollingOf(layout);
+		QVERIFY(scroll);
+		QCOMPARE(scroll->columnCount(), 3);
+		auto at = [&](int column) { return manager->windowOf(scroll->column(column).first()); };
+		auto* a = at(0);
+		auto* b = at(1);
+		auto* c = at(2);
+		auto* tracker = WindowTracker::instance();
+		tracker->deliverForegroundEvent(a->hwnd());
+		manager->sync();
+		QCOMPARE(scroll->view(), 0);
+
+		auto step = [&](int pixels) {
+			QVERIFY(manager->scrollView(a, pixels));
+			manager->sync();
+			for (auto* w: windows) {
+				const auto frame = fakeWindow(w->hwnd()).frame;
+				if (adjacent) QVERIFY(!frame.intersects(fakeDesktop.monitors[1].monitor));
+			}
+		};
+		step(600);
+		QCOMPARE(scroll->view(), adjacent ? 0 : 600);
+		QVERIFY(requests.isEmpty());
+		// A refresh with unchanged monitor/gap data must preserve accumulated pixels.
+		manager->markLayout(layout);
+		manager->sync();
+		step(600);
+		QCOMPARE(scroll->active(), TilingManager::idOf(b));
+		QCOMPARE(requests, QList<HWND> {b->hwnd()});
+		QCOMPARE(tracker->activeWindow(), a);
+		const auto before = scroll->view();
+		QVERIFY(manager->scrollView(a, 0));
+		QCOMPARE(scroll->view(), before);
+		QVERIFY(manager->dirtyLayouts.isEmpty());
+		step(600);
+		QCOMPARE(requests.size(), 1);
+		step(600);
+		if (!adjacent) step(600);
+		QCOMPARE(scroll->active(), TilingManager::idOf(c));
+		QCOMPARE(requests, (QList<HWND> {b->hwnd(), c->hwnd()}));
+		step(-600);
+		step(-600);
+		QCOMPARE(scroll->active(), TilingManager::idOf(b));
+		QCOMPARE(requests, (QList<HWND> {b->hwnd(), c->hwnd(), b->hwnd()}));
+
+		tracker->deliverForegroundEvent(b->hwnd());
+		const auto acknowledged = scroll->view();
+		QVERIFY(manager->scrollView(b, 0));
+		QCOMPARE(scroll->view(), acknowledged);
+		QCOMPARE(requests.size(), 3);
+	}
+
+	void scrollViewDoesNotReclaimFocusAfterExternalSwitch() {
+		QList<HWND> requests;
+		fakeDesktop.activations = &requests;
+		auto stopRecording = qScopeGuard([] { fakeDesktop.activations = nullptr; });
+		manager->setLayout("scrolling");
+		manager->setScrollingColumnWidth(1.0);
+		auto* a = add(1);
+		add(2);
+		auto* external = add(3);
+		enable();
+		QVERIFY(manager->setFloating(external, true, false));
+		manager->sync();
+		auto* tracker = WindowTracker::instance();
+		tracker->deliverForegroundEvent(a->hwnd());
+		manager->sync();
+		auto* layout = manager->managed.at(a).layout;
+		QVERIFY(manager->scrollView(a, 1920));
+		QCOMPARE(requests.size(), 1);
+		tracker->deliverForegroundEvent(external->hwnd());
+		manager->sync();
+		auto* scroll = TilingManager::scrollingOf(layout);
+		const auto before = scroll->view();
+		QVERIFY(!manager->scrollView(a, -1920));
+		QCOMPARE(scroll->view(), before);
+		manager->refocus(layout);
+		manager->settle(layout);
+		QCOMPARE(requests.size(), 1);
+		QCOMPARE(tracker->activeWindow(), external);
+	}
+
+	void settleAndRefocusNeverStealFocusFromProtectedOrUnmanagedWindows() {
+		manager->setLayout(QStringLiteral("scrolling"));
+		auto* a = add(1, QStringLiteral("editor"));
+		auto* b = add(2, QStringLiteral("browser"));
+		auto* unmanaged = add(3, QStringLiteral("overlay"));
+		enable();
+
+		auto* layout = manager->managed.at(a).layout;
+		auto* scroll = TilingManager::scrollingOf(layout);
+		QVERIFY(scroll != nullptr);
+		manager->unmanage(unmanaged);
+		manager->sync();
+
+		// Unmanaged active window: focusIdleStrip, refocus, and settle must not activate b.
+		scroll->activate(TilingManager::idOf(b));
+		fakeDesktop.active = unmanaged->hwnd();
+		QVERIFY(!manager->focusIdleStrip());
+		manager->refocus(layout);
+		manager->settle(layout);
+		QCOMPARE(fakeDesktop.active, unmanaged->hwnd());
+
+		// Fullscreen active window on the same layout: refocus and settle must not activate b.
+		fakeWindow(a->hwnd()).fullscreen = true;
+		fakeWindow(a->hwnd()).frame = QRect(0, 0, 1920, 1080);
+		emit a->fullscreenChanged();
+		manager->sync();
+
+		scroll->activate(TilingManager::idOf(b));
+		fakeDesktop.active = a->hwnd();
+		manager->refocus(layout);
+		manager->settle(layout);
+		QCOMPARE(fakeDesktop.active, a->hwnd());
 	}
 };
 

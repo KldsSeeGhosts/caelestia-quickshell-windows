@@ -4,11 +4,14 @@
 // tracker, virtual desktop, util implementation, user32 or DWM import is linked
 // into this fixture. The Qt application uses the offscreen QPA plugin.
 #include <cmath>
+#include <functional>
 #include <limits>
+#include <optional>
 #include <utility>
 
 #include <qguiapplication.h>
 #include <qhash.h>
+#include <qmargins.h>
 #include <qpointer.h>
 #include <qscreen.h>
 #include <qt_windows.h>
@@ -58,13 +61,20 @@
 #define MonitorFromWindow fakeMonitorFromWindow
 #define MonitorFromPoint fakeMonitorFromPoint
 #define GetSystemMetrics fakeGetSystemMetrics
+#define SystemParametersInfoW fakeSystemParametersInfoW
 
 namespace qs::windows {
 
 struct FakeWindow {
 	enum class Cloak { None, Shell, App };
+	struct PendingMove {
+		QRect rawRect;
+		qint64 sentAt = 0;
+		qint64 applyAt = 0;
+	};
 
 	QRect frame {40, 60, 600, 400};
+	QMargins frameInsets;
 	// Keep the restored rectangle in screen coordinates, like GetWindowRect.
 	// The placement API below models Win32's workspace-coordinate boundary.
 	QRect normal = frame;
@@ -80,6 +90,9 @@ struct FakeWindow {
 	bool elevated = false;
 	bool minimized = false;
 	bool maximized = false;
+	std::optional<bool> nativeZoomed;
+	bool currentOwner = true;
+	QList<bool> maximizeRequests;
 	bool fullscreen = false;
 	// DWM cloaking is a visibility change. The tracker keeps the fullscreen
 	// episode and its latch; only shell/foreground consumers look at this. A
@@ -87,6 +100,15 @@ struct FakeWindow {
 	Cloak cloak = Cloak::None;
 	bool hung = false;
 	bool ignoreMoves = false;
+	// Delayed/asynchronous SetWindowPos simulation (default off for existing tests).
+	bool deferMoves = false;
+	int moveDelayMs = 0;
+	int resizeDelayMs = 0;
+	QList<PendingMove> pendingMoves;
+	int maxPendingMoves = 0;
+	int maxStaleMoves = 0;
+	qint64 firstMoveAppliedAt = -1;
+	qint64 lastMoveAppliedAt = -1;
 	DWORD moveError = 0;
 	bool hideOnMoveError = false;
 	QSize minimumSize;
@@ -103,6 +125,7 @@ struct FakeWindow {
 	LONG_PTR style = WS_THICKFRAME;
 	LONG_PTR exStyle = 0;
 	int styleReads = 0;
+	int frameReads = 0;
 	int moves = 0;
 	int placements = 0;
 	COLORREF borderColour = 0xffffffff;
@@ -141,7 +164,13 @@ struct FakeDesktop {
 	quint32 threadAwareness = 2;
 	int awarenessSwitches = 0;
 	bool borderSupported = true;
+	bool animationsEnabled = true;
 	HWND active = nullptr;
+	HWND foreground = nullptr;
+	bool* refreshRequested = nullptr;
+	// Opt in to recording activation requests without acknowledging them.
+	QList<HWND>* activations = nullptr;
+	std::function<void(HWND)> onSetWindowPos;
 };
 
 inline FakeDesktop fakeDesktop;
@@ -214,13 +243,47 @@ inline FakeWindow& fakeWindow(HWND h) {
 }
 inline bool isOwnProcessWindow(HWND h) { return fakeWindow(h).own; }
 inline bool isMoreElevated(HWND h) { return fakeWindow(h).elevated; }
+inline QRect fakeRawRect(const FakeWindow& window) {
+	return window.frame.adjusted(
+	    -window.frameInsets.left(),
+	    -window.frameInsets.top(),
+	    window.frameInsets.right(),
+	    window.frameInsets.bottom()
+	);
+}
+inline void applyFakeRawMove(FakeWindow& window, const QRect& rawRect, qint64 appliedAt) {
+	auto rect = rawRect;
+	if (window.dpiAwareness != DPI_AWARENESS_PER_MONITOR_AWARE
+	    && fakeDesktop.threadAwareness != DPI_AWARENESS_PER_MONITOR_AWARE)
+	{
+		// The request is taken on the window's virtualized grid, so the
+		// physical result drifts away from the requested tile.
+		rect = scaleRect(rect, window.dpiScale);
+	} else if (window.dpiAwareness != DPI_AWARENESS_PER_MONITOR_AWARE) {
+		rect = snapRect(rect, window.dpiScale);
+	}
+	if (!window.frameInsets.isNull()) {
+		rect = rect.adjusted(
+		    window.frameInsets.left(),
+		    window.frameInsets.top(),
+		    -window.frameInsets.right(),
+		    -window.frameInsets.bottom()
+		);
+	}
+	rect.setSize(rect.size().expandedTo(window.minimumSize));
+	if (window.maximumSize.isValid()) rect.setSize(rect.size().boundedTo(window.maximumSize));
+	window.frame = rect;
+	if (window.firstMoveAppliedAt < 0) window.firstMoveAppliedAt = appliedAt;
+	window.lastMoveAppliedAt = appliedAt;
+}
 inline BOOL GetWindowRect(HWND h, RECT* r) {
 	auto& window = fakeWindow(h);
+	window.frameReads++;
 	if (!window.exists) {
 		fakeDesktop.error = ERROR_INVALID_WINDOW_HANDLE;
 		return FALSE;
 	}
-	auto rect = window.frame;
+	auto rect = fakeRawRect(window);
 	// A window that is not per-monitor aware reports its rectangle on its own
 	// scaled grid unless the reader is per-monitor aware too. This is the
 	// mismatch that made every placement look wrong.
@@ -235,6 +298,7 @@ inline BOOL GetWindowRect(HWND h, RECT* r) {
 inline HRESULT DwmGetWindowAttribute(HWND h, DWORD attribute, void* r, DWORD size) {
 	auto& window = fakeWindow(h);
 	if (attribute == DWMWA_EXTENDED_FRAME_BOUNDS && size == sizeof(RECT)) {
+		window.frameReads++;
 		// The extended frame bounds stay in physical pixels, whatever the caller.
 		*static_cast<RECT*>(r) = toRECT(window.frame);
 		return S_OK;
@@ -272,25 +336,32 @@ inline HRESULT DwmSetWindowAttribute(HWND h, DWORD attribute, const void* value,
 inline BOOL SetWindowPos(HWND h, HWND, int x, int y, int w, int height, UINT) {
 	auto& window = fakeWindow(h);
 	window.moves++;
+	if (fakeDesktop.onSetWindowPos) fakeDesktop.onSetWindowPos(h);
 	if (window.moveError != 0 || !window.exists) {
 		fakeDesktop.error = window.exists ? window.moveError : ERROR_INVALID_WINDOW_HANDLE;
 		if (window.hideOnMoveError) window.visible = false;
 		return FALSE;
 	}
 	if (!window.ignoreMoves) {
-		auto rect = QRect(x, y, w, height);
-		if (window.dpiAwareness != DPI_AWARENESS_PER_MONITOR_AWARE
-		    && fakeDesktop.threadAwareness != DPI_AWARENESS_PER_MONITOR_AWARE)
-		{
-			// The request is taken on the window's virtualized grid, so the
-			// physical result drifts away from the requested tile.
-			rect = scaleRect(rect, window.dpiScale);
-		} else if (window.dpiAwareness != DPI_AWARENESS_PER_MONITOR_AWARE) {
-			rect = snapRect(rect, window.dpiScale);
+		const auto rawRect = QRect(x, y, w, height);
+		if (window.deferMoves || window.moveDelayMs > 0 || window.resizeDelayMs > 0) {
+			const auto lastSize = window.pendingMoves.isEmpty()
+			                        ? fakeRawRect(window).size()
+			                        : window.pendingMoves.last().rawRect.size();
+			const bool isResize = rawRect.size() != lastSize;
+			const int delay =
+			    (isResize && window.resizeDelayMs > 0) ? window.resizeDelayMs : window.moveDelayMs;
+			const qint64 startAt = window.pendingMoves.isEmpty()
+			                         ? fakeDesktop.now
+			                         : std::max(fakeDesktop.now, window.pendingMoves.last().applyAt);
+			window.pendingMoves.append({rawRect, fakeDesktop.now, startAt + delay});
+			const int depth = static_cast<int>(window.pendingMoves.size());
+			if (depth > window.maxPendingMoves) window.maxPendingMoves = depth;
+			const int stale = qMax(0, depth - 1);
+			if (stale > window.maxStaleMoves) window.maxStaleMoves = stale;
+		} else {
+			applyFakeRawMove(window, rawRect, fakeDesktop.now);
 		}
-		rect.setSize(rect.size().expandedTo(window.minimumSize));
-		if (window.maximumSize.isValid()) rect.setSize(rect.size().boundedTo(window.maximumSize));
-		window.frame = rect;
 	}
 	return TRUE;
 }
@@ -314,7 +385,10 @@ inline DPI_AWARENESS_CONTEXT SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT 
 	return fakeContextOf(previous);
 }
 inline BOOL IsIconic(HWND h) { return fakeWindow(h).minimized; }
-inline BOOL IsZoomed(HWND h) { return fakeWindow(h).maximized; }
+inline BOOL IsZoomed(HWND h) {
+	const auto& window = fakeWindow(h);
+	return window.nativeZoomed.value_or(window.maximized);
+}
 inline BOOL IsHungAppWindow(HWND h) { return fakeWindow(h).hung; }
 inline BOOL IsWindow(HWND h) {
 	return fakeDesktop.windows.contains(h) && fakeWindow(h).exists;
@@ -362,7 +436,7 @@ inline BOOL SetWindowPlacement(HWND h, const WINDOWPLACEMENT* p) {
 	window.maximized = p->showCmd == SW_SHOWMAXIMIZED;
 	return TRUE;
 }
-inline HWND GetForegroundWindow() { return nullptr; }
+inline HWND GetForegroundWindow() { return fakeDesktop.foreground; }
 inline BOOL GetCursorPos(POINT* p) {
 	*p = {fakeDesktop.cursor.x(), fakeDesktop.cursor.y()};
 	return TRUE;
@@ -371,6 +445,13 @@ inline BOOL GetCursorPos(POINT* p) {
 inline int GetSystemMetrics(int index) {
 	if (index != SM_CXDRAG && index != SM_CYDRAG) qFatal("Unexpected system metric in fixture");
 	return 4;
+}
+inline BOOL SystemParametersInfoW(UINT action, UINT, PVOID param, UINT) {
+	if (action != SPI_GETCLIENTAREAANIMATION || param == nullptr) {
+		qFatal("Unexpected SystemParametersInfoW query in fixture");
+	}
+	*static_cast<BOOL*>(param) = fakeDesktop.animationsEnabled ? TRUE : FALSE;
+	return TRUE;
 }
 inline HANDLE CreateMutexW(LPSECURITY_ATTRIBUTES, BOOL, LPCWSTR name) {
 	fakeDesktop.mutexName = QString::fromWCharArray(name);
@@ -481,6 +562,9 @@ public:
 	}
 	bool minimized() const { return fakeWindow(handle).minimized; }
 	bool maximized() const { return fakeWindow(handle).maximized; }
+	bool isTrackedAndOwned() const;
+	void setMaximized(bool value) { fakeWindow(handle).maximizeRequests.append(value); }
+	void setFullscreen(bool value) { fakeWindow(handle).fullscreen = value; }
 	bool fullscreen() const { return fakeWindow(handle).fullscreen; }
 	bool cloaked() const { return fakeWindow(handle).cloak != FakeWindow::Cloak::None; }
 	bool appCloaked() const { return fakeWindow(handle).cloak == FakeWindow::Cloak::App; }
@@ -511,7 +595,11 @@ public:
 		emit this->fullscreenChanged();
 	}
 	int desktop() const { return fakeWindow(handle).desktop; }
-	void activate() { qFatal("Unexpected focus mutation in fixture"); }
+	bool activate() {
+		if (!fakeDesktop.activations) qFatal("Unexpected focus mutation in fixture");
+		fakeDesktop.activations->append(handle);
+		return true;
+	}
 signals:
 	void minimizedChanged();
 	void appCloakedChanged();
@@ -564,7 +652,10 @@ public:
 		auto* screen = screenForMonitor(monitor);
 		return screen != nullptr ? screen : QGuiApplication::primaryScreen();
 	}
-	void refreshForeground() { qFatal("Unexpected foreground refresh in fixture"); }
+	void refreshForeground() {
+		if (!fakeDesktop.refreshRequested) qFatal("Unexpected foreground refresh in fixture");
+		*fakeDesktop.refreshRequested = true;
+	}
 	// Production publishes every EVENT_SYSTEM_FOREGROUND on the raw stream and
 	// only then updates the active window, so a foreground event for the window
 	// that is already active changes nothing. Deliver both halves in that order.
@@ -584,5 +675,9 @@ signals:
 	void movingLocationChanged(TrackedWindow*);
 	void tilingActiveChanged();
 };
+
+inline bool TrackedWindow::isTrackedAndOwned() const {
+	return WindowTracker::instance()->windowFor(handle) == this && fakeWindow(handle).currentOwner;
+}
 
 } // namespace qs::windows

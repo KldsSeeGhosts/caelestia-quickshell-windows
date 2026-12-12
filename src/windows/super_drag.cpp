@@ -680,7 +680,7 @@ void updateDrag(Drag& drag, POINT point) {
 		return;
 	}
 
-	flushDrag(drag, point);
+	drag.placement.dirty = true;
 }
 
 bool anchorTarget(Drag& drag, LONG& x, LONG& y) {
@@ -882,7 +882,17 @@ void pumpDrag(Drag& drag) {
 		return;
 	}
 
-	if (drag.phase == DragPhase::Dragging && drag.placement.dirty) flushDrag(drag, drag.last);
+	if (dragBatchPumpAction(
+	        drag.phase == DragPhase::Dragging && drag.alive,
+	        drag.cancelling,
+	        drag.ending,
+	        drag.placement.pending,
+	        drag.placement.dirty
+	    )
+	    == DragBatchPumpAction::FlushMove)
+	{
+		flushDrag(drag, drag.last);
+	}
 }
 
 DWORD dragWaitTimeout(const Drag& drag) {
@@ -1035,7 +1045,9 @@ void SuperDragManager::workerMain() {
 			continue;
 		}
 
-		while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+		uint32_t drained = 0;
+		while (dragDrainShouldContinue(drained) && PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+			++drained;
 			switch (msg.message) {
 			case WM_QUIT: completeDrag(drag, DragWaitResult::Done); return;
 			case WM_SD_BEGIN_MOVE:
@@ -1073,8 +1085,8 @@ void SuperDragManager::workerMain() {
 			}
 			default: DispatchMessageW(&msg); break;
 			}
-			pumpDrag(drag);
 		}
+		pumpDrag(drag);
 	}
 }
 

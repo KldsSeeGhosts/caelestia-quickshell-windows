@@ -148,6 +148,10 @@ class TilingDragTest: public QObject {
 	void finish(TrackedWindow* window) {
 		emit WindowTracker::instance()->moveSizeEnded(window);
 		manager->sync();
+		for (int steps = 0; manager->snapTimer.isActive() && steps < 64; ++steps) {
+			fakeDesktop.now += qMax(1, manager->snapTimer.interval());
+			manager->stepSnaps();
+		}
 	}
 
 	void dragTo(TrackedWindow* window, const QPoint& cursor, bool super) {

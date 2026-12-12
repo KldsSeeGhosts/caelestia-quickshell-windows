@@ -545,7 +545,7 @@ qs_windows_test(PORTABLE tiling_observability WIN32_DEFS WINDOWS_INCLUDE
 # Never link native window_tracker/virtual_desktops/util into this executable.
 # Manager tests use a QPA test screen, drag tests cover preview and commit,
 # and reload tests check the process-lifetime manager across QQmlEngines.
-foreach(suite IN ITEMS tiling_manager tiling_drag tiling_reload)
+foreach(suite IN ITEMS tiling_manager tiling_drag tiling_reload tiling_motion dispatcher_tiling)
 	qs_windows_test(PORTABLE ${suite} WIN32_DEFS WINDOWS_INCLUDE
 		SOURCES
 			${QS_WINDOWS_SRC}/tiling_persistence.cpp
@@ -1022,6 +1022,9 @@ qs_windows_test(PORTABLE explorer_hang_hardening WIN32_DEFS WINDOWS_INCLUDE
 # Super-drag restore/placement waits: geometry decides completion, the deadline
 # only reports failure.
 qs_windows_test(PORTABLE super_drag_wait WIN32_DEFS WINDOWS_INCLUDE LIBRARIES Qt6::Core Qt6::Test)
+add_library(super_drag_compile_check OBJECT ${QS_WINDOWS_SRC}/super_drag.cpp)
+target_compile_definitions(super_drag_compile_check PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+target_link_libraries(super_drag_compile_check PRIVATE Qt6::Quick Qt6::Qml)
 
 # Application id for a window whose process cannot be opened, such as the
 # deferred User Account Control request of consent.exe. Reads the process
@@ -1188,7 +1191,7 @@ qs_add_portable_runner(portable_runtime SUITES
 	elevated_helper
 )
 qs_add_portable_runner(portable_tiling SUITES
-	tiling_layout tiling_observability tiling_manager tiling_drag tiling_reload window_decorations
+	tiling_layout tiling_observability tiling_manager tiling_drag tiling_reload tiling_motion dispatcher_tiling window_decorations
 	EXTRA_OBJECTS qs_tiling_fakes
 )
 qs_add_portable_runner(portable_services SUITES
@@ -1255,7 +1258,7 @@ qs_add_portable_runner(portable_network SUITES
 set_tests_properties(hotkeys_routing_taskbar_filter keyboard_hook_taskbar_filter PROPERTIES
 	ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QS_WINDOWS_TASKBAR_SHORTCUT_FILTER=1")
 set_tests_properties(screen_identity hyprland_monitor panel_animation screenshot_jobs
-	lazyloader foreground_observer display_identity window_stack
+	lazyloader foreground_observer display_identity window_stack dispatcher_tiling
 	erm625_native_desktop_facade capture_dimensions fileview_transaction input_timing
 	PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 set_tests_properties(clipboard_capture clipboard_writer PROPERTIES ENVIRONMENT
@@ -1411,13 +1414,13 @@ set(QS_TESTS_PORTABLE
 	tiling_layout dispatcher virtual_desktops hotkeys_routing hotkeys_routing_taskbar_filter
 	keyboard_hook keyboard_hook_taskbar_filter input_timing input_settings input_mask
 	bt_pairing_policy mpris_status mpris_art_cache pw_audio_control
-	upower_status tiling_observability tiling_manager tiling_drag tiling_reload window_decorations
+	upower_status tiling_observability tiling_manager tiling_drag tiling_reload tiling_motion window_decorations
 	transition_trace foreground_observer activation_policy fullscreen_app_state
 	panel_topmost panel_focus_style power_profiles brightness_route display_identity
 	window_action
 	native_desktop_recovery pw_session_worker idle_request launcher_exit input_settle
 	super_drag_wait process_image_name explorer_hang_hardening process_launch launch_request
-	network_wifi_route runtime_paths lazyloader app_actions dispatch_refusal hyprland_qml
+	network_wifi_route runtime_paths lazyloader app_actions dispatch_refusal dispatcher_tiling hyprland_qml
 	fullscreen_ownership display_transaction clipboard_capture clipboard_writer capture_dimensions
 	erm625_native_desktop_facade network_wifi_identity capture_affinity window_stack
 	fileview_transaction desktop_embedding elevated_helper
