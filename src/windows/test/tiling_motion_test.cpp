@@ -398,6 +398,15 @@ private slots:
 		    motion::decideMotionStep(116, 116, 0.5, false, false, true),
 		    motion::MotionStepAction::SendIntermediate
 		);
+
+		// finalizeInsteadOfIntermediate: unknown latency never finalizes,
+		// and the boundary is exactly now + latency == finalizeAt.
+		QVERIFY(!motion::finalizeInsteadOfIntermediate(100, 0, 102));
+		QVERIFY(!motion::finalizeInsteadOfIntermediate(100, -5, 102));
+		QVERIFY(!motion::finalizeInsteadOfIntermediate(100, 1, 102));
+		QVERIFY(motion::finalizeInsteadOfIntermediate(100, 2, 102));
+		QVERIFY(motion::finalizeInsteadOfIntermediate(100, 50, 102));
+		QVERIFY(!motion::finalizeInsteadOfIntermediate(50, 50, 102));
 	}
 
 	void interactiveSwapStartsImmediatelyAndEasesSmoothly() {
@@ -999,6 +1008,180 @@ private slots:
 		QVERIFY(!manager->syncTimer.isActive());
 	}
 
+	void slowSwapFinalizesInsteadOfSendingUnlandableIntermediate_data() {
+		QTest::addColumn<int>("delayMs");
+		QTest::newRow("slow-50ms") << 50;
+		QTest::newRow("slow-60ms") << 60;
+	}
+
+	// On a 50-60ms client the lead step lands after the animation is half
+	// over. The next eased intermediate would land at ~96% of the way, but
+	// finalizing then queues the real final behind it. Sending the final as
+	// soon as the lead lands (when the observed send-to-land latency means
+	// another intermediate cannot land before the finalize time) reaches the
+	// exact target sooner, with no stale intermediate in between.
+	void slowSwapFinalizesInsteadOfSendingUnlandableIntermediate() {
+		QFETCH(int, delayMs);
+		auto* a = add(1);
+		auto* b = add(2);
+		fakeDesktop.active = a->hwnd();
+		enable();
+		const auto tileA = fakeWindow(a->hwnd()).frame;
+		const auto tileB = fakeWindow(b->hwnd()).frame;
+
+		fakeWindow(a->hwnd()).moveDelayMs = delayMs;
+		fakeWindow(b->hwnd()).moveDelayMs = delayMs;
+		resetCounters();
+		const qint64 simStart = fakeDesktop.now;
+
+		QVERIFY(manager->swapDirection(Edge::Right));
+		QCOMPARE(fireScheduledSyncAndMeasureLatency(), 0);
+		QCOMPARE(fakeWindow(a->hwnd()).pendingMoves.size(), 1);
+		QCOMPARE(fakeWindow(b->hwnd()).pendingMoves.size(), 1);
+
+		runSimulatedUntilIdle(1500);
+		drain();
+
+		QCOMPARE(fakeWindow(a->hwnd()).frame, tileB);
+		QCOMPARE(fakeWindow(b->hwnd()).frame, tileA);
+		QCOMPARE(manager->managed.at(a).disposition, tiling::PlacementDisposition::Landed);
+		QCOMPARE(manager->managed.at(b).disposition, tiling::PlacementDisposition::Landed);
+		QCOMPARE(manager->managed.at(a).corrections, 0);
+		QCOMPARE(manager->managed.at(b).corrections, 0);
+
+		const qint64 finalLatency = qMax(
+		    fakeWindow(a->hwnd()).lastMoveAppliedAt, fakeWindow(b->hwnd()).lastMoveAppliedAt
+		) - simStart;
+		QVERIFY2(
+		    finalLatency <= 140,
+		    qPrintable(QStringLiteral(
+		               "delay %1ms final latency %2ms exceeds 140ms (stale intermediate queued final)"
+		    )
+		                   .arg(delayMs)
+		                   .arg(finalLatency))
+		);
+		QVERIFY2(
+		    fakeWindow(a->hwnd()).moves <= 2 && fakeWindow(b->hwnd()).moves <= 2,
+		    qPrintable(QStringLiteral("delay %1ms moves a=%2 b=%3, expected at most 2 each")
+		                   .arg(delayMs)
+		                   .arg(fakeWindow(a->hwnd()).moves)
+		                   .arg(fakeWindow(b->hwnd()).moves))
+		);
+		QCOMPARE(fakeWindow(a->hwnd()).maxStaleMoves, 0);
+		QCOMPARE(fakeWindow(b->hwnd()).maxStaleMoves, 0);
+	}
+
+	// Reversing to the origin tile while the lead step is still queued: the
+	// deferred return animation must send its final as soon as the stale
+	// lead lands instead of spending a second intermediate on the way back.
+	void slowReversalFinalizesInsteadOfSendingUnlandableIntermediate() {
+		auto* a = add(1);
+		auto* b = add(2);
+		fakeDesktop.active = a->hwnd();
+		enable();
+		const auto tileA = fakeWindow(a->hwnd()).frame;
+		const auto tileB = fakeWindow(b->hwnd()).frame;
+
+		fakeWindow(a->hwnd()).moveDelayMs = 50;
+		fakeWindow(b->hwnd()).moveDelayMs = 50;
+		resetCounters();
+
+		QVERIFY(manager->swapDirection(Edge::Right));
+		QCOMPARE(fireScheduledSyncAndMeasureLatency(), 0);
+		QCOMPARE(fakeWindow(a->hwnd()).pendingMoves.size(), 1);
+
+		fakeDesktop.now += 10;
+		const qint64 reversalAt = fakeDesktop.now;
+		QVERIFY(manager->swapDirection(Edge::Left));
+		QCOMPARE(fireScheduledSyncAndMeasureLatency(), 0);
+		// Deferred while the lead is in flight: still exactly one queued move.
+		QCOMPARE(fakeWindow(a->hwnd()).pendingMoves.size(), 1);
+		QCOMPARE(fakeWindow(b->hwnd()).pendingMoves.size(), 1);
+
+		runSimulatedUntilIdle(1500);
+		drain();
+
+		QCOMPARE(fakeWindow(a->hwnd()).frame, tileA);
+		QCOMPARE(fakeWindow(b->hwnd()).frame, tileB);
+		QCOMPARE(manager->managed.at(a).disposition, tiling::PlacementDisposition::Landed);
+		QCOMPARE(manager->managed.at(b).disposition, tiling::PlacementDisposition::Landed);
+		QCOMPARE(manager->managed.at(a).corrections, 0);
+		QVERIFY(fakeWindow(a->hwnd()).maxStaleMoves <= 1);
+		QVERIFY(fakeWindow(b->hwnd()).maxStaleMoves <= 1);
+
+		const qint64 finalLatency = qMax(
+		    fakeWindow(a->hwnd()).lastMoveAppliedAt, fakeWindow(b->hwnd()).lastMoveAppliedAt
+		) - reversalAt;
+		QVERIFY2(
+		    finalLatency <= 130,
+		    qPrintable(QStringLiteral(
+		               "reversal final latency %1ms exceeds 130ms (stale intermediate queued final)"
+		    )
+		                   .arg(finalLatency))
+		);
+		QVERIFY2(
+		    fakeWindow(a->hwnd()).moves <= 2 && fakeWindow(b->hwnd()).moves <= 2,
+		    qPrintable(QStringLiteral("reversal moves a=%1 b=%2, expected at most 2 each")
+		                   .arg(fakeWindow(a->hwnd()).moves)
+		                   .arg(fakeWindow(b->hwnd()).moves))
+		);
+	}
+
+	// The same early finalize must hold independently on a 60 Hz monitor
+	// and when a fused 144 Hz peer drives the shared snap timer faster.
+	void mixedRefreshSlowSwapsFinalizeWithoutStaleIntermediate() {
+		addMonitor(QRect(1920, 0, 1920, 1080), 1.0, 144.0, QStringLiteral("slow-mixed-144hz"));
+		auto* a = add(1, 0);
+		auto* b = add(2, 0);
+		auto* c = add(3, 1);
+		auto* d = add(4, 1);
+		enable();
+		const auto tileA = fakeWindow(a->hwnd()).frame;
+		const auto tileB = fakeWindow(b->hwnd()).frame;
+		const auto tileC = fakeWindow(c->hwnd()).frame;
+		const auto tileD = fakeWindow(d->hwnd()).frame;
+
+		for (auto* w: {a, b, c, d}) fakeWindow(w->hwnd()).moveDelayMs = 50;
+		resetCounters();
+		const qint64 simStart = fakeDesktop.now;
+
+		fakeDesktop.active = a->hwnd();
+		QVERIFY(manager->swapDirection(Edge::Right));
+		fakeDesktop.active = c->hwnd();
+		QVERIFY(manager->swapDirection(Edge::Right));
+		QCOMPARE(fireScheduledSyncAndMeasureLatency(), 0);
+
+		runSimulatedUntilIdle(1500);
+		drain();
+
+		QCOMPARE(fakeWindow(a->hwnd()).frame, tileB);
+		QCOMPARE(fakeWindow(b->hwnd()).frame, tileA);
+		QCOMPARE(fakeWindow(c->hwnd()).frame, tileD);
+		QCOMPARE(fakeWindow(d->hwnd()).frame, tileC);
+		for (auto* w: {a, b, c, d}) {
+			QCOMPARE(
+			    manager->managed.at(w).disposition, tiling::PlacementDisposition::Landed
+			);
+			QVERIFY2(
+			    fakeWindow(w->hwnd()).moves <= 2,
+			    qPrintable(QStringLiteral("window %1 moves=%2, expected at most 2")
+			                   .arg(quintptr(w->hwnd()))
+			                   .arg(fakeWindow(w->hwnd()).moves))
+			);
+			QCOMPARE(fakeWindow(w->hwnd()).maxStaleMoves, 0);
+		}
+
+		qint64 finalLatency = 0;
+		for (auto* w: {a, b, c, d}) {
+			finalLatency = qMax(finalLatency, fakeWindow(w->hwnd()).lastMoveAppliedAt);
+		}
+		QVERIFY2(
+		    finalLatency - simStart <= 130,
+		    qPrintable(QStringLiteral("mixed-refresh final latency %1ms exceeds 130ms")
+		                   .arg(finalLatency - simStart))
+		);
+	}
+
 	void midFlightFrameInsetChangeLandsOnExactTarget() {
 		auto* a = add(1);
 		auto* b = add(2);
@@ -1194,10 +1377,10 @@ private slots:
 	void benchmarkNormalVsDelayedClients() {
 		constexpr int ITERS = 40;
 
-		// Compare normal (0ms, 4ms) vs delayed (50ms, 120ms) simulated clients on 60Hz swap.
+		// Compare normal (0ms, 4ms) vs delayed (50ms, 120ms, 150ms) simulated clients on 60Hz swap.
 		// Note: sim_first_applied_ms and sim_final_landed_ms measure simulated fakeDesktop.now
 		// timer intervals, not real wall time or DWM display scanout.
-		for (const int delayMs: {0, 4, 50, 120}) {
+		for (const int delayMs: {0, 4, 50, 120, 150}) {
 			auto* a = add(1);
 			auto* b = add(2);
 			add(3);
@@ -1265,8 +1448,8 @@ private slots:
 			init();
 		}
 
-		// Compare normal (0ms) vs slow-resizing (50ms) client on 144Hz edge-drag burst.
-		for (const int resizeDelayMs: {0, 50}) {
+		// Compare normal (0ms) vs slow-resizing (50ms, 150ms) client on 144Hz edge-drag burst.
+		for (const int resizeDelayMs: {0, 50, 150}) {
 			addMonitor(QRect(1920, 0, 1920, 1080), 1.0, 144.0, QStringLiteral("bench-edge-async"));
 			auto* a = add(1, 1);
 			auto* b = add(2, 1);
