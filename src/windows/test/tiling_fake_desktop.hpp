@@ -145,6 +145,9 @@ struct FakeDesktop {
 	bool borderSupported = true;
 	bool animationsEnabled = true;
 	HWND active = nullptr;
+	HWND foreground = nullptr;
+	// Opt in to recording activation requests without acknowledging them.
+	QList<HWND>* activations = nullptr;
 };
 
 inline FakeDesktop fakeDesktop;
@@ -367,7 +370,7 @@ inline BOOL SetWindowPlacement(HWND h, const WINDOWPLACEMENT* p) {
 	window.maximized = p->showCmd == SW_SHOWMAXIMIZED;
 	return TRUE;
 }
-inline HWND GetForegroundWindow() { return nullptr; }
+inline HWND GetForegroundWindow() { return fakeDesktop.foreground; }
 inline BOOL GetCursorPos(POINT* p) {
 	*p = {fakeDesktop.cursor.x(), fakeDesktop.cursor.y()};
 	return TRUE;
@@ -523,7 +526,10 @@ public:
 		emit this->fullscreenChanged();
 	}
 	int desktop() const { return fakeWindow(handle).desktop; }
-	void activate() { qFatal("Unexpected focus mutation in fixture"); }
+	void activate() {
+		if (!fakeDesktop.activations) qFatal("Unexpected focus mutation in fixture");
+		fakeDesktop.activations->append(handle);
+	}
 signals:
 	void minimizedChanged();
 	void appCloakedChanged();

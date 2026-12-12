@@ -124,6 +124,7 @@ public:
 
 	[[nodiscard]] bool isTiled(TrackedWindow* window) const;
 	[[nodiscard]] TrackedWindow* focusedWindow() const;
+	[[nodiscard]] bool hasUnmanagedForeground() const;
 	[[nodiscard]] InteractiveTarget classifyInteractive(TrackedWindow* window) const;
 	[[nodiscard]] bool canFocusCandidate(TrackedWindow* window, bool floatingOnly = false) const;
 
@@ -201,6 +202,7 @@ signals:
 
 private:
 	friend class TilingManagerTest;
+	friend class DispatcherTilingTest;
 	friend class TilingReloadTest;
 	friend class TilingDragTest;
 	friend class TilingMotionTest;
@@ -534,7 +536,6 @@ private:
 	    bool activeManaged
 	);
 	[[nodiscard]] ForegroundResolution currentForeground() const;
-	[[nodiscard]] bool hasUnmanagedForeground() const;
 	[[nodiscard]] Managed* tiledWindow(TrackedWindow* window);
 	[[nodiscard]] Managed* tiledActive();
 	template <typename Fn>

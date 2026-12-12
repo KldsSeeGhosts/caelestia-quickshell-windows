@@ -2789,7 +2789,7 @@ tiling::ScrollingLayout* TilingManager::scrollingFor(TrackedWindow* window, Layo
 
 	auto& m = iter->second;
 	auto* scroll = TilingManager::scrollingOf(m.layout);
-	if (scroll == nullptr || this->stateOf(m) != State::Tiled) return nullptr;
+	if (scroll == nullptr || this->classifyInteractive(window) != InteractiveTarget::Tiled) return nullptr;
 
 	*layout = m.layout;
 	this->prepareScrolling(m.layout);
@@ -2817,7 +2817,7 @@ void TilingManager::settle(Layout* layout, bool interactive, bool animate) {
 	if (current != nullptr && this->classifyInteractive(current) == InteractiveTarget::Protected) {
 		return;
 	}
-	if (this->stateOf(this->managed.at(window)) != State::Tiled) return;
+	if (this->classifyInteractive(window) != InteractiveTarget::Tiled) return;
 
 	layout->lastFocused = window;
 	window->activate();
@@ -2841,7 +2841,7 @@ bool TilingManager::focusIdleStrip() {
 	if (scroll == nullptr) return false;
 
 	auto* window = this->windowOf(scroll->active());
-	if (window == nullptr || this->stateOf(this->managed.at(window)) != State::Tiled) return false;
+	if (window == nullptr || this->classifyInteractive(window) != InteractiveTarget::Tiled) return false;
 
 	qCDebug(logTiling) << "No window has the focus; focusing the strip's column" << window->addressHex();
 	this->settle(layout);
@@ -3982,12 +3982,15 @@ TilingManager::InteractiveTarget TilingManager::classifyInteractive(TrackedWindo
 	if (iter == this->managed.end()) return InteractiveTarget::Protected;
 
 	const auto& m = iter->second;
+	// A fullscreen transition can still have the old tile's exact frame.
+	// Keep its layout slot, but don't use it for interactive commands.
+	if (window->fullscreen()) return InteractiveTarget::Protected;
 	auto state = this->stateOf(m);
 
 	if (state == State::Tiled) {
 		if (m.layout != nullptr) return InteractiveTarget::Tiled;
 		auto* hwnd = window->hwnd();
-		if (IsIconic(hwnd) || IsZoomed(hwnd) || window->fullscreen()) {
+		if (IsIconic(hwnd) || IsZoomed(hwnd)) {
 			return InteractiveTarget::Protected;
 		}
 		return InteractiveTarget::EligibleFloating;
@@ -4010,7 +4013,7 @@ TilingManager::InteractiveTarget TilingManager::classifyInteractive(TrackedWindo
 		return InteractiveTarget::Protected;
 	}
 
-	if (window->hidden() || window->maximized() || window->fullscreen()
+	if (window->hidden() || window->maximized()
 	    || IsIconic(hwnd) || IsZoomed(hwnd)
 	    || m.fullscreenSuspended || m.fullscreenRecoveryUntil > tilingNow()
 	    || this->isBorderlessFullscreen(m, facts))
@@ -4036,7 +4039,7 @@ TilingManager::Managed* TilingManager::tiledWindow(TrackedWindow* window) {
 	if (iter == this->managed.end()) return nullptr;
 
 	auto& m = iter->second;
-	if (m.layout == nullptr || this->stateOf(m) != State::Tiled) return nullptr;
+	if (m.layout == nullptr || this->classifyInteractive(window) != InteractiveTarget::Tiled) return nullptr;
 	return &m;
 }
 
@@ -4062,7 +4065,7 @@ TilingManager::Managed* TilingManager::neighbour(const Managed& from, Edge direc
 			if (window == nullptr || window == from.window) continue;
 
 			auto& m = this->managed.at(window);
-			if (this->stateOf(m) != State::Tiled || layout->tree->isParked(id)) continue;
+			if (layout->tree->isParked(id) || this->classifyInteractive(window) != InteractiveTarget::Tiled) continue;
 
 			auto box = layout->tree->box(id);
 			auto distance = 0;
@@ -4219,7 +4222,7 @@ bool TilingManager::focusDirection(Edge direction) {
 		auto id = scroll->neighbor(idOf(m->window), direction, false);
 		auto* nextWindow = this->windowOf(id);
 		if (nextWindow != nullptr && nextWindow != m->window
-		    && this->stateOf(this->managed.at(nextWindow)) == State::Tiled)
+		    && this->classifyInteractive(nextWindow) == InteractiveTarget::Tiled)
 		{
 			scroll->activate(id);
 			this->settle(m->layout, true, true);
@@ -4277,7 +4280,7 @@ bool TilingManager::swapDirection(Edge direction) {
 		this->prepareScrolling(m->layout);
 		auto* other = this->windowOf(scroll->neighbor(idOf(m->window), direction, false));
 		if (other != nullptr && other != m->window
-		    && this->stateOf(this->managed.at(other)) == State::Tiled)
+		    && this->classifyInteractive(other) == InteractiveTarget::Tiled)
 		{
 			this->swapWindows(*m, this->managed.at(other), true);
 			this->settle(m->layout, true, true);
@@ -4369,7 +4372,7 @@ bool TilingManager::focusColumn(TrackedWindow* window, Edge direction) {
 	    [this, window, direction](tiling::ScrollingLayout& scroll, Layout&) {
 		    auto id = scroll.neighbor(idOf(window), direction, true);
 		    auto* target = this->windowOf(id);
-		    if (target != nullptr && this->stateOf(this->managed.at(target)) == State::Tiled) {
+		    if (target != nullptr && this->classifyInteractive(target) == InteractiveTarget::Tiled) {
 			    (void)scroll.activate(id);
 		    }
 	    }

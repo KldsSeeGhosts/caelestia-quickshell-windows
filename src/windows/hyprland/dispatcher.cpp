@@ -27,6 +27,7 @@
 #include "../window_tracker.hpp"
 #include "connection.hpp"
 #include "dispatch_refusals.hpp"
+#include "dispatcher_tiling.hpp"
 #include "hyprland_toplevel.hpp"
 #include "monitor.hpp"
 #include "monitor_focus.hpp"
@@ -45,15 +46,6 @@ void sendWinShortcut(WORD key) {
 	    qs::windows::hotkeys::ModSuper,
 	    static_cast<uint8_t>(key)
 	);
-}
-
-std::optional<TilingManager::Edge> directionEdge(const QString& direction) {
-	auto d = direction.trimmed();
-	if (d.startsWith('l')) return TilingManager::Edge::Left;
-	if (d.startsWith('r')) return TilingManager::Edge::Right;
-	if (d.startsWith('u') || d.startsWith('t')) return TilingManager::Edge::Top;
-	if (d.startsWith('d') || d.startsWith('b')) return TilingManager::Edge::Bottom;
-	return std::nullopt;
 }
 
 std::optional<double> parseFraction(QString text) {
@@ -88,14 +80,6 @@ std::optional<qs::windows::tiling::FitMode> fitMode(const QString& name) {
 	if (name == "toend") return FitMode::ToEnd;
 	if (name == "tobeg" || name == "tobeginning") return FitMode::ToBeginning;
 	return std::nullopt;
-}
-
-WORD arrowKey(const QString& direction) {
-	if (direction.startsWith('l')) return VK_LEFT;
-	if (direction.startsWith('r')) return VK_RIGHT;
-	if (direction.startsWith('u')) return VK_UP;
-	if (direction.startsWith('d')) return VK_DOWN;
-	return 0;
 }
 
 qs::windows::process::LaunchResult launchCommandLine(
@@ -850,7 +834,7 @@ void Dispatcher::fullscreen(TrackedWindow* window, int mode) {
 	auto* tiling = TilingManager::active();
 	if (tiling != nullptr) {
 		auto* focused = window == this->ipc->tracker()->activeWindow() ? tiling->focusedWindow() : window;
-		if (focused == nullptr) return;
+		if (!focused || tiling->classifyInteractive(focused) == TilingManager::InteractiveTarget::Protected) return;
 		if (tiling->toggleFullWidth(focused)) return;
 		window = focused;
 	}
@@ -954,117 +938,19 @@ void Dispatcher::cycleWindow(std::optional<bool> backward) {
 }
 
 void Dispatcher::moveFocus(const QString& direction) {
-	auto edge = directionEdge(direction);
-	auto* tiling = TilingManager::active();
-	auto* tracker = this->ipc->tracker();
-	auto* desktops = this->ipc->desktops();
-	auto tilingTarget = TilingManager::InteractiveTarget::None;
-	TrackedWindow* active = nullptr;
-
-	if (tiling != nullptr) {
-		active = tiling->focusedWindow();
-		tilingTarget = tiling->classifyInteractive(active);
-		if (tilingTarget == TilingManager::InteractiveTarget::Protected) return;
-		if (edge && tilingTarget != TilingManager::InteractiveTarget::EligibleFloating
-		    && tiling->focusDirection(*edge))
-		{
-			return;
-		}
-	} else {
-		active = tracker->activeWindow();
+	if (!directional::moveFocus(this->ipc->tracker(), direction)) {
+		this->unsupported("movefocus " + direction);
 	}
-
-	auto current = desktops->currentIndex();
-	const auto floatingOnly =
-	    tiling != nullptr && tilingTarget == TilingManager::InteractiveTarget::Tiled;
-
-	QList<TrackedWindow*> candidates;
-	for (auto* window: tracker->windows()) {
-		if (window == active || window->minimized()) continue;
-		if (window->desktop() != -1 && window->desktop() != current) continue;
-		if (tiling != nullptr && !tiling->canFocusCandidate(window, floatingOnly)) continue;
-		candidates.append(window);
-	}
-
-	if (candidates.isEmpty()) return;
-
-	if (active == nullptr) {
-		candidates.first()->activate();
-		return;
-	}
-
-	auto origin = active->rect().center();
-	TrackedWindow* best = nullptr;
-	auto bestScore = std::numeric_limits<qint64>::max();
-
-	for (auto* window: candidates) {
-		auto delta = window->rect().center() - origin;
-		qint64 primary = 0;
-		qint64 secondary = 0;
-
-		if (direction.startsWith('l')) {
-			if (delta.x() >= 0) continue;
-			primary = -delta.x();
-			secondary = qAbs(delta.y());
-		} else if (direction.startsWith('r')) {
-			if (delta.x() <= 0) continue;
-			primary = delta.x();
-			secondary = qAbs(delta.y());
-		} else if (direction.startsWith('u')) {
-			if (delta.y() >= 0) continue;
-			primary = -delta.y();
-			secondary = qAbs(delta.x());
-		} else if (direction.startsWith('d')) {
-			if (delta.y() <= 0) continue;
-			primary = delta.y();
-			secondary = qAbs(delta.x());
-		} else {
-			this->unsupported("movefocus " + direction);
-			return;
-		}
-
-		auto score = primary + secondary * 2;
-		if (score < bestScore) {
-			bestScore = score;
-			best = window;
-		}
-	}
-
-	if (best != nullptr) best->activate();
 }
 
 void Dispatcher::moveWindow(const QString& direction) {
-	if (direction.startsWith("mon:")) {
-		this->unsupported("movewindow mon:");
-		return;
-	}
-
-	auto edge = directionEdge(direction);
-	auto* tiling = TilingManager::active();
-	if (tiling != nullptr && edge) {
-		auto* focused = tiling->focusedWindow();
-		switch (tiling->classifyInteractive(focused)) {
-		case TilingManager::InteractiveTarget::Tiled: (void)tiling->moveDirection(*edge); break;
-		case TilingManager::InteractiveTarget::EligibleFloating:
-			tiling->moveFloating(focused, *edge);
-			break;
-		case TilingManager::InteractiveTarget::Protected:
-		case TilingManager::InteractiveTarget::None: break;
-		}
-		return;
-	}
-
-	auto key = arrowKey(direction.trimmed());
-	if (key == 0) {
+	if (!directional::moveWindow(direction, sendWinShortcut)) {
 		this->unsupported("movewindow " + direction);
-		return;
 	}
-
-	sendWinShortcut(key);
 }
 
 void Dispatcher::swapWindow(const QString& direction) {
-	auto edge = directionEdge(direction);
+	auto edge = directional::directionEdge(direction);
 	auto* tiling = TilingManager::active();
 
 	if (tiling == nullptr || !edge) {
@@ -1143,20 +1029,16 @@ void Dispatcher::layoutMessage(const QString& message) {
 		auto mode = fitMode(argument);
 		handled = mode && tiling->fitColumns(window, *mode);
 	} else if (command == "focus" && !argument.isEmpty()) {
-		auto edge = directionEdge(argument);
+		auto edge = directional::directionEdge(argument);
 		handled = edge && tiling->focusColumn(window, *edge);
 	} else if (command == "movewindowto" && !argument.isEmpty()) {
-		auto edge = directionEdge(argument);
+		auto edge = directional::directionEdge(argument);
 		handled = edge.has_value();
 		if (edge && !tiling->moveIntoColumn(window, *edge)) {
-			if (target == TilingManager::InteractiveTarget::Tiled) {
-				(void)tiling->moveDirection(*edge);
-			} else if (target == TilingManager::InteractiveTarget::EligibleFloating) {
-				tiling->moveFloating(window, *edge);
-			}
+			directional::moveManaged(tiling, window, *edge);
 		}
 	} else if (command == "swapcol" && !argument.isEmpty()) {
-		auto edge = directionEdge(argument);
+		auto edge = directional::directionEdge(argument);
 		handled = edge && tiling->swapColumn(window, *edge);
 	} else if (command == "promote") {
 		handled = tiling->promote(window);
