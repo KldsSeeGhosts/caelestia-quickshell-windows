@@ -850,7 +850,9 @@ void Dispatcher::fullscreen(TrackedWindow* window, int mode) {
 	auto* tiling = TilingManager::active();
 	if (tiling != nullptr) {
 		auto* focused = window == this->ipc->tracker()->activeWindow() ? tiling->focusedWindow() : window;
-		if (focused != nullptr && tiling->toggleFullWidth(focused)) return;
+		if (focused == nullptr) return;
+		if (tiling->toggleFullWidth(focused)) return;
+		window = focused;
 	}
 
 	window->setMaximized(!window->maximized());
@@ -954,17 +956,33 @@ void Dispatcher::cycleWindow(std::optional<bool> backward) {
 void Dispatcher::moveFocus(const QString& direction) {
 	auto edge = directionEdge(direction);
 	auto* tiling = TilingManager::active();
-	if (tiling != nullptr && edge && tiling->focusDirection(*edge)) return;
-
 	auto* tracker = this->ipc->tracker();
 	auto* desktops = this->ipc->desktops();
-	auto* active = tracker->activeWindow();
+	auto tilingTarget = TilingManager::InteractiveTarget::None;
+	TrackedWindow* active = nullptr;
+
+	if (tiling != nullptr) {
+		active = tiling->focusedWindow();
+		tilingTarget = tiling->classifyInteractive(active);
+		if (tilingTarget == TilingManager::InteractiveTarget::Protected) return;
+		if (edge && tilingTarget != TilingManager::InteractiveTarget::EligibleFloating
+		    && tiling->focusDirection(*edge))
+		{
+			return;
+		}
+	} else {
+		active = tracker->activeWindow();
+	}
+
 	auto current = desktops->currentIndex();
+	const auto floatingOnly =
+	    tiling != nullptr && tilingTarget == TilingManager::InteractiveTarget::Tiled;
 
 	QList<TrackedWindow*> candidates;
 	for (auto* window: tracker->windows()) {
 		if (window == active || window->minimized()) continue;
 		if (window->desktop() != -1 && window->desktop() != current) continue;
+		if (tiling != nullptr && !tiling->canFocusCandidate(window, floatingOnly)) continue;
 		candidates.append(window);
 	}
 
@@ -1024,8 +1042,14 @@ void Dispatcher::moveWindow(const QString& direction) {
 	auto edge = directionEdge(direction);
 	auto* tiling = TilingManager::active();
 	if (tiling != nullptr && edge) {
-		if (!tiling->moveDirection(*edge)) {
-			tiling->moveFloating(this->ipc->tracker()->activeWindow(), *edge);
+		auto* focused = tiling->focusedWindow();
+		switch (tiling->classifyInteractive(focused)) {
+		case TilingManager::InteractiveTarget::Tiled: (void)tiling->moveDirection(*edge); break;
+		case TilingManager::InteractiveTarget::EligibleFloating:
+			tiling->moveFloating(focused, *edge);
+			break;
+		case TilingManager::InteractiveTarget::Protected:
+		case TilingManager::InteractiveTarget::None: break;
 		}
 		return;
 	}
@@ -1058,7 +1082,7 @@ void Dispatcher::toggleSplit() {
 		return;
 	}
 
-	if (auto* window = this->ipc->tracker()->activeWindow()) tiling->toggleSplit(window);
+	if (auto* window = tiling->focusedWindow()) tiling->toggleSplit(window);
 }
 
 void Dispatcher::layoutMessage(const QString& message) {
@@ -1069,7 +1093,8 @@ void Dispatcher::layoutMessage(const QString& message) {
 	}
 
 	auto* window = tiling->focusedWindow();
-	if (window == nullptr) return;
+	const auto target = tiling->classifyInteractive(window);
+	if (window == nullptr || target == TilingManager::InteractiveTarget::Protected) return;
 
 	auto parts = message.split(' ', Qt::SkipEmptyParts);
 	if (parts.isEmpty()) return;
@@ -1123,7 +1148,13 @@ void Dispatcher::layoutMessage(const QString& message) {
 	} else if (command == "movewindowto" && !argument.isEmpty()) {
 		auto edge = directionEdge(argument);
 		handled = edge.has_value();
-		if (edge && !tiling->moveIntoColumn(window, *edge)) this->moveWindow(argument);
+		if (edge && !tiling->moveIntoColumn(window, *edge)) {
+			if (target == TilingManager::InteractiveTarget::Tiled) {
+				(void)tiling->moveDirection(*edge);
+			} else if (target == TilingManager::InteractiveTarget::EligibleFloating) {
+				tiling->moveFloating(window, *edge);
+			}
+		}
 	} else if (command == "swapcol" && !argument.isEmpty()) {
 		auto edge = directionEdge(argument);
 		handled = edge && tiling->swapColumn(window, *edge);
@@ -1141,7 +1172,8 @@ void Dispatcher::layoutMessage(const QString& message) {
 }
 
 void Dispatcher::resizeActive(const QString& args) {
-	auto* window = this->ipc->tracker()->activeWindow();
+	auto* tiling = TilingManager::active();
+	auto* window = tiling != nullptr ? tiling->focusedWindow() : this->ipc->tracker()->activeWindow();
 	if (window == nullptr || window->screen() == nullptr) return;
 
 	auto parsed = parseResizeArguments(args);
@@ -1155,10 +1187,20 @@ void Dispatcher::resizeActive(const QString& args) {
 	auto x = resizeAxis(parsed.width, reference.width(), frame.width(), parsed.exact);
 	auto y = resizeAxis(parsed.height, reference.height(), frame.height(), parsed.exact);
 
-	if (auto* tiling = TilingManager::active()) {
-		auto dx = parsed.exact ? x - frame.width() : x;
-		auto dy = parsed.exact ? y - frame.height() : y;
-		if (tiling->resizeTiled(window, dx, dy)) return;
+	if (tiling != nullptr) {
+		switch (tiling->classifyInteractive(window)) {
+		case TilingManager::InteractiveTarget::Tiled: {
+			auto dx = parsed.exact ? x - frame.width() : x;
+			auto dy = parsed.exact ? y - frame.height() : y;
+			(void)tiling->resizeTiled(window, dx, dy);
+			return;
+		}
+		case TilingManager::InteractiveTarget::EligibleFloating:
+			TilingManager::resizeFloating(window, x, y, parsed.exact);
+			return;
+		case TilingManager::InteractiveTarget::Protected:
+		case TilingManager::InteractiveTarget::None: return;
+		}
 	}
 
 	TilingManager::resizeFloating(window, x, y, parsed.exact);
@@ -1169,9 +1211,13 @@ void Dispatcher::centerWindow() {
 	auto* window = tiling != nullptr ? tiling->focusedWindow() : this->ipc->tracker()->activeWindow();
 	if (window == nullptr) return;
 
-	if (tiling != nullptr && tiling->isTiled(window)) {
-		tiling->centerColumn(window);
-		return;
+	if (tiling != nullptr) {
+		switch (tiling->classifyInteractive(window)) {
+		case TilingManager::InteractiveTarget::Tiled: (void)tiling->centerColumn(window); return;
+		case TilingManager::InteractiveTarget::EligibleFloating: TilingManager::center(window); return;
+		case TilingManager::InteractiveTarget::Protected:
+		case TilingManager::InteractiveTarget::None: return;
+		}
 	}
 
 	TilingManager::center(window);
