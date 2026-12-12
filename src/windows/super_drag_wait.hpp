@@ -225,4 +225,33 @@ inline RECT dragRestoredRect(const RECT& normal, const RECT& maximizedFrame, POI
 	return RECT {.left = left, .top = top, .right = left + width, .bottom = top + height};
 }
 
+// Worker decision after draining all queued thread messages in one batch.
+// Running pumpDrag() after the PeekMessageW drain lets an already-queued
+// WM_SD_END, WM_SD_CANCEL, or newer WM_SD_MOVE supersede a stale dirty move
+// instead of launching an extra synchronous SetWindowPos round-trip.
+enum class DragBatchPumpAction : uint8_t {
+	None,
+	FlushMove,
+	FinishEnd,
+	FinishCancel,
+};
+
+inline DragBatchPumpAction dragBatchPumpAction(
+    bool active,
+    bool cancelling,
+    bool ending,
+    bool placementPending,
+    bool placementDirty
+) {
+	if (!active) return DragBatchPumpAction::None;
+	if (cancelling) {
+		return placementPending ? DragBatchPumpAction::None : DragBatchPumpAction::FinishCancel;
+	}
+	if (ending) {
+		return placementPending ? DragBatchPumpAction::None : DragBatchPumpAction::FinishEnd;
+	}
+	if (!placementPending && placementDirty) return DragBatchPumpAction::FlushMove;
+	return DragBatchPumpAction::None;
+}
+
 } // namespace qs::windows
