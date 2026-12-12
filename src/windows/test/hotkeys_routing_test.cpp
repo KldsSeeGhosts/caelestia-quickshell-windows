@@ -1,3 +1,5 @@
+#include <functional>
+
 #include <qcoreapplication.h>
 #include <qjsondocument.h>
 #include <qqmlcomponent.h>
@@ -295,6 +297,566 @@ private slots:
 		QVERIFY(manager->setPolicyBinds({}, {"Super+N", "Super+S"}));
 		QCOMPARE(manager->triggers.size(), 1);
 		QVERIFY(hasChord({.mods = ModSuper, .vk = 'N'}));
+	}
+
+	void seededProductionDefaultsExposeIdentityAndAllowPolicyReleaseReclaim() {
+		using namespace qs::windows::hotkeys;
+		auto* manager = HotkeyManager::instance();
+		Hotkeys hotkeys(nullptr);
+		QTemporaryDir root;
+		QVERIFY(root.isValid());
+		const auto originalOverride = qgetenv("CAELESTIA_WINDOWS_KEYBINDS");
+		const auto originalConfigDir = qgetenv("CAELESTIA_CONFIG_DIR");
+		const auto revert = qScopeGuard([&] {
+			if (originalOverride.isNull()) qunsetenv("CAELESTIA_WINDOWS_KEYBINDS");
+			else qputenv("CAELESTIA_WINDOWS_KEYBINDS", originalOverride);
+			if (originalConfigDir.isNull()) qunsetenv("CAELESTIA_CONFIG_DIR");
+			else qputenv("CAELESTIA_CONFIG_DIR", originalConfigDir);
+			manager->watcher.removePaths(manager->watcher.files() + manager->watcher.directories());
+			manager->reloadTimer.stop();
+			manager->shellDir.clear();
+			manager->userFile.clear();
+			manager->configFile.clear();
+			manager->mConfigPath.clear();
+			manager->loadedData.clear();
+			manager->loadedDefaultIds.clear();
+			manager->loaded = manager->parsed = false;
+		});
+
+		QVERIFY(QDir(root.path()).mkpath("defaults/windows"));
+		QVERIFY(QDir(root.path()).mkpath("config"));
+		const auto shipped = QByteArray(R"({
+			"userFile": "caelestia/windows/keybinds.json",
+			"configFile": "keybinds.json",
+			"binds": [
+				{"keys":"Super","action":"global","name":"caelestia:launcher","surface":"start","onRelease":true},
+				{"keys":"Super+N","action":"global","name":"caelestia:notifications","surface":"notifications"},
+				{"keys":"Super+A","action":"global","name":"caelestia:dashboard"},
+				{"keys":"Super+S","action":"global","name":"caelestia:search","since":"1"},
+				{"keys":"Super+Return","action":"exec","id":"terminal","command":"wt.exe","register":true},
+				{"keys":"Super+H","action":"dispatch","dispatch":"movefocus l"},
+				{"keys":"Super+Left","action":"dispatch","dispatch":"movefocus l"},
+				{"keys":"H","submap":"resize","action":"dispatch","dispatch":"resizeactive -40 0"}
+			]
+		})");
+		const auto defaultsPath = root.filePath("defaults/windows/keybinds.json");
+		const auto seededPath = root.filePath("config/keybinds.json");
+		{
+			QFile defaults(defaultsPath);
+			QVERIFY(defaults.open(QIODevice::WriteOnly));
+			QCOMPARE(defaults.write(shipped), shipped.size());
+		}
+
+		qunsetenv("CAELESTIA_WINDOWS_KEYBINDS");
+		QVERIFY(qputenv("CAELESTIA_CONFIG_DIR", root.filePath("config").toLocal8Bit()));
+
+		// First load real defaults directly to capture reference identities.
+		manager->setShellDir(root.path());
+		QCOMPARE(QFileInfo(manager->configPath()).canonicalFilePath(), QFileInfo(defaultsPath).canonicalFilePath());
+		const auto referenceLoaded = hotkeys.loadedBinds();
+		QCOMPARE(referenceLoaded.size(), 8);
+		QCOMPARE(referenceLoaded.at(0).toMap().value("identity").toString(), QString("global:caelestia:launcher"));
+		QCOMPARE(referenceLoaded.at(1).toMap().value("identity").toString(), QString("global:caelestia:notifications"));
+
+		// Now seed config/keybinds.json verbatim like Start-Caelestia.ps1 (no extends).
+		{
+			QFile seeded(seededPath);
+			QVERIFY(seeded.open(QIODevice::WriteOnly));
+			QCOMPARE(seeded.write(shipped), shipped.size());
+		}
+		manager->reload();
+		QCOMPARE(QFileInfo(manager->configPath()).canonicalFilePath(), QFileInfo(seededPath).canonicalFilePath());
+		const auto seededLoaded = hotkeys.loadedBinds();
+		QCOMPARE(seededLoaded.size(), referenceLoaded.size());
+		for (qsizetype i = 0; i < referenceLoaded.size(); ++i) {
+			QCOMPARE(
+			    seededLoaded.at(i).toMap().value("identity").toString(),
+			    referenceLoaded.at(i).toMap().value("identity").toString()
+			);
+		}
+
+		RoutingShortcut launcher("launcher"), notifications("notifications");
+		RoutingShortcut nexusStart("nexusStart"), nexusNotifications("nexusNotifications");
+		for (auto* shortcut: {&launcher, &notifications, &nexusStart, &nexusNotifications}) {
+			shortcut->setProperty("appid", "caelestia");
+			manager->registerShortcut(shortcut);
+		}
+
+		const auto findTrigger = [&](KeyCombo combo) -> qsizetype {
+			for (qsizetype i = 0; i < manager->triggers.size(); ++i) {
+				if (manager->triggers.at(i).combo == combo) return i;
+			}
+			return -1;
+		};
+		const KeyCombo superCombo {.lone = ModSuper};
+		const KeyCombo superNCombo {.mods = ModSuper, .vk = 'N'};
+		const KeyCombo superACombo {.mods = ModSuper, .vk = 'A'};
+
+		// Release Super and Super+N to Windows native Start/notifications.
+		const QVariantList releases {
+		    QVariantMap {{"keys", "Super"}, {"identity", "global:caelestia:launcher"}, {"surface", "start"}},
+		    QVariantMap {{"keys", "Super+N"}, {"identity", "global:caelestia:notifications"}, {"surface", "notifications"}},
+		};
+		QVERIFY(hotkeys.setPolicyBinds({}, releases));
+		QCOMPARE(findTrigger(superCombo), qsizetype(-1));
+		QCOMPARE(findTrigger(superNCombo), qsizetype(-1));
+		QVERIFY(findTrigger(superACombo) >= 0);
+		QVERIFY(hotkey_fixture::snapshot->nativeSuperTap);
+
+		// Reclaim Super and Super+N with Nexus targets: single trigger, no duplicate firing.
+		QVERIFY(hotkeys.setPolicyBinds({
+		    policyEntry("Super", "caelestia:nexusStart", true),
+		    policyEntry("Super+N", "caelestia:nexusNotifications"),
+		}));
+		QVERIFY(!hotkey_fixture::snapshot->nativeSuperTap);
+		const auto superIdx = findTrigger(superCombo);
+		const auto superNIdx = findTrigger(superNCombo);
+		QVERIFY(superIdx >= 0);
+		QVERIFY(superNIdx >= 0);
+		QCOMPARE(manager->triggers.at(superIdx).binds.size(), 1);
+		QCOMPARE(manager->triggers.at(superNIdx).binds.size(), 1);
+		QVERIFY(manager->binds.at(manager->triggers.at(superIdx).binds.first()).policy);
+		QVERIFY(manager->binds.at(manager->triggers.at(superNIdx).binds.first()).policy);
+
+		manager->onHookEvent(HookTapped, static_cast<quint32>(superIdx), manager->serial);
+		manager->onHookEvent(HookPressed, static_cast<quint32>(superNIdx), manager->serial);
+		manager->onHookEvent(HookReleased, static_cast<quint32>(superNIdx), manager->serial);
+		QCOMPARE(nexusStart.presses, 1);
+		QCOMPARE(nexusStart.releases, 1);
+		QCOMPARE(nexusNotifications.presses, 1);
+		QCOMPARE(nexusNotifications.releases, 1);
+		QCOMPARE(launcher.presses, 0);
+		QCOMPARE(notifications.presses, 0);
+
+		// Reclaim with the same global names as the defaults: still fires once, never twice.
+		QVERIFY(hotkeys.setPolicyBinds({
+		    policyEntry("Super", "caelestia:launcher", true),
+		    policyEntry("Super+N", "caelestia:notifications"),
+		}));
+		const auto sameSuperIdx = findTrigger(superCombo);
+		const auto sameSuperNIdx = findTrigger(superNCombo);
+		QVERIFY(sameSuperIdx >= 0);
+		QVERIFY(sameSuperNIdx >= 0);
+		QCOMPARE(manager->triggers.at(sameSuperIdx).binds.size(), 1);
+		QCOMPARE(manager->triggers.at(sameSuperNIdx).binds.size(), 1);
+		manager->onHookEvent(HookTapped, static_cast<quint32>(sameSuperIdx), manager->serial);
+		manager->onHookEvent(HookPressed, static_cast<quint32>(sameSuperNIdx), manager->serial);
+		manager->onHookEvent(HookReleased, static_cast<quint32>(sameSuperNIdx), manager->serial);
+		QCOMPARE(launcher.presses, 1);
+		QCOMPARE(launcher.releases, 1);
+		QCOMPARE(notifications.presses, 1);
+		QCOMPARE(notifications.releases, 1);
+
+		// Clearing policy restores shipped defaults cleanly.
+		hotkeys.clearPolicyBinds();
+		const auto restoredSuperIdx = findTrigger(superCombo);
+		const auto restoredSuperNIdx = findTrigger(superNCombo);
+		QVERIFY(restoredSuperIdx >= 0);
+		QVERIFY(restoredSuperNIdx >= 0);
+		QCOMPARE(manager->triggers.at(restoredSuperIdx).binds.size(), 1);
+		QCOMPARE(manager->triggers.at(restoredSuperNIdx).binds.size(), 1);
+		QVERIFY(!manager->binds.at(manager->triggers.at(restoredSuperIdx).binds.first()).policy);
+		QVERIFY(!manager->binds.at(manager->triggers.at(restoredSuperNIdx).binds.first()).policy);
+		manager->onHookEvent(HookTapped, static_cast<quint32>(restoredSuperIdx), manager->serial);
+		manager->onHookEvent(HookPressed, static_cast<quint32>(restoredSuperNIdx), manager->serial);
+		manager->onHookEvent(HookReleased, static_cast<quint32>(restoredSuperNIdx), manager->serial);
+		QCOMPARE(launcher.presses, 2);
+		QCOMPARE(notifications.presses, 2);
+
+		// Formatting/CRLF/key-order differences remain semantically identical.
+		const auto reformatted = QByteArray(
+		    "{\r\n"
+		    "  \"binds\": [\r\n"
+		    "    {\"onRelease\": true, \"surface\": \"start\", \"name\": \"caelestia:launcher\", \"action\": \"global\", \"keys\": \"Super\"},\r\n"
+		    "    {\"surface\": \"notifications\", \"name\": \"caelestia:notifications\", \"action\": \"global\", \"keys\": \"Super+N\"},\r\n"
+		    "    {\"name\": \"caelestia:dashboard\", \"action\": \"global\", \"keys\": \"Super+A\"},\r\n"
+		    "    {\"since\": \"1\", \"name\": \"caelestia:search\", \"action\": \"global\", \"keys\": \"Super+S\"},\r\n"
+		    "    {\"register\": true, \"command\": \"wt.exe\", \"id\": \"terminal\", \"action\": \"exec\", \"keys\": \"Super+Return\"},\r\n"
+		    "    {\"dispatch\": \"movefocus l\", \"action\": \"dispatch\", \"keys\": \"Super+H\"},\r\n"
+		    "    {\"dispatch\": \"movefocus l\", \"action\": \"dispatch\", \"keys\": \"Super+Left\"},\r\n"
+		    "    {\"dispatch\": \"resizeactive -40 0\", \"action\": \"dispatch\", \"submap\": \"resize\", \"keys\": \"H\"}\r\n"
+		    "  ],\r\n"
+		    "  \"configFile\": \"keybinds.json\",\r\n"
+		    "  \"userFile\": \"caelestia/windows/keybinds.json\"\r\n"
+		    "}\r\n"
+		);
+		{
+			QFile seeded(seededPath);
+			QVERIFY(seeded.open(QIODevice::WriteOnly | QIODevice::Truncate));
+			QCOMPARE(seeded.write(reformatted), reformatted.size());
+		}
+		manager->reload();
+		QCOMPARE(hotkeys.loadedBinds().at(0).toMap().value("identity").toString(), QString("global:caelestia:launcher"));
+		QCOMPARE(hotkeys.loadedBinds().at(1).toMap().value("identity").toString(), QString("global:caelestia:notifications"));
+		QVERIFY(hotkeys.setPolicyBinds({}, releases));
+		QCOMPARE(findTrigger(superCombo), qsizetype(-1));
+		QCOMPARE(findTrigger(superNCombo), qsizetype(-1));
+		QVERIFY(hotkey_fixture::snapshot->nativeSuperTap);
+
+		// Neither defaults nor user config was written by HotkeyManager.
+		{
+			QFile defaults(defaultsPath);
+			QVERIFY(defaults.open(QIODevice::ReadOnly));
+			QCOMPARE(defaults.readAll(), shipped);
+			QFile seeded(seededPath);
+			QVERIFY(seeded.open(QIODevice::ReadOnly));
+			QCOMPARE(seeded.readAll(), reformatted);
+		}
+	}
+
+	void editedOrCustomSeededProfilesPreserveUserPriority() {
+		using namespace qs::windows::hotkeys;
+		auto* manager = HotkeyManager::instance();
+		Hotkeys hotkeys(nullptr);
+		QTemporaryDir root;
+		QVERIFY(root.isValid());
+		const auto originalOverride = qgetenv("CAELESTIA_WINDOWS_KEYBINDS");
+		const auto originalConfigDir = qgetenv("CAELESTIA_CONFIG_DIR");
+		const auto revert = qScopeGuard([&] {
+			if (originalOverride.isNull()) qunsetenv("CAELESTIA_WINDOWS_KEYBINDS");
+			else qputenv("CAELESTIA_WINDOWS_KEYBINDS", originalOverride);
+			if (originalConfigDir.isNull()) qunsetenv("CAELESTIA_CONFIG_DIR");
+			else qputenv("CAELESTIA_CONFIG_DIR", originalConfigDir);
+			manager->watcher.removePaths(manager->watcher.files() + manager->watcher.directories());
+			manager->reloadTimer.stop();
+			manager->shellDir.clear();
+			manager->userFile.clear();
+			manager->configFile.clear();
+			manager->mConfigPath.clear();
+			manager->loadedData.clear();
+			manager->loadedDefaultIds.clear();
+			manager->loaded = manager->parsed = false;
+		});
+
+		// Direct helper edge cases.
+		const auto validDoc = QJsonDocument::fromJson(
+		    R"({"binds":[{"keys":"Super","action":"global","name":"caelestia:launcher"}]})"
+		);
+		QVERIFY(isSeededDefaultsDocument(validDoc, validDoc));
+		QVERIFY(!isSeededDefaultsDocument(QJsonDocument(), validDoc));
+		QVERIFY(!isSeededDefaultsDocument(validDoc, QJsonDocument()));
+		QVERIFY(!isSeededDefaultsDocument(QJsonDocument::fromJson("[]"), validDoc));
+		QVERIFY(!isSeededDefaultsDocument(QJsonDocument::fromJson(R"({"binds":[]})"), QJsonDocument::fromJson(R"({"binds":[]})")));
+		QVERIFY(!isSeededDefaultsDocument(
+		    QJsonDocument::fromJson(R"({"binds":["bad"]})"),
+		    QJsonDocument::fromJson(R"({"binds":["bad"]})")
+		));
+		QVERIFY(!isSeededDefaultsDocument(
+		    QJsonDocument::fromJson(R"({"extends":"defaults","binds":[{"keys":"Super","action":"global","name":"caelestia:launcher"}]})"),
+		    QJsonDocument::fromJson(R"({"extends":"defaults","binds":[{"keys":"Super","action":"global","name":"caelestia:launcher"}]})")
+		));
+
+		QVERIFY(QDir(root.path()).mkpath("defaults/windows"));
+		QVERIFY(QDir(root.path()).mkpath("config"));
+		const auto baseObject = QJsonDocument::fromJson(R"({
+			"userFile": "caelestia/windows/keybinds.json",
+			"configFile": "keybinds.json",
+			"binds": [
+				{"keys":"Super","action":"global","name":"caelestia:launcher","surface":"start","onRelease":true},
+				{"keys":"Super+N","action":"global","name":"caelestia:notifications","surface":"notifications"},
+				{"keys":"Super+A","action":"global","name":"caelestia:dashboard"},
+				{"keys":"Super+S","action":"global","name":"caelestia:search","since":"1"},
+				{"keys":"Super+Return","action":"exec","id":"terminal","command":"wt.exe","register":true},
+				{"keys":"H","submap":"resize","action":"dispatch","dispatch":"resizeactive -40 0"}
+			]
+		})").object();
+		const auto defaultsPath = root.filePath("defaults/windows/keybinds.json");
+		const auto userPath = root.filePath("config/keybinds.json");
+		const auto writeJson = [](const QString& path, const QByteArray& bytes) {
+			QFile file(path);
+			if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) return false;
+			return file.write(bytes) == bytes.size();
+		};
+		QVERIFY(writeJson(defaultsPath, QJsonDocument(baseObject).toJson(QJsonDocument::Indented)));
+
+		qunsetenv("CAELESTIA_WINDOWS_KEYBINDS");
+		QVERIFY(qputenv("CAELESTIA_CONFIG_DIR", root.filePath("config").toLocal8Bit()));
+
+		RoutingShortcut launcher("launcher"), notifications("notifications");
+		RoutingShortcut nexusStart("nexusStart"), nexusNotifications("nexusNotifications");
+		for (auto* shortcut: {&launcher, &notifications, &nexusStart, &nexusNotifications}) {
+			shortcut->setProperty("appid", "caelestia");
+			manager->registerShortcut(shortcut);
+		}
+		const auto findTrigger = [&](KeyCombo combo) -> qsizetype {
+			for (qsizetype i = 0; i < manager->triggers.size(); ++i) {
+				if (manager->triggers.at(i).combo == combo) return i;
+			}
+			return -1;
+		};
+		const KeyCombo superCombo {.lone = ModSuper};
+		const KeyCombo superNCombo {.mods = ModSuper, .vk = 'N'};
+		const KeyCombo superSCombo {.mods = ModSuper, .vk = 'S'};
+
+		const auto mutateBind = [&](int index, const std::function<void(QJsonObject&)>& fn) {
+			auto copy = baseObject;
+			auto arr = copy.value("binds").toArray();
+			auto entry = arr.at(index).toObject();
+			fn(entry);
+			arr[index] = entry;
+			copy.insert("binds", arr);
+			return QJsonDocument(copy).toJson(QJsonDocument::Compact);
+		};
+
+		// Every single negative edit below leaves Super and Super+N untouched
+		// on the surface, yet must reject whole-document seeded recognition.
+		QList<QPair<QString, QByteArray>> negativeCases;
+		negativeCases.append({"edit-target", mutateBind(2, [](QJsonObject& o) { o.insert("name", "caelestia:custom"); })});
+		negativeCases.append({"edit-flag-onRelease", mutateBind(0, [](QJsonObject& o) { o.insert("onRelease", false); })});
+		negativeCases.append({"edit-flag-explicit-false", mutateBind(1, [](QJsonObject& o) { o.insert("onRelease", false); })});
+		negativeCases.append({"edit-flag-repeat", mutateBind(1, [](QJsonObject& o) { o.insert("repeat", true); })});
+		negativeCases.append({"edit-submap", mutateBind(5, [](QJsonObject& o) { o.insert("submap", "move"); })});
+		negativeCases.append({"edit-submap-reset", mutateBind(1, [](QJsonObject& o) { o.insert("submap", "reset"); })});
+		negativeCases.append({"edit-register-off", mutateBind(4, [](QJsonObject& o) { o.insert("register", false); })});
+		negativeCases.append({"edit-register-on", mutateBind(1, [](QJsonObject& o) { o.insert("register", true); })});
+		negativeCases.append({"edit-key-alias", mutateBind(1, [](QJsonObject& o) { o.insert("keys", "Win+N"); })});
+		{
+			auto copy = baseObject;
+			auto arr = copy.value("binds").toArray();
+			arr.append(arr.at(1)); // Duplicate ambiguity: extra Super+N bind.
+			copy.insert("binds", arr);
+			negativeCases.append({"duplicate-append", QJsonDocument(copy).toJson(QJsonDocument::Compact)});
+		}
+		{
+			auto copy = baseObject;
+			auto arr = copy.value("binds").toArray();
+			arr[2] = arr.at(1); // Duplicate ambiguity: same count, duplicate Super+N.
+			copy.insert("binds", arr);
+			negativeCases.append({"duplicate-replace", QJsonDocument(copy).toJson(QJsonDocument::Compact)});
+		}
+		{
+			auto copy = baseObject;
+			auto arr = copy.value("binds").toArray();
+			const auto first = arr.at(0);
+			arr[0] = arr.at(1);
+			arr[1] = first;
+			copy.insert("binds", arr);
+			negativeCases.append({"reordered-binds", QJsonDocument(copy).toJson(QJsonDocument::Compact)});
+		}
+		{
+			auto copy = baseObject;
+			copy.insert("note", "custom");
+			negativeCases.append({"extra-top-level", QJsonDocument(copy).toJson(QJsonDocument::Compact)});
+		}
+		{
+			auto copy = baseObject;
+			copy.remove("userFile");
+			copy.remove("configFile");
+			negativeCases.append({"missing-top-level-metadata", QJsonDocument(copy).toJson(QJsonDocument::Compact)});
+		}
+
+		manager->setShellDir(root.path());
+		for (const auto& [label, content]: negativeCases) {
+			QVERIFY2(writeJson(userPath, content), qPrintable(label));
+			manager->reload();
+			for (const auto& item: hotkeys.loadedBinds()) {
+				const auto map = item.toMap();
+				QVERIFY2(!map.contains("identity"), qPrintable(label + ": unexpected identity on " + map.value("keys").toString()));
+			}
+			QVERIFY2(
+			    hotkeys.setPolicyBinds(
+			        {policyEntry("Super", "caelestia:nexusStart", true), policyEntry("Super+N", "caelestia:nexusNotifications")},
+			        {"Super", "Super+N"}
+			    ),
+			    qPrintable(label)
+			);
+			const auto superIdx = findTrigger(superCombo);
+			const auto superNIdx = findTrigger(superNCombo);
+			QVERIFY2(superIdx >= 0, qPrintable(label));
+			QVERIFY2(superNIdx >= 0, qPrintable(label));
+			QVERIFY2(!hotkey_fixture::snapshot->nativeSuperTap, qPrintable(label));
+			for (const auto idx: manager->triggers.at(superIdx).binds) {
+				QVERIFY2(!manager->binds.at(idx).policy, qPrintable(label));
+			}
+			for (const auto idx: manager->triggers.at(superNIdx).binds) {
+				QVERIFY2(!manager->binds.at(idx).policy, qPrintable(label));
+			}
+		}
+
+		// Arbitrary explicit user map still receives newly introduced "since"
+		// defaults via mergeDefaults, while explicit Super and Super+N keep priority.
+		const auto customMap = QByteArray(R"({"binds":[
+			{"keys":"Super","action":"global","name":"caelestia:launcher","surface":"start","onRelease":true},
+			{"keys":"Super+N","action":"global","name":"caelestia:notifications","surface":"notifications"}
+		]})");
+		QVERIFY(writeJson(userPath, customMap));
+		manager->reload();
+		const auto customLoaded = hotkeys.loadedBinds();
+		QCOMPARE(customLoaded.size(), 3);
+		QVERIFY(!customLoaded.at(0).toMap().contains("identity"));
+		QVERIFY(!customLoaded.at(1).toMap().contains("identity"));
+		QCOMPARE(customLoaded.at(2).toMap().value("identity").toString(), QString("global:caelestia:search"));
+
+		QVERIFY(hotkeys.setPolicyBinds(
+		    {policyEntry("Super", "caelestia:nexusStart", true), policyEntry("Super+N", "caelestia:nexusNotifications")},
+		    {"Super", "Super+N", "Super+S"}
+		));
+		QCOMPARE(findTrigger(superSCombo), qsizetype(-1));
+		const auto customSuperIdx = findTrigger(superCombo);
+		const auto customSuperNIdx = findTrigger(superNCombo);
+		QVERIFY(customSuperIdx >= 0);
+		QVERIFY(customSuperNIdx >= 0);
+		QCOMPARE(manager->triggers.at(customSuperIdx).binds.size(), 1);
+		QCOMPARE(manager->triggers.at(customSuperNIdx).binds.size(), 1);
+		manager->onHookEvent(HookTapped, static_cast<quint32>(customSuperIdx), manager->serial);
+		manager->onHookEvent(HookPressed, static_cast<quint32>(customSuperNIdx), manager->serial);
+		manager->onHookEvent(HookReleased, static_cast<quint32>(customSuperNIdx), manager->serial);
+		QCOMPARE(launcher.presses, 1);
+		QCOMPARE(notifications.presses, 1);
+		QCOMPARE(nexusStart.presses, 0);
+		QCOMPARE(nexusNotifications.presses, 0);
+
+		// extends:"defaults" overrides (same-chord remap and disabled) keep user priority,
+		// while untouched inherited binds remain policy-managed.
+		const auto extendedRemap = QByteArray(R"({"extends":"defaults","binds":[
+			{"base":"global:caelestia:notifications","keys":"Super+N"}
+		]})");
+		QVERIFY(writeJson(userPath, extendedRemap));
+		manager->reload();
+		QVERIFY(hotkeys.setPolicyBinds(
+		    {policyEntry("Super", "caelestia:nexusStart", true), policyEntry("Super+N", "caelestia:nexusNotifications")},
+		    {"Super", "Super+N"}
+		));
+		const auto extSuperIdx = findTrigger(superCombo);
+		const auto extSuperNIdx = findTrigger(superNCombo);
+		QVERIFY(extSuperIdx >= 0);
+		QVERIFY(extSuperNIdx >= 0);
+		QVERIFY(manager->binds.at(manager->triggers.at(extSuperIdx).binds.first()).policy);
+		QVERIFY(!manager->binds.at(manager->triggers.at(extSuperNIdx).binds.first()).policy);
+
+		const auto extendedDisabled = QByteArray(R"({"extends":"defaults","binds":[
+			{"base":"global:caelestia:notifications","disabled":true}
+		]})");
+		QVERIFY(writeJson(userPath, extendedDisabled));
+		manager->reload();
+		QVERIFY(hotkeys.setPolicyBinds(
+		    {policyEntry("Super", "caelestia:nexusStart", true), policyEntry("Super+N", "caelestia:nexusNotifications")}
+		));
+		QVERIFY(findTrigger(superCombo) >= 0);
+		QCOMPARE(findTrigger(superNCombo), qsizetype(-1)); // Disabled default blocks policy takeover.
+	}
+
+	void seededDefaultsReloadAndDefaultsUpdatePreserveSafety() {
+		using namespace qs::windows::hotkeys;
+		auto* manager = HotkeyManager::instance();
+		Hotkeys hotkeys(nullptr);
+		QTemporaryDir root;
+		QVERIFY(root.isValid());
+		const auto originalOverride = qgetenv("CAELESTIA_WINDOWS_KEYBINDS");
+		const auto originalConfigDir = qgetenv("CAELESTIA_CONFIG_DIR");
+		const auto revert = qScopeGuard([&] {
+			if (originalOverride.isNull()) qunsetenv("CAELESTIA_WINDOWS_KEYBINDS");
+			else qputenv("CAELESTIA_WINDOWS_KEYBINDS", originalOverride);
+			if (originalConfigDir.isNull()) qunsetenv("CAELESTIA_CONFIG_DIR");
+			else qputenv("CAELESTIA_CONFIG_DIR", originalConfigDir);
+			manager->watcher.removePaths(manager->watcher.files() + manager->watcher.directories());
+			manager->reloadTimer.stop();
+			manager->shellDir.clear();
+			manager->userFile.clear();
+			manager->configFile.clear();
+			manager->mConfigPath.clear();
+			manager->loadedData.clear();
+			manager->loadedDefaultIds.clear();
+			manager->loaded = manager->parsed = false;
+		});
+
+		QVERIFY(QDir(root.path()).mkpath("defaults/windows"));
+		QVERIFY(QDir(root.path()).mkpath("config"));
+		const auto defaultsPath = root.filePath("defaults/windows/keybinds.json");
+		const auto userPath = root.filePath("config/keybinds.json");
+		const auto writeBytes = [](const QString& path, const QByteArray& bytes) {
+			QFile file(path);
+			if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) return false;
+			return file.write(bytes) == bytes.size();
+		};
+		const auto shippedV1 = QByteArray(R"({
+			"userFile": "caelestia/windows/keybinds.json",
+			"configFile": "keybinds.json",
+			"binds": [
+				{"keys":"Super","action":"global","name":"caelestia:launcher","surface":"start","onRelease":true},
+				{"keys":"Super+N","action":"global","name":"caelestia:notifications","surface":"notifications"},
+				{"keys":"Super+A","action":"global","name":"caelestia:dashboard"}
+			]
+		})");
+		QVERIFY(writeBytes(defaultsPath, shippedV1));
+		QVERIFY(writeBytes(userPath, shippedV1));
+
+		qunsetenv("CAELESTIA_WINDOWS_KEYBINDS");
+		QVERIFY(qputenv("CAELESTIA_CONFIG_DIR", root.filePath("config").toLocal8Bit()));
+		manager->setShellDir(root.path());
+
+		RoutingShortcut nexusN("nexusNotifications");
+		nexusN.setProperty("appid", "caelestia");
+		manager->registerShortcut(&nexusN);
+		const auto hasChord = [&](KeyCombo combo) {
+			return std::ranges::any_of(manager->triggers, [&](const auto& trigger) { return trigger.combo == combo; });
+		};
+		const KeyCombo superCombo {.lone = ModSuper};
+		const KeyCombo superNCombo {.mods = ModSuper, .vk = 'N'};
+		const KeyCombo superDCombo {.mods = ModSuper, .vk = 'D'};
+
+		// Apply policy, then confirm an unchanged watcher tick preserves it.
+		QVERIFY(hotkeys.setPolicyBinds({policyEntry("Super+N", "caelestia:nexusNotifications")}, {"Super"}));
+		QVERIFY(!hasChord(superCombo));
+		QVERIFY(hotkey_fixture::snapshot->nativeSuperTap);
+		const auto activeSerial = manager->serial;
+		manager->loadFile();
+		QCOMPARE(manager->serial, activeSerial);
+		QVERIFY(!hasChord(superCombo));
+
+		// Explicit reload clears policy and restores shipped defaults with identity.
+		manager->reload();
+		QVERIFY(hasChord(superCombo));
+		QVERIFY(hasChord(superNCombo));
+		QCOMPARE(hotkeys.loadedBinds().at(0).toMap().value("identity").toString(), QString("global:caelestia:launcher"));
+
+		// User edits config/keybinds.json -> watcher loadFile drops shipped identity.
+		auto editedV1 = shippedV1;
+		editedV1.replace("caelestia:dashboard", "caelestia:customDashboard");
+		QVERIFY(writeBytes(userPath, editedV1));
+		manager->loadFile();
+		QVERIFY(!hotkeys.loadedBinds().at(0).toMap().contains("identity"));
+		QVERIFY(hotkeys.setPolicyBinds({}, {"Super", "Super+N"}));
+		QVERIFY(hasChord(superCombo));
+		QVERIFY(hasChord(superNCombo));
+
+		// User reverts config/keybinds.json -> watcher loadFile restores shipped identity.
+		QVERIFY(writeBytes(userPath, shippedV1));
+		manager->loadFile();
+		QCOMPARE(hotkeys.loadedBinds().at(0).toMap().value("identity").toString(), QString("global:caelestia:launcher"));
+		QVERIFY(hotkeys.setPolicyBinds({}, {"Super", "Super+N"}));
+		QVERIFY(!hasChord(superCombo));
+		QVERIFY(!hasChord(superNCombo));
+
+		// Shipped defaults update with a new "since" bind while config/keybinds.json
+		// stays on the older verbatim seed -> watcher loadFile detects identity change,
+		// keeps pre-existing binds conservative, and merges the newly introduced default.
+		const auto shippedV2 = QByteArray(R"({
+			"userFile": "caelestia/windows/keybinds.json",
+			"configFile": "keybinds.json",
+			"binds": [
+				{"keys":"Super","action":"global","name":"caelestia:launcher","surface":"start","onRelease":true},
+				{"keys":"Super+N","action":"global","name":"caelestia:notifications","surface":"notifications"},
+				{"keys":"Super+A","action":"global","name":"caelestia:dashboard"},
+				{"keys":"Super+D","action":"global","name":"caelestia:drawer","since":"2"}
+			]
+		})");
+		QVERIFY(writeBytes(defaultsPath, shippedV2));
+		manager->loadFile();
+		const auto afterUpgrade = hotkeys.loadedBinds();
+		QCOMPARE(afterUpgrade.size(), 4);
+		QVERIFY(!afterUpgrade.at(0).toMap().contains("identity"));
+		QVERIFY(!afterUpgrade.at(1).toMap().contains("identity"));
+		QCOMPARE(afterUpgrade.at(3).toMap().value("identity").toString(), QString("global:caelestia:drawer"));
+		QVERIFY(hotkeys.setPolicyBinds({}, {"Super", "Super+N", "Super+D"}));
+		QVERIFY(hasChord(superCombo));
+		QVERIFY(hasChord(superNCombo));
+		QVERIFY(!hasChord(superDCombo));
+
+		// Config file was never modified by HotkeyManager.
+		QFile userRead(userPath);
+		QVERIFY(userRead.open(QIODevice::ReadOnly));
+		QCOMPARE(userRead.readAll(), shippedV1);
 	}
 
 	void invalidPolicyDoesNotChangeRouting() {
