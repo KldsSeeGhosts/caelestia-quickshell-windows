@@ -256,6 +256,7 @@ qs_windows_test(PORTABLE screen_identity WIN32_DEFS
 # fake screen and calls both readers; without the guard they dereference freed
 # memory. No HyprlandIpc singleton is constructed, so no desktop is observed.
 qs_windows_test(PORTABLE hyprland_monitor WIN32_DEFS WINDOWS_INCLUDE
+	INCLUDES "${QS_WINDOWS_SRC}/hyprland"
 	SOURCES
 		hyprland_monitor_test_stubs.cpp
 		${QS_WINDOWS_SRC}/hyprland/monitor.cpp
@@ -461,6 +462,7 @@ qs_windows_test(PORTABLE dispatch_refusal WIN32_DEFS WINDOWS_INCLUDE
 )
 
 qs_windows_test(PORTABLE hyprland_qml WIN32_DEFS WINDOWS_INCLUDE
+	INCLUDES "${QS_WINDOWS_SRC}/hyprland"
 	SOURCES
 		hyprland_qml_test_stubs.cpp
 		${QS_WINDOWS_SRC}/hyprland/qml.cpp

@@ -18,6 +18,8 @@ class HyprlandToplevel: public QObject {
 	QML_ELEMENT;
 	QML_UNCREATABLE("");
 	QML_ATTACHED(HyprlandToplevel);
+	Q_MOC_INCLUDE("monitor.hpp");
+	Q_MOC_INCLUDE("workspace.hpp");
 	// clang-format off
 	Q_PROPERTY(QString address READ addressStr NOTIFY addressChanged);
 	Q_PROPERTY(HyprlandToplevel* handle READ hyprlandHandle NOTIFY hyprlandHandleChanged);

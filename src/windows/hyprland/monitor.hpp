@@ -17,6 +17,7 @@ class HyprlandWorkspace;
 
 class HyprlandMonitor: public QObject {
 	Q_OBJECT;
+	Q_MOC_INCLUDE("workspace.hpp");
 	// clang-format off
 	Q_PROPERTY(qint32 id READ default NOTIFY idChanged BINDABLE bindableId);
 	Q_PROPERTY(QString name READ default NOTIFY nameChanged BINDABLE bindableName);
