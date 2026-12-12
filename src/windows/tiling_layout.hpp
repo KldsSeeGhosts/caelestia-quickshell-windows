@@ -384,6 +384,9 @@ private:
 	[[nodiscard]] int viewX(const Metrics& m) const;
 	void setViewX(const Metrics& m, int view);
 	[[nodiscard]] bool fullyVisible(const Metrics& m, qsizetype index, int view) const;
+	[[nodiscard]] bool safePartialView(const Metrics& m, qsizetype active, int view) const;
+	[[nodiscard]] qsizetype
+	dominantPartialColumn(const Metrics& m, qsizetype active, int view, int pixels) const;
 	[[nodiscard]] static int fitView(const Metrics& m, qsizetype index, int view);
 	[[nodiscard]] static int centerView(const Metrics& m, qsizetype index);
 	[[nodiscard]] int clampView(const Metrics& m, int view) const;
@@ -417,6 +420,7 @@ private:
 	Id openedParent = 0;
 	int offset = 0;
 	int lastView = 0;
+	int scrollCarry = 0;
 };
 
 } // namespace qs::windows::tiling

@@ -941,9 +941,44 @@ void TestTilingLayout::scrollingByColumnsAndPixels() {
 	fill(wide, {A, B});
 	wide.setColumnWidth(A, 1.0, false);
 	wide.setColumnWidth(B, 1.0, false);
+	wide.compute(AREA);
 	QVERIFY(wide.scrollBy(300));
+	wide.compute(AREA);
+	QCOMPARE(wide.active(), A);
+	QCOMPARE(wide.view(), 300);
+	QVERIFY(!wide.isParked(A));
+	QVERIFY(!wide.isParked(B));
+	QCOMPARE(wide.box(A), QRect(-300, 0, 1000, 800));
+	QCOMPARE(wide.box(B), QRect(700, 0, 1000, 800));
+
+	QVERIFY(wide.scrollBy(300));
+	wide.compute(AREA);
+	QCOMPARE(wide.active(), B);
+	QCOMPARE(wide.view(), 600);
+	QCOMPARE(wide.box(A), QRect(-600, 0, 1000, 800));
+	QCOMPARE(wide.box(B), QRect(400, 0, 1000, 800));
+
+	QVERIFY(wide.scrollBy(400));
+	wide.compute(AREA);
+	QCOMPARE(wide.active(), B);
+	QCOMPARE(wide.view(), 1000);
+	QVERIFY(wide.isParked(A));
+	QCOMPARE(wide.box(B), QRect(0, 0, 1000, 800));
+
+	QVERIFY(wide.scrollBy(-300));
+	wide.compute(AREA);
+	QCOMPARE(wide.active(), B);
+	QCOMPARE(wide.view(), 700);
+	QVERIFY(wide.scrollBy(-300));
+	wide.compute(AREA);
+	QCOMPARE(wide.active(), A);
+	QCOMPARE(wide.view(), 400);
+	QVERIFY(wide.scrollBy(-400));
+	wide.compute(AREA);
 	QCOMPARE(wide.active(), A);
 	QCOMPARE(wide.view(), 0);
+	QVERIFY(wide.isParked(B));
+	QCOMPARE(wide.box(A), QRect(0, 0, 1000, 800));
 }
 
 void TestTilingLayout::resizingAndEdges() {
