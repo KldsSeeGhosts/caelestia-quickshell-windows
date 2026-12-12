@@ -256,6 +256,7 @@ qs_windows_test(PORTABLE screen_identity WIN32_DEFS
 # fake screen and calls both readers; without the guard they dereference freed
 # memory. No HyprlandIpc singleton is constructed, so no desktop is observed.
 qs_windows_test(PORTABLE hyprland_monitor WIN32_DEFS WINDOWS_INCLUDE
+	INCLUDES "${QS_WINDOWS_SRC}/hyprland"
 	SOURCES
 		hyprland_monitor_test_stubs.cpp
 		${QS_WINDOWS_SRC}/hyprland/monitor.cpp
@@ -461,6 +462,7 @@ qs_windows_test(PORTABLE dispatch_refusal WIN32_DEFS WINDOWS_INCLUDE
 )
 
 qs_windows_test(PORTABLE hyprland_qml WIN32_DEFS WINDOWS_INCLUDE
+	INCLUDES "${QS_WINDOWS_SRC}/hyprland"
 	SOURCES
 		hyprland_qml_test_stubs.cpp
 		${QS_WINDOWS_SRC}/hyprland/qml.cpp
@@ -495,7 +497,7 @@ add_library(toplevel_compile_check OBJECT
 	${QS_WINDOWS_SRC}/hyprland/qml.cpp
 )
 target_compile_definitions(toplevel_compile_check PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
-target_include_directories(toplevel_compile_check PRIVATE ${QS_WINDOWS_SRC})
+target_include_directories(toplevel_compile_check PRIVATE ${QS_WINDOWS_SRC} "${QS_WINDOWS_SRC}/hyprland")
 target_link_libraries(toplevel_compile_check PRIVATE Qt6::Quick Qt6::Qml)
 
 add_library(process_launch_compile_check OBJECT ${QS_WINDOWS_SRC}/process_launch.cpp)

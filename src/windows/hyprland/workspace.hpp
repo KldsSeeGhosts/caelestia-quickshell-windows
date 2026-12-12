@@ -8,14 +8,15 @@
 #include <qtypes.h>
 
 #include "connection.hpp"
-#include "hyprland_toplevel.hpp"
 
 namespace qs::hyprland::ipc {
 
 class HyprlandMonitor;
+class HyprlandToplevel;
 
 class HyprlandWorkspace: public QObject {
 	Q_OBJECT;
+	Q_MOC_INCLUDE("monitor.hpp");
 	// clang-format off
 	Q_PROPERTY(QString address READ default NOTIFY addressChanged BINDABLE bindableAddress);
 	Q_PROPERTY(qint32 id READ default NOTIFY idChanged BINDABLE bindableId);
