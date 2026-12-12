@@ -126,6 +126,7 @@ public:
 	[[nodiscard]] TrackedWindow* focusedWindow() const;
 	[[nodiscard]] bool hasUnmanagedForeground() const;
 	[[nodiscard]] InteractiveTarget classifyInteractive(TrackedWindow* window) const;
+	[[nodiscard]] bool canToggleMaximize(TrackedWindow* window) const;
 	[[nodiscard]] bool canFocusCandidate(TrackedWindow* window, bool floatingOnly = false) const;
 
 	[[nodiscard]] tiling::TilingTelemetry* telemetry() const { return this->mTelemetry; }

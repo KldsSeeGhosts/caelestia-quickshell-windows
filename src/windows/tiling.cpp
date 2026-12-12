@@ -1581,7 +1581,7 @@ bool TilingManager::fullscreenLike(const Managed& m, const tiling::WindowFacts& 
 bool TilingManager::isBorderlessFullscreen(
     const Managed& m, const tiling::WindowFacts& facts
 ) const {
-	if (m.window->hidden() || m.window->maximized()) return false;
+	if (m.window->hidden()) return false;
 
 	auto* screen = m.window->screen();
 	auto* monitor = screen != nullptr ? monitorForScreen(screen)
@@ -1590,7 +1590,9 @@ bool TilingManager::isBorderlessFullscreen(
 	if (!rects.valid) return false;
 
 	auto frame = currentFrame(m.window->hwnd());
-	if (fullscreen_geometry::coversOnly(frame, rects.monitor)) return true;
+	// A normal maximized frame can fill the monitor when the taskbar is hidden.
+	// Still check fullscreen-like styles below, even if Windows reports zoomed.
+	if (!m.window->maximized() && fullscreen_geometry::coversOnly(frame, rects.monitor)) return true;
 
 	if (!facts.hasThickFrame || facts.topmost || facts.noActivate || facts.toolWindow) {
 		return fullscreen_geometry::covers(frame, rects.monitor)
@@ -4240,6 +4242,29 @@ TilingManager::InteractiveTarget TilingManager::classifyInteractive(TrackedWindo
 	}
 
 	return InteractiveTarget::EligibleFloating;
+}
+
+bool TilingManager::canToggleMaximize(TrackedWindow* window) const {
+	auto iter = this->managed.find(window);
+	if (iter == this->managed.end() || !window->isTrackedAndOwned()) return false;
+
+	const auto& m = iter->second;
+	auto* hwnd = window->hwnd();
+	if (m.elevated || window->hidden() || window->fullscreen() || !IsWindowVisible(hwnd)
+	    || IsIconic(hwnd) || isCloakedWindow(hwnd) || window->maximized() != (IsZoomed(hwnd) != FALSE)
+	    || m.fullscreenSuspended || m.fullscreenRecoveryUntil > tilingNow())
+	{
+		return false;
+	}
+
+	if (!window->maximized()) return this->classifyInteractive(window) != InteractiveTarget::Protected;
+
+	// Only this command may restore a suspended maximized window. It may have
+	// no layout slot (floating or already maximized when tracking started).
+	if (window->desktop() < 0 || !QGuiApplication::screens().contains(window->screen())) return false;
+	const auto facts = this->factsOf(m);
+	return !this->outsideScope(m, facts) && !this->scopeRules.matchesExcluded(facts)
+	    && !this->isBorderlessFullscreen(m, facts);
 }
 
 bool TilingManager::canFocusCandidate(TrackedWindow* window, bool floatingOnly) const {

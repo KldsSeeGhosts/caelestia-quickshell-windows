@@ -342,9 +342,9 @@ void Dispatcher::dispatchLua(const LuaCall& call) {
 		this->pin(this->resolveWindow(windowArg), parsePinRequest(t.value("action")));
 	} else if (fn == "hl.dsp.window.fullscreen") {
 		auto mode = t.value("mode");
-		this->fullscreen(this->resolveWindow(windowArg), mode == "maximize" || mode == "1" ? 1 : 0);
+		this->fullscreen(windowArg, mode == "maximize" || mode == "1" ? 1 : 0);
 	} else if (fn == "hl.dsp.window.maximize") {
-		this->fullscreen(this->resolveWindow(windowArg), 1);
+		this->fullscreen(windowArg, 1);
 	} else if (fn == "hl.dsp.global") {
 		emit this->ipc->dispatchGlobal(call.scalar);
 	} else if (fn == "hl.dsp.exec" || fn == "hl.dsp.exec_cmd") {
@@ -414,7 +414,7 @@ void Dispatcher::dispatchClassic(const QString& name, const QString& args) {
 	} else if (name == "focuswindow") {
 		if (auto* window = this->resolveWindow(args)) window->activate();
 	} else if (name == "fullscreen" || name == "fullscreenstate") {
-		this->fullscreen(tracker->activeWindow(), args.trimmed() == "1" ? 1 : 0);
+		this->fullscreen({}, args.trimmed() == "1" ? 1 : 0);
 	} else if (name == "pin") {
 		auto request = parsePinRequest(args);
 		auto selector = request == PinRequest::Toggle ? args : QString();
@@ -522,7 +522,7 @@ TrackedWindow* Dispatcher::resolveWindow(const QString& arg) const {
 	auto a = arg.trimmed();
 	auto* tracker = this->ipc->tracker();
 
-	if (a.isEmpty() || a == "activewindow") return tracker->activeWindow();
+	if (isActiveSelector(a)) return tracker->activeWindow();
 
 	if (a.startsWith("address:")) {
 		auto hex = a.mid(8);
@@ -823,8 +823,8 @@ void Dispatcher::moveToWorkspace(TrackedWindow* window, const QString& arg, bool
 	);
 }
 
-void Dispatcher::fullscreen(TrackedWindow* window, int mode) {
-	dispatchFullscreen(this->ipc->tracker(), window, mode);
+void Dispatcher::fullscreen(const QString& selector, int mode) {
+	dispatchFullscreen(this->resolveWindow(selector), selector, mode);
 }
 
 void Dispatcher::focusMonitor(const QString& arg) {

@@ -6,6 +6,7 @@
 namespace qs::windows {
 
 namespace route = qs::hyprland::ipc::directional;
+using qs::hyprland::ipc::dispatchFullscreen;
 
 class DispatcherTilingTest: public QObject {
 	Q_OBJECT;
@@ -66,14 +67,14 @@ private slots:
 			manager->sync();
 		}
 
-		qs::hyprland::ipc::dispatchFullscreen(tracker, subject, 1);
+		dispatchFullscreen(subject, {}, 1);
 		QCOMPARE(native.maximizeRequests, QList<bool> {true});
 		native.maximized = true;
 		native.frame = fakeDesktop.monitors.front().work;
 		emit subject->maximizedChanged();
 		manager->sync();
 		QCOMPARE(manager->classifyInteractive(subject), TilingManager::InteractiveTarget::Protected);
-		qs::hyprland::ipc::dispatchFullscreen(tracker, subject, 1);
+		dispatchFullscreen(subject, {}, 1);
 		QCOMPARE(native.maximizeRequests, (QList<bool> {true, false}));
 	}
 

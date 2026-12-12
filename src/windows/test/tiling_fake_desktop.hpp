@@ -6,6 +6,7 @@
 #include <cmath>
 #include <functional>
 #include <limits>
+#include <optional>
 #include <utility>
 
 #include <qguiapplication.h>
@@ -89,6 +90,8 @@ struct FakeWindow {
 	bool elevated = false;
 	bool minimized = false;
 	bool maximized = false;
+	std::optional<bool> nativeZoomed;
+	bool currentOwner = true;
 	QList<bool> maximizeRequests;
 	bool fullscreen = false;
 	// DWM cloaking is a visibility change. The tracker keeps the fullscreen
@@ -164,6 +167,7 @@ struct FakeDesktop {
 	bool animationsEnabled = true;
 	HWND active = nullptr;
 	HWND foreground = nullptr;
+	bool* refreshRequested = nullptr;
 	// Opt in to recording activation requests without acknowledging them.
 	QList<HWND>* activations = nullptr;
 	std::function<void(HWND)> onSetWindowPos;
@@ -381,7 +385,10 @@ inline DPI_AWARENESS_CONTEXT SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT 
 	return fakeContextOf(previous);
 }
 inline BOOL IsIconic(HWND h) { return fakeWindow(h).minimized; }
-inline BOOL IsZoomed(HWND h) { return fakeWindow(h).maximized; }
+inline BOOL IsZoomed(HWND h) {
+	const auto& window = fakeWindow(h);
+	return window.nativeZoomed.value_or(window.maximized);
+}
 inline BOOL IsHungAppWindow(HWND h) { return fakeWindow(h).hung; }
 inline BOOL IsWindow(HWND h) {
 	return fakeDesktop.windows.contains(h) && fakeWindow(h).exists;
@@ -555,6 +562,7 @@ public:
 	}
 	bool minimized() const { return fakeWindow(handle).minimized; }
 	bool maximized() const { return fakeWindow(handle).maximized; }
+	bool isTrackedAndOwned() const;
 	void setMaximized(bool value) { fakeWindow(handle).maximizeRequests.append(value); }
 	void setFullscreen(bool value) { fakeWindow(handle).fullscreen = value; }
 	bool fullscreen() const { return fakeWindow(handle).fullscreen; }
@@ -644,7 +652,10 @@ public:
 		auto* screen = screenForMonitor(monitor);
 		return screen != nullptr ? screen : QGuiApplication::primaryScreen();
 	}
-	void refreshForeground() { qFatal("Unexpected foreground refresh in fixture"); }
+	void refreshForeground() {
+		if (!fakeDesktop.refreshRequested) qFatal("Unexpected foreground refresh in fixture");
+		*fakeDesktop.refreshRequested = true;
+	}
 	// Production publishes every EVENT_SYSTEM_FOREGROUND on the raw stream and
 	// only then updates the active window, so a foreground event for the window
 	// that is already active changes nothing. Deliver both halves in that order.
@@ -664,5 +675,9 @@ signals:
 	void movingLocationChanged(TrackedWindow*);
 	void tilingActiveChanged();
 };
+
+inline bool TrackedWindow::isTrackedAndOwned() const {
+	return WindowTracker::instance()->windowFor(handle) == this && fakeWindow(handle).currentOwner;
+}
 
 } // namespace qs::windows

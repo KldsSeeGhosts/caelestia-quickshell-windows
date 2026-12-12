@@ -13,7 +13,12 @@
 
 namespace qs::hyprland::ipc {
 
-inline void dispatchFullscreen(windows::WindowTracker* tracker, windows::TrackedWindow* window, int mode) {
+inline bool isActiveSelector(QStringView selector) {
+	selector = selector.trimmed();
+	return selector.isEmpty() || selector == u"activewindow";
+}
+
+inline void dispatchFullscreen(windows::TrackedWindow* window, QStringView selector, int mode) {
 	if (window == nullptr) return;
 
 	if (mode != 1) {
@@ -21,12 +26,11 @@ inline void dispatchFullscreen(windows::WindowTracker* tracker, windows::Tracked
 		return;
 	}
 
-	auto* tiling = windows::TilingManager::active();
-	if (tiling != nullptr) {
-		auto* focused = window == tracker->activeWindow() ? tiling->focusedWindow() : window;
-		if (!focused || tiling->classifyInteractive(focused) == windows::TilingManager::InteractiveTarget::Protected) return;
-		if (tiling->toggleFullWidth(focused)) return;
-		window = focused;
+	if (auto* tiling = windows::TilingManager::active()) {
+		// An explicit selector can match the cached active window even after focus moved.
+		if (isActiveSelector(selector)) window = tiling->focusedWindow();
+		if (!tiling->canToggleMaximize(window)) return;
+		if (!window->maximized() && tiling->toggleFullWidth(window)) return;
 	}
 
 	window->setMaximized(!window->maximized());

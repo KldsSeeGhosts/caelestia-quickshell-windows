@@ -100,7 +100,7 @@ private:
 	    const std::shared_ptr<qs::windows::WindowActionOrderState>& existingActionOrder = {}
 	);
 	void moveToWorkspace(qs::windows::TrackedWindow* window, const QString& arg, bool follow);
-	void fullscreen(qs::windows::TrackedWindow* window, int mode);
+	void fullscreen(const QString& selector, int mode);
 	void pin(qs::windows::TrackedWindow* window, PinRequest request);
 	void moveFocus(const QString& direction);
 	void moveWindow(const QString& direction);
