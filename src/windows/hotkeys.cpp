@@ -34,12 +34,14 @@
 #include "../io/ipchandler.hpp"
 #include "activation_policy.hpp"
 #include "elevated_helper/binding_policy.hpp"
+#include "hyprland/connection.hpp"
 #include "input_mask.hpp"
 #include "input_settle.hpp"
 #include "keyboard_hook.hpp"
 #include "process_launch.hpp"
 #include "redact.hpp"
 #include "system/keyboard.hpp"
+#include "tiling.hpp"
 #include "util.hpp"
 
 #ifdef QS_ELEVATED_HELPER_CLIENT
@@ -1848,13 +1850,19 @@ bool HotkeyManager::tilingBindStillActive(const Bind& bind) const {
 }
 
 void HotkeyManager::runDispatch(const Bind& bind) {
-	if (isTilingPolicyBind(bind) && !this->tilingBindStillActive(bind)) {
+	const auto tilingPreset = isTilingPolicyBind(bind);
+	if (tilingPreset && !this->tilingBindStillActive(bind)) {
 		// The overlay changed after this event was queued (disable, layout
 		// change, or a new collision). Drop it instead of dispatching into
-		// whatever layout the shell has since selected. The shell owns the
-		// Scrolling gate itself; this only proves the bind is still
-		// installed and allowed here.
+		// whatever layout the shell has since selected.
 		qCWarning(logHotkeys) << "Dropping stale tiling shortcut dispatch"
+		                      << qs::windows::logId(bind.argument);
+		return;
+	}
+	if (tilingPreset && !qs::windows::TilingManager::effectiveScrollingActive()) {
+		// Still installed, but tiling is off or another layout is effective.
+		// Fail closed here so no fallback (Snap, focus, maximize) can run.
+		qCWarning(logHotkeys) << "Dropping tiling shortcut dispatch: Scrolling inactive"
 		                      << qs::windows::logId(bind.argument);
 		return;
 	}
@@ -1870,6 +1878,13 @@ void HotkeyManager::runDispatch(const Bind& bind) {
 	if (hyprland == nullptr) {
 		qCWarning(logHotkeys) << "Quickshell.Hyprland is unavailable, can't dispatch"
 		                      << qs::windows::logId(bind.argument);
+		return;
+	}
+
+	if (tilingPreset) {
+		// Re-checked at execution in the dispatcher, so a command queued
+		// behind a disable or layout change still fails closed.
+		qs::hyprland::ipc::HyprlandIpc::dispatchTilingPreset(bind.argument);
 		return;
 	}
 

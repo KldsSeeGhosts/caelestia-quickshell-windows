@@ -1185,6 +1185,12 @@ private slots:
 			capturedLogSink = nullptr;
 			qInstallMessageHandler(previousHandler);
 		});
+		// The valid legs below pass the Scrolling gate and reach the shell
+		// generation check.
+		const auto restoreScrolling = qScopeGuard([] {
+			hotkey_fixture::tilingScrollingActive = false;
+		});
+		hotkey_fixture::tilingScrollingActive = true;
 
 		auto staleCopy = Bind();
 		{
@@ -1256,6 +1262,80 @@ private slots:
 			QVERIFY(std::ranges::none_of(manager->binds, [](const Bind& bind) { return bind.policy; }));
 			QCOMPARE(manager->binds.size(), 1);
 			QCOMPARE(manager->binds.first().keys, QString("Super+A"));
+		}
+	}
+
+	// Policy installed while Scrolling later disables or changes layout:
+	// every preset drops at execution with no dispatch and no fallback,
+	// while an ordinary user dispatch bind keeps its existing route.
+	void tilingPresetsRequireEffectiveScrolling() {
+		using namespace qs::windows::hotkeys;
+		auto* manager = HotkeyManager::instance();
+		auto captured = QStringList();
+		capturedLogSink = &captured;
+		const auto previousHandler = qInstallMessageHandler(captureLogMessage);
+		const auto restoreHandler = qScopeGuard([previousHandler] {
+			capturedLogSink = nullptr;
+			qInstallMessageHandler(previousHandler);
+		});
+		const auto restoreScrolling = qScopeGuard([] {
+			hotkey_fixture::tilingScrollingActive = false;
+		});
+
+		Hotkeys hotkeys(nullptr);
+		QVariantList binds;
+		for (const auto& [keys, dispatch]: allTilingPresets()) binds.append(tilingEntry(keys, dispatch));
+		QVERIFY(hotkeys.setPolicyBinds(binds));
+
+		auto installed = QList<Bind>();
+		for (const auto& bind: manager->binds) {
+			if (bind.policy && bind.action == Bind::Action::Dispatch && bind.surface == "tiling") {
+				installed.append(bind);
+			}
+		}
+		QCOMPARE(installed.size(), 10);
+		const auto queuedCopy = installed.first();
+
+		const auto logContains = [&captured](const QString& text) {
+			return std::ranges::any_of(captured, [&text](const QString& message) {
+				return message.contains(text);
+			});
+		};
+
+		// Tiling disabled or another layout effective: the policy entries
+		// are still installed, but execution fails closed for all ten.
+		hotkey_fixture::tilingScrollingActive = false;
+		hotkey_fixture::tilingPresetDispatches.clear();
+		for (const auto& bind: installed) {
+			captured.clear();
+			manager->fireBind(bind, HotkeyManager::Phase::Press);
+			QVERIFY2(logContains("Scrolling inactive"), qPrintable(bind.argument));
+			QVERIFY2(!logContains("No shell generation"), qPrintable(bind.argument));
+		}
+		// A copy queued before the disable drops the same way.
+		captured.clear();
+		manager->fireBind(queuedCopy, HotkeyManager::Phase::Press);
+		QVERIFY(logContains("Scrolling inactive"));
+		QVERIFY(hotkey_fixture::tilingPresetDispatches.isEmpty());
+
+		// An ordinary dispatch bind is not gated by the preset rule.
+		auto ordinary = Bind();
+		ordinary.keys = QStringLiteral("Super+L");
+		ordinary.action = Bind::Action::Dispatch;
+		ordinary.argument = QStringLiteral("movewindow l");
+		captured.clear();
+		manager->fireBind(ordinary, HotkeyManager::Phase::Press);
+		QVERIFY(logContains("No shell generation"));
+		QVERIFY(!logContains("Scrolling inactive"));
+
+		// With effective Scrolling the same installed presets pass the
+		// execution gate and reach the shell dispatch check.
+		hotkey_fixture::tilingScrollingActive = true;
+		for (const auto& bind: installed) {
+			captured.clear();
+			manager->fireBind(bind, HotkeyManager::Phase::Press);
+			QVERIFY2(logContains("No shell generation"), qPrintable(bind.argument));
+			QVERIFY2(!logContains("Scrolling inactive"), qPrintable(bind.argument));
 		}
 	}
 

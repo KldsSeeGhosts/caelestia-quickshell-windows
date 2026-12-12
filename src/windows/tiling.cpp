@@ -570,6 +570,22 @@ TilingManager* TilingManager::active() {
 	return gManager != nullptr && gManager->mEnabled ? gManager : nullptr;
 }
 
+bool TilingManager::effectiveScrollingActive() {
+	auto* manager = TilingManager::active();
+	if (manager == nullptr || manager->layoutKind() != tiling::Kind::Scrolling) return false;
+
+	auto* window = manager->focusedWindow();
+	if (window == nullptr) return true;
+
+	const auto iter = manager->managed.find(window);
+	if (iter == manager->managed.end() || iter->second.layout == nullptr
+	    || iter->second.layout->tree == nullptr)
+	{
+		return true;
+	}
+	return iter->second.layout->tree->kind() == tiling::Kind::Scrolling;
+}
+
 TilingManager::TilingManager(QString mutexName): mutexName(std::move(mutexName)) {
 	const auto wasActive = TilingManager::active() != nullptr;
 	gManager = this;

@@ -105,6 +105,114 @@ private slots:
 		QVERIFY(fakeWindow(subject->hwnd()).maximizeRequests.isEmpty());
 	}
 
+	// Policy presets at the fake boundary: gated unless tiling is enabled
+	// with an effective Scrolling layout. Ordinary routes keep their
+	// existing tiling, Snap, focus, and maximize behavior in each state.
+	void presetGateRequiresEffectiveScrolling() {
+		auto* a = add(1, "editor");
+		auto* b = add(2, "notes");
+		auto& nativeA = fakeWindow(a->hwnd());
+		auto& nativeB = fakeWindow(b->hwnd());
+		nativeA.frame = QRect(0, 0, 400, 400);
+		nativeB.frame = QRect(500, 0, 400, 400);
+		const auto resetCounters = [&] {
+			activations.clear();
+			shortcuts.clear();
+			nativeA.maximizeRequests.clear();
+			nativeA.maximized = false;
+		};
+
+		// Disabled with Scrolling configured: presets drop with no fallback.
+		fakeDesktop.active = fakeDesktop.foreground = a->hwnd();
+		manager->setLayout("scrolling");
+		QVERIFY(!TilingManager::effectiveScrollingActive());
+		QVERIFY(route::moveWindowPreset("r", [this](WORD key) { shortcuts.append(key); }));
+		QVERIFY(route::moveFocusPreset(tracker, "r"));
+		qs::hyprland::ipc::dispatchFullscreenPreset(a, {}, 1);
+		QVERIFY(shortcuts.isEmpty());
+		QVERIFY(activations.isEmpty());
+		QVERIFY(nativeA.maximizeRequests.isEmpty());
+		// Ordinary dispatch still snaps, focuses, and maximizes.
+		QVERIFY(moveRight());
+		QCOMPARE(shortcuts, QList<WORD> {VK_RIGHT});
+		QVERIFY(route::moveFocus(tracker, "r"));
+		QCOMPARE(activations, QList<HWND> {b->hwnd()});
+		dispatchFullscreen(a, {}, 1);
+		QCOMPARE(nativeA.maximizeRequests, QList<bool> {true});
+
+		// Enabled Dwindle: presets still drop; ordinary tiling routes act.
+		resetCounters();
+		fakeDesktop.active = fakeDesktop.foreground = a->hwnd();
+		manager->setLayout("dwindle");
+		manager->setEnabled(true);
+		manager->sync();
+		QVERIFY(!TilingManager::effectiveScrollingActive());
+		const auto movesBeforeDwindle = nativeA.moves;
+		QVERIFY(route::moveWindowPreset("r", [this](WORD key) { shortcuts.append(key); }));
+		QVERIFY(route::moveFocusPreset(tracker, "r"));
+		qs::hyprland::ipc::dispatchFullscreenPreset(a, {}, 1);
+		manager->sync();
+		QCOMPARE(nativeA.moves, movesBeforeDwindle);
+		QVERIFY(shortcuts.isEmpty());
+		QVERIFY(activations.isEmpty());
+		QVERIFY(nativeA.maximizeRequests.isEmpty());
+		QVERIFY(moveRight());
+		manager->sync();
+		QVERIFY(nativeA.moves > movesBeforeDwindle);
+		QVERIFY(shortcuts.isEmpty());
+
+		// Disabled again: presets drop and ordinary Snap fallback returns.
+		resetCounters();
+		manager->setEnabled(false);
+		QVERIFY(!TilingManager::effectiveScrollingActive());
+		QVERIFY(route::moveWindowPreset("r", [this](WORD key) { shortcuts.append(key); }));
+		QVERIFY(route::moveFocusPreset(tracker, "r"));
+		qs::hyprland::ipc::dispatchFullscreenPreset(a, {}, 1);
+		QVERIFY(shortcuts.isEmpty());
+		QVERIFY(activations.isEmpty());
+		QVERIFY(nativeA.maximizeRequests.isEmpty());
+		QVERIFY(moveRight());
+		QCOMPARE(shortcuts, QList<WORD> {VK_RIGHT});
+	}
+
+	// Valid enabled route in a fresh Scrolling layout: presets execute
+	// through the tiling routes with no Snap or maximize fallback.
+	void presetGateExecutesInScrolling() {
+		auto* a = add(1, "editor");
+		auto* b = add(2, "notes");
+		auto& nativeA = fakeWindow(a->hwnd());
+		auto& nativeB = fakeWindow(b->hwnd());
+		nativeA.frame = QRect(0, 0, 400, 400);
+		nativeB.frame = QRect(500, 0, 400, 400);
+
+		fakeDesktop.active = fakeDesktop.foreground = a->hwnd();
+		manager->setLayout("scrolling");
+		manager->setEnabled(true);
+		manager->sync();
+		QVERIFY(TilingManager::effectiveScrollingActive());
+
+		QVERIFY(route::moveFocusPreset(tracker, "r"));
+		QCOMPARE(activations, QList<HWND> {b->hwnd()});
+
+		fakeDesktop.active = fakeDesktop.foreground = b->hwnd();
+		const auto movesBefore = nativeA.moves + nativeB.moves;
+		QVERIFY(route::moveWindowPreset("l", [this](WORD key) { shortcuts.append(key); }));
+		manager->sync();
+		QVERIFY(nativeA.moves + nativeB.moves > movesBefore);
+		QVERIFY(shortcuts.isEmpty());
+		QVERIFY(nativeB.maximizeRequests.isEmpty());
+
+		TilingManager::Layout* layout = nullptr;
+		auto* scroll = manager->scrollingFor(b, &layout);
+		QVERIFY(scroll);
+		const auto focusedColumn = scroll->columnOf(TilingManager::idOf(b));
+		QVERIFY(focusedColumn >= 0);
+		QVERIFY(scroll->columnWidth(focusedColumn) < 1.0);
+		qs::hyprland::ipc::dispatchFullscreenPreset(b, {}, 1);
+		QCOMPARE(scroll->columnWidth(focusedColumn), 1.0);
+		QVERIFY(nativeB.maximizeRequests.isEmpty());
+	}
+
 	void explicitSelectorDoesNotFollowForeground() {
 		auto* cached = add(1, "editor");
 		auto* current = add(2, "notes");

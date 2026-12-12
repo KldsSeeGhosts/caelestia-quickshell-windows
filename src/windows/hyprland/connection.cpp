@@ -195,6 +195,15 @@ HyprlandIpc::HyprlandIpc()
 
 void HyprlandIpc::dispatch(const QString& request) { this->dispatcher->dispatch(request); }
 
+void HyprlandIpc::dispatchTilingPreset(const QString& request) {
+	auto* ipc = HyprlandIpc::instance();
+	if (ipc == nullptr || ipc->dispatcher == nullptr) {
+		qCWarning(logHyprlandIpc) << "Dropping tiling shortcut dispatch: no dispatcher";
+		return;
+	}
+	ipc->dispatcher->dispatchTilingPreset(request);
+}
+
 ObjectModel<HyprlandMonitor>* HyprlandIpc::monitors() { return &this->mMonitors; }
 ObjectModel<HyprlandWorkspace>* HyprlandIpc::workspaces() { return &this->mWorkspaces; }
 ObjectModel<HyprlandToplevel>* HyprlandIpc::toplevels() { return &this->mToplevels; }
