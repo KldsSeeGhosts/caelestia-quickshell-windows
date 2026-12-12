@@ -545,7 +545,7 @@ qs_windows_test(PORTABLE tiling_observability WIN32_DEFS WINDOWS_INCLUDE
 # Never link native window_tracker/virtual_desktops/util into this executable.
 # Manager tests use a QPA test screen, drag tests cover preview and commit,
 # and reload tests check the process-lifetime manager across QQmlEngines.
-foreach(suite IN ITEMS tiling_manager tiling_drag tiling_reload)
+foreach(suite IN ITEMS tiling_manager tiling_drag tiling_reload tiling_motion)
 	qs_windows_test(PORTABLE ${suite} WIN32_DEFS WINDOWS_INCLUDE
 		SOURCES
 			${QS_WINDOWS_SRC}/tiling_persistence.cpp
@@ -1022,6 +1022,9 @@ qs_windows_test(PORTABLE explorer_hang_hardening WIN32_DEFS WINDOWS_INCLUDE
 # Super-drag restore/placement waits: geometry decides completion, the deadline
 # only reports failure.
 qs_windows_test(PORTABLE super_drag_wait WIN32_DEFS WINDOWS_INCLUDE LIBRARIES Qt6::Core Qt6::Test)
+add_library(super_drag_compile_check OBJECT ${QS_WINDOWS_SRC}/super_drag.cpp)
+target_compile_definitions(super_drag_compile_check PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+target_link_libraries(super_drag_compile_check PRIVATE Qt6::Quick Qt6::Qml)
 
 # Application id for a window whose process cannot be opened, such as the
 # deferred User Account Control request of consent.exe. Reads the process
@@ -1188,7 +1191,7 @@ qs_add_portable_runner(portable_runtime SUITES
 	elevated_helper
 )
 qs_add_portable_runner(portable_tiling SUITES
-	tiling_layout tiling_observability tiling_manager tiling_drag tiling_reload window_decorations
+	tiling_layout tiling_observability tiling_manager tiling_drag tiling_reload tiling_motion window_decorations
 	EXTRA_OBJECTS qs_tiling_fakes
 )
 qs_add_portable_runner(portable_services SUITES
@@ -1411,7 +1414,7 @@ set(QS_TESTS_PORTABLE
 	tiling_layout dispatcher virtual_desktops hotkeys_routing hotkeys_routing_taskbar_filter
 	keyboard_hook keyboard_hook_taskbar_filter input_timing input_settings input_mask
 	bt_pairing_policy mpris_status mpris_art_cache pw_audio_control
-	upower_status tiling_observability tiling_manager tiling_drag tiling_reload window_decorations
+	upower_status tiling_observability tiling_manager tiling_drag tiling_reload tiling_motion window_decorations
 	transition_trace foreground_observer activation_policy fullscreen_app_state
 	panel_topmost panel_focus_style power_profiles brightness_route display_identity
 	window_action
