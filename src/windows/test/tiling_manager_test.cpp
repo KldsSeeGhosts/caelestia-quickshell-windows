@@ -10,6 +10,7 @@
 #include <qtemporarydir.h>
 
 #include "../fullscreen_geometry.hpp"
+#include "../hyprland/dispatcher_tiling.hpp"
 #include "../hyprland/pin_support.hpp"
 #include "../tiling.hpp"
 #include "../tiling_scope.hpp"
@@ -4425,6 +4426,14 @@ private slots:
 		const auto peerMovesBefore = fakeWindow(tiledPeer->hwnd()).moves;
 		using Edge = TilingManager::Edge;
 
+		// Exercise the dispatcher's fallback decisions for every protection
+		// reason, including both the monitor allowlist and denylist.
+		for (const auto* direction: {"l", "r"}) {
+			QVERIFY(qs::hyprland::ipc::directional::moveWindow(direction, [](WORD) {
+				QFAIL("A refused move must not send a Windows shortcut");
+			}));
+			QVERIFY(qs::hyprland::ipc::directional::moveFocus(WindowTracker::instance(), direction));
+		}
 		QVERIFY(!manager->moveDirection(Edge::Right));
 		manager->moveFloating(subject, Edge::Right);
 		TilingManager::resizeFloating(subject, 500, 400, true);
@@ -4486,7 +4495,9 @@ private slots:
 		auto* layoutBefore = manager->managed.at(a).layout;
 		const auto aMovesBefore = fakeWindow(a->hwnd()).moves;
 		QVERIFY(layoutBefore != nullptr);
-		QVERIFY(manager->moveDirection(Edge::Left));
+		QVERIFY(qs::hyprland::ipc::directional::moveWindow("l", [](WORD) {
+			QFAIL("A disabled monitor edge must not send a Windows shortcut");
+		}));
 		QCOMPARE(manager->managed.at(a).layout, layoutBefore);
 		QCOMPARE(manager->managed.at(a).layout->screen, QGuiApplication::primaryScreen());
 		QCOMPARE(fakeWindow(a->hwnd()).moves, aMovesBefore);
@@ -4494,7 +4505,9 @@ private slots:
 		// When the adjacent monitor is enabled, moving across the edge moves to it.
 		manager->setExcluded({});
 		manager->sync();
-		QVERIFY(manager->moveDirection(Edge::Left));
+		QVERIFY(qs::hyprland::ipc::directional::moveWindow("l", [](WORD) {
+			QFAIL("A tiled move must not send a Windows shortcut");
+		}));
 		QCOMPARE(manager->managed.at(a).layout->screen, secondary->screen());
 		QVERIFY(manager->isTiled(b));
 
