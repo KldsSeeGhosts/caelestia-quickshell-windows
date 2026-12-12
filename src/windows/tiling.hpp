@@ -240,6 +240,18 @@ private:
 		qint64 lastSyncAt = 0;
 	};
 
+	struct MinimumContext {
+		HMONITOR monitor = nullptr;
+		UINT dpi = 0;
+		LONG_PTR style = 0;
+		LONG_PTR exStyle = 0;
+		quint32 awareness = 0;
+		qreal scale = 1;
+		qreal screenScale = 1;
+		bool matches(const MinimumContext& other) const;
+	};
+	static MinimumContext minimumContext(HWND hwnd, QScreen* screen);
+
 	struct Managed {
 		TrackedWindow* window = nullptr;
 		tiling::WindowIdentity identity;
@@ -278,6 +290,10 @@ private:
 		LONG_PTR fullscreenStyle = 0;
 		LONG_PTR fullscreenExStyle = 0;
 		QRect target;
+		QSize minimumFrame {0, 0};
+		MinimumContext minimumSource;
+		MinimumContext requestContext;
+		QRect requestStart;
 		QRect before;
 		QRect accepted;
 		// Last frame place() saw, when it last changed, and when waiting for it

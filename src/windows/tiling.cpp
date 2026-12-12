@@ -2130,6 +2130,20 @@ void TilingManager::dropEmptyLayouts() {
 	}
 }
 
+bool TilingManager::MinimumContext::matches(const MinimumContext& other) const {
+	return monitor == other.monitor && dpi == other.dpi && style == other.style
+	    && exStyle == other.exStyle && awareness == other.awareness
+	    && qAbs(scale - other.scale) < 0.02 && screenScale == other.screenScale;
+}
+
+TilingManager::MinimumContext TilingManager::minimumContext(HWND hwnd, QScreen* screen) {
+	const auto bitmap = bitmapScale(hwnd);
+	return {monitorForScreen(screen), GetDpiForWindow(hwnd),
+	        GetWindowLongPtrW(hwnd, GWL_STYLE) & (WS_CAPTION | WS_THICKFRAME | WS_POPUP | WS_CHILD),
+	        GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & (WS_EX_TOOLWINDOW | WS_EX_CLIENTEDGE | WS_EX_WINDOWEDGE),
+	        bitmap.awareness, bitmap.scale, screen->devicePixelRatio()};
+}
+
 QRect TilingManager::computeTree(
     tiling::LayoutEngine& tree,
     QScreen* screen,
@@ -2141,6 +2155,9 @@ QRect TilingManager::computeTree(
 	tree.configure(this->options());
 	this->prepareScrolling(tree, screen, cachedStates);
 
+	const auto gaps = this->tileGaps(tree, screen, cachedStates);
+	QHash<tiling::LayoutEngine::Id, QSize> minima;
+	QHash<tiling::LayoutEngine::Id, QSize> padding;
 	for (auto id: tree.ids()) {
 		auto* window = this->windowOf(id);
 		auto hidden = false;
@@ -2149,10 +2166,26 @@ QRect TilingManager::computeTree(
 			                     ? cachedStates->value(window)
 			                     : this->stateOf(this->managed.at(window));
 			hidden = state == State::Hidden;
+			const auto& m = this->managed.at(window);
+			if (state == State::Tiled && !m.minimumFrame.isNull()
+			    && m.minimumSource.matches(minimumContext(window->hwnd(), screen))) {
+				// A bitmap window rounds both origin and extent. Reserve only
+				// the slack not already covered by physical gaps, once per side.
+				const auto& source = m.minimumSource;
+				const auto slack = tiling::landingTolerance(source.awareness, source.scale) > 0
+				                     ? qCeil(source.scale + 1.0) : 0;
+				const auto gap = tree.kind() == tiling::Kind::Scrolling
+				                   ? gaps.inner : qMin(gaps.inner, gaps.outer);
+				const auto extra = qMax(0, slack - gap);
+				const QSize pad(m.minimumFrame.width() ? extra : 0, m.minimumFrame.height() ? extra : 0);
+				if (!pad.isNull()) padding.insert(id, pad);
+				minima.insert(id, m.minimumFrame + pad + pad);
+			}
 		}
 		tree.setHidden(id, hidden);
 	}
 
+	tree.setMinimums(minima, gaps.inner, gaps.outer, padding);
 	tree.compute(rects.work);
 	return rects.work;
 }
@@ -2166,7 +2199,12 @@ void TilingManager::apply(Layout* layout) {
 	states.reserve(ids.size());
 	for (auto id: ids) {
 		if (auto* window = this->windowOf(id)) {
-			states.insert(window, this->stateOf(this->managed.at(window)));
+			auto& m = this->managed.at(window);
+			if (!m.minimumFrame.isNull()
+			    && !m.minimumSource.matches(minimumContext(window->hwnd(), layout->screen))) {
+				m.minimumFrame = QSize(0, 0);
+			}
+			states.insert(window, this->stateOf(m));
 		}
 	}
 
@@ -2254,23 +2292,13 @@ QRect TilingManager::tileRect(
 ) {
 	auto box = tree.box(id);
 	auto in = gaps.inner;
-
-	if (tree.kind() == tiling::Kind::Scrolling) {
-		return QRect(
-		    box.left() + in,
-		    box.top() + in,
-		    qMax(1, box.width() - 2 * in),
-		    qMax(1, box.height() - 2 * in)
-		);
-	}
-
 	auto area = tree.area();
-	auto out = gaps.outer;
-
-	auto left = box.left() == area.left() ? out : in;
-	auto top = box.top() == area.top() ? out : in;
-	auto right = rightOf(box) == rightOf(area) ? out : in;
-	auto bottom = bottomOf(box) == bottomOf(area) ? out : in;
+	auto out = tree.kind() == tiling::Kind::Scrolling ? in : gaps.outer;
+	const auto pad = tree.padding(id);
+	auto left = (box.left() == area.left() ? out : in) + pad.width();
+	auto top = (box.top() == area.top() ? out : in) + pad.height();
+	auto right = (rightOf(box) == rightOf(area) ? out : in) + pad.width();
+	auto bottom = (bottomOf(box) == bottomOf(area) ? out : in) + pad.height();
 
 	return QRect(
 	    box.left() + left,
@@ -2768,6 +2796,10 @@ void TilingManager::send(
 		return;
 	}
 	auto* hwnd = m.window->hwnd();
+	if (m.disposition == PlacementDisposition::Idle && m.layout && m.layout->screen) {
+		m.requestStart = frame;
+		m.requestContext = minimumContext(hwnd, m.layout->screen);
+	}
 	if (m.asyncInFlight && m.asyncSentFrame.isValid() && !landed(hwnd, m.asyncSentFrame, m.target)) {
 		m.pendingIntermediateFrame = m.asyncSentFrame;
 	}
@@ -3349,6 +3381,9 @@ void TilingManager::giveUp(Managed& m, const QRect& frame) {
 	case tiling::FailureReason::CorrectionLimit:
 	case tiling::FailureReason::Unresponsive: break;
 	}
+	const bool currentRequest = m.disposition == PlacementDisposition::Accepted
+	    && m.requestStart.isValid() && frame != m.requestStart && !m.snapping
+	    && !m.pendingIntermediateFrame.isValid() && !m.asyncInFlight;
 	this->reportPlacement(m, disposition, frame);
 
 	// The user's explicit tile wins over an automatic float.
@@ -3364,6 +3399,27 @@ void TilingManager::giveUp(Managed& m, const QRect& frame) {
 	    || m.layout == nullptr || m.layout->screen == nullptr)
 	{
 		return;
+	}
+
+	// Only a response to this placement can teach a minimum. A later resize
+	// of accepted overflow is not another request. Each axis can schedule at
+	// most one reflow per context, even if the application keeps growing.
+	auto* hwnd = m.window->hwnd();
+	if (currentRequest && !m.parked && !m.offscreen && m.window != this->dragging
+	    && this->edgeDragState.layout != m.layout && !IsHungAppWindow(hwnd)
+	    && this->stateOf(m) == State::Tiled && this->layoutAlive(m.layout)
+	    && m.target == this->tileRect(m.layout, m.window)
+	    && m.requestContext.matches(minimumContext(hwnd, m.layout->screen))
+	    && (m.changedAt == 0 || tilingNow() - m.changedAt >= SETTLE_QUIET_MS)) {
+		const auto before = m.minimumFrame;
+		if (!before.width() && frame.width() > m.target.width() + tolerance)
+			m.minimumFrame.setWidth(frame.width());
+		if (!before.height() && frame.height() > m.target.height() + tolerance)
+			m.minimumFrame.setHeight(frame.height());
+		if (m.minimumFrame != before) {
+			m.minimumSource = m.requestContext;
+			this->markLayout(m.layout);
+		}
 	}
 
 	// A window that keeps a larger frame stays anchored at its slot, as in

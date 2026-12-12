@@ -27,6 +27,47 @@ bool isVerticalEdge(Edge edge) { return edge == Edge::Left || edge == Edge::Righ
 int rightOf(const QRect& rect) { return rect.left() + rect.width(); }
 int bottomOf(const QRect& rect) { return rect.top() + rect.height(); }
 
+int divider(int ideal, int length, int first, int second) {
+	return first + second <= length ? qBound(first, ideal, length - second) : ideal;
+}
+
+// Pin undersized rows, then divide the remainder by the original weights.
+// Empty means use the existing rounding path, including for impossible fits.
+QList<int> constrainedRows(int length, const QList<double>& weights, const QList<int>& minima) {
+	auto remaining = length;
+	double total = 0;
+	int required = 0;
+	for (qsizetype i = 0; i < weights.size(); ++i) {
+		total += weights[i];
+		required += minima[i];
+	}
+	if (required > length) return {};
+	QList<int> sizes(weights.size(), 0);
+	bool changed = false;
+	for (;;) {
+		bool pinned = false;
+		for (qsizetype i = 0; i < weights.size(); ++i) {
+			if (sizes[i] || remaining * weights[i] >= minima[i] * total) continue;
+			sizes[i] = minima[i];
+			remaining -= sizes[i];
+			total -= weights[i];
+			pinned = changed = true;
+		}
+		if (!pinned) break;
+	}
+	if (!changed) return {};
+	double sum = 0;
+	int previous = 0;
+	for (qsizetype i = 0; i < weights.size(); ++i) {
+		if (sizes[i]) continue;
+		sum += weights[i];
+		auto end = qRound(remaining * sum / total);
+		sizes[i] = end - previous;
+		previous = end;
+	}
+	return sizes;
+}
+
 Edge opposite(Edge edge) {
 	switch (edge) {
 	case Edge::Left: return Edge::Right;
@@ -429,10 +470,32 @@ void DwindleLayout::configure(const Options& options) {
 
 void DwindleLayout::compute(const QRect& area) {
 	this->mArea = area;
-	if (this->root != nullptr) this->computeNode(this->root.get(), area);
+	if (!this->root) return;
+	this->computeNode(this->root.get(), area);
+	if (this->minimums.isEmpty()) return;
+	// Resolve adaptive axes and outside edges before moving any divider.
+	this->measure(this->root.get());
+	this->computeNode(this->root.get(), area, true);
 }
 
-void DwindleLayout::computeNode(Node* node, const QRect& box) const {
+QSize DwindleLayout::measure(Node* node) const {
+	if (node->isLeaf()) {
+		if (this->hidden.contains(node->id)) return node->minimum = QSize(0, 0);
+		const auto size = this->minimums.value(node->id).expandedTo(QSize(1, 1));
+		auto gap = [&](bool outer) { return outer ? this->outerGap : this->innerGap; };
+		return node->minimum = size + QSize(
+		    gap(node->box.left() == mArea.left()) + gap(node->box.right() == mArea.right()),
+		    gap(node->box.top() == mArea.top()) + gap(node->box.bottom() == mArea.bottom()));
+	}
+	const auto a = this->measure(node->first.get());
+	const auto b = this->measure(node->second.get());
+	node->minimum = a.expandedTo(b);
+	if (node->splitTop) node->minimum.setHeight(a.height() + b.height());
+	else node->minimum.setWidth(a.width() + b.width());
+	return node->minimum;
+}
+
+void DwindleLayout::computeNode(Node* node, const QRect& box, bool constrain) const {
 	if (node->isLeaf()) {
 		node->box = this->hidden.contains(node->id) ? QRect() : box;
 		return;
@@ -443,28 +506,30 @@ void DwindleLayout::computeNode(Node* node, const QRect& box) const {
 	auto firstVisible = this->hasVisible(node->first.get());
 	auto secondVisible = this->hasVisible(node->second.get());
 	if (!firstVisible || !secondVisible) {
-		this->computeNode(node->first.get(), firstVisible ? box : QRect());
-		this->computeNode(node->second.get(), secondVisible ? box : QRect());
+		this->computeNode(node->first.get(), firstVisible ? box : QRect(), constrain);
+		this->computeNode(node->second.get(), secondVisible ? box : QRect(), constrain);
 		return;
 	}
 
-	if (!this->preserveSplit && !this->smartSplit && !node->splitPinned) {
+	if (!constrain && !this->preserveSplit && !this->smartSplit && !node->splitPinned) {
 		node->splitTop = box.height() > box.width();
 	}
 
 	if (node->splitTop) {
 		auto firstHeight = static_cast<int>(std::lround(box.height() * node->ratio));
-		this->computeNode(node->first.get(), QRect(box.left(), box.top(), box.width(), firstHeight));
+		if (constrain) firstHeight = divider(firstHeight, box.height(), node->first->minimum.height(), node->second->minimum.height());
+		this->computeNode(node->first.get(), QRect(box.left(), box.top(), box.width(), firstHeight), constrain);
 		this->computeNode(
 		    node->second.get(),
-		    QRect(box.left(), box.top() + firstHeight, box.width(), box.height() - firstHeight)
+		    QRect(box.left(), box.top() + firstHeight, box.width(), box.height() - firstHeight), constrain
 		);
 	} else {
 		auto firstWidth = static_cast<int>(std::lround(box.width() * node->ratio));
-		this->computeNode(node->first.get(), QRect(box.left(), box.top(), firstWidth, box.height()));
+		if (constrain) firstWidth = divider(firstWidth, box.width(), node->first->minimum.width(), node->second->minimum.width());
+		this->computeNode(node->first.get(), QRect(box.left(), box.top(), firstWidth, box.height()), constrain);
 		this->computeNode(
 		    node->second.get(),
-		    QRect(box.left() + firstWidth, box.top(), box.width() - firstWidth, box.height())
+		    QRect(box.left() + firstWidth, box.top(), box.width() - firstWidth, box.height()), constrain
 		);
 	}
 }
@@ -590,6 +655,20 @@ void MasterLayout::layoutColumn(const QList<qsizetype>& column, const QRect& rec
 	for (auto index: column) total += qMax(this->entries[index].weight, 0.01);
 
 	auto length = vertical ? rect.height() : rect.width();
+	QList<int> sizes;
+	if (!minimums.isEmpty()) {
+		QList<double> weights;
+		QList<int> minima;
+		for (auto index: column) {
+			const auto& entry = entries[index];
+			const auto size = minimums.value(entry.id);
+			weights.append(qMax(entry.weight, 0.01));
+			minima.append(qMax(1, vertical ? size.height() : size.width())
+			              + (index == column.first() ? outerGap : innerGap)
+			              + (index == column.last() ? outerGap : innerGap));
+		}
+		sizes = constrainedRows(length, weights, minima);
+	}
 	auto start = vertical ? rect.top() : rect.left();
 	auto previous = start;
 	auto sum = 0.0;
@@ -602,6 +681,7 @@ void MasterLayout::layoutColumn(const QList<qsizetype>& column, const QRect& rec
 		             ? start + length
 		             : start + static_cast<int>(std::lround(length * sum / total));
 
+		if (!sizes.isEmpty()) end = previous + sizes[i];
 		entry.box = vertical ? QRect(rect.left(), previous, rect.width(), end - previous)
 		                     : QRect(previous, rect.top(), end - previous, rect.height());
 		previous = end;
@@ -640,6 +720,19 @@ void MasterLayout::compute(const QRect& area) {
 	auto height = area.height();
 	auto masterWidth = static_cast<int>(std::lround(width * this->mfact));
 	auto masterHeight = static_cast<int>(std::lround(height * this->mfact));
+	auto stackMinimum = [&](const QList<qsizetype>& stack, bool vertical) {
+		int result = 1;
+		for (auto index: stack) {
+			const auto size = minimums.value(entries[index].id);
+			result = qMax(result, vertical ? size.width() : size.height());
+		}
+		return result + innerGap + outerGap;
+	};
+	const auto minimum = minimums.value(master.id).expandedTo(QSize(1, 1));
+	if (!minimums.isEmpty() && effective != Orientation::Center) {
+		masterWidth = divider(masterWidth, width, minimum.width() + innerGap + outerGap, stackMinimum(visible, true));
+		masterHeight = divider(masterHeight, height, minimum.height() + innerGap + outerGap, stackMinimum(visible, false));
+	}
 
 	switch (this->effective) {
 	case Orientation::Left:
@@ -678,7 +771,6 @@ void MasterLayout::compute(const QRect& area) {
 		auto sides = width - masterWidth;
 		auto leftWidth = sides / 2;
 		auto rightWidth = sides - leftWidth;
-		master.box = QRect(area.left() + leftWidth, area.top(), masterWidth, height);
 
 		QList<qsizetype> right;
 		QList<qsizetype> left;
@@ -687,6 +779,15 @@ void MasterLayout::compute(const QRect& area) {
 			else left.append(visible[i]);
 		}
 
+		if (!minimums.isEmpty()) {
+			const auto l = stackMinimum(left, true);
+			const auto r = stackMinimum(right, true);
+			masterWidth = divider(masterWidth, width, minimum.width() + 2 * innerGap, l + r);
+			sides = width - masterWidth;
+			leftWidth = divider(sides / 2, sides, l, r);
+			rightWidth = sides - leftWidth;
+		}
+		master.box = QRect(area.left() + leftWidth, area.top(), masterWidth, height);
 		this->columns.append(right);
 		this->columnSides.append(Edge::Right);
 		this->columns.append(left);
@@ -965,6 +1066,8 @@ ScrollingLayout::Metrics ScrollingLayout::metrics() const {
 	auto carry = 0;
 	auto any = false;
 	const auto minPitch = 2 * this->gapsIn + 1;
+	QList<double> weights;
+	QList<int> minima;
 
 	for (qsizetype i = 0; i < this->columns.length(); i++) {
 		m.x.append(previous);
@@ -977,9 +1080,19 @@ ScrollingLayout::Metrics ScrollingLayout::metrics() const {
 		cumulative += this->columns[i].width;
 		auto ideal = static_cast<int>(std::lround(cumulative * m.base)) + carry;
 		auto pitch = ideal - previous;
-		if (pitch < minPitch) {
-			carry += minPitch - pitch;
-			pitch = minPitch;
+		auto requiredPitch = minPitch;
+		if (!minimums.isEmpty()) {
+			for (const auto& window: columns[i].windows) {
+				if (hidden.contains(window.id)) continue;
+				const auto minimum = minimums.value(window.id).width();
+				if (minimum <= m.view) requiredPitch = qMax(requiredPitch, minimum + 2 * gapsIn);
+			}
+			weights.append(columns[i].width);
+			minima.append(requiredPitch);
+		}
+		if (pitch < requiredPitch) {
+			carry += requiredPitch - pitch;
+			pitch = requiredPitch;
 		}
 		m.width.append(pitch - 2 * this->gapsIn);
 		m.strip = previous + pitch - 2 * this->gapsIn;
@@ -987,6 +1100,23 @@ ScrollingLayout::Metrics ScrollingLayout::metrics() const {
 		any = true;
 	}
 
+	// Preserve a fitted strip when it can still fit. A deliberately longer
+	// strip keeps its original pitches except where a minimum expands one.
+	if (carry && !minima.isEmpty() && qRound(cumulative * m.base) <= m.base && m.strip > m.view) {
+		const auto pitches = constrainedRows(m.base, weights, minima);
+		if (!pitches.isEmpty()) {
+			int x = 0;
+			qsizetype next = 0;
+			for (qsizetype i = 0; i < m.width.size(); ++i) {
+				m.x[i] = x;
+				if (!m.width[i]) continue;
+				const auto pitch = pitches[next++];
+				m.width[i] = pitch - 2 * gapsIn;
+				x += pitch;
+			}
+			m.strip = x - 2 * gapsIn;
+		}
+	}
 	if (!any) m.strip = 0;
 	return m;
 }
@@ -1173,6 +1303,17 @@ QList<QRect> ScrollingLayout::frames(qsizetype index, int left, int width) const
 	auto top = this->mArea.top() + this->gapsOut;
 	auto gaps = static_cast<int>(count - 1) * 2 * this->gapsIn;
 	auto available = qMax(static_cast<int>(count), this->mArea.height() - 2 * this->gapsOut - gaps);
+	QList<int> sizes;
+	if (!minimums.isEmpty()) {
+		QList<int> minima;
+		QList<double> weights;
+		for (const auto& window: windows) {
+			if (hidden.contains(window.id)) continue;
+			minima.append(qMax(1, minimums.value(window.id).height()));
+			weights.append(qMax(window.weight, 0.01));
+		}
+		sizes = constrainedRows(available, weights, minima);
+	}
 	auto sum = 0.0;
 	auto previous = 0;
 	qsizetype seen = 0;
@@ -1191,6 +1332,7 @@ QList<QRect> ScrollingLayout::frames(qsizetype index, int left, int width) const
 		                   static_cast<int>(std::lround(available * sum / total)),
 		                   available - remaining
 		               );
+		if (!sizes.isEmpty()) end = previous + sizes[seen - 1];
 		auto y = top + previous + static_cast<int>(seen - 1) * 2 * this->gapsIn;
 		out[i] = QRect(left, y, width, qMax(1, end - previous));
 		previous = end;
