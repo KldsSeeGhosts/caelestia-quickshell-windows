@@ -172,6 +172,19 @@ bool ownsForeground(HWND hwnd) {
 	return false;
 }
 
+// Windows' secure attention, sign-in and UAC screens run on a non-default
+// input desktop. The lock surface must never fight those screens.
+bool defaultInputDesktop() {
+	auto* desktop = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
+	if (desktop == nullptr) return false;
+
+	wchar_t name[64] {};
+	DWORD needed = 0;
+	const bool ok = GetUserObjectInformationW(desktop, UOI_NAME, name, sizeof(name), &needed) != FALSE;
+	CloseDesktop(desktop);
+	return ok && lstrcmpiW(name, L"Default") == 0;
+}
+
 HWND nextActivatableWindow(HWND from, HMONITOR monitor) {
 	if (monitor == nullptr) return nullptr;
 	for (auto* hwnd = GetWindow(from, GW_HWNDNEXT); hwnd != nullptr;
@@ -307,6 +320,13 @@ public:
 		if (stack == nullptr) {
 			stack = new WinPanelStack();
 			stack->mFollowRetryTimer.setSingleShot(true);
+			stack->mLockSurfaceTimer.setInterval(250);
+			QObject::connect(
+			    &stack->mLockSurfaceTimer,
+			    &QTimer::timeout,
+			    WindowTracker::instance(),
+			    [] { stack->maintainLockSurfaces(); }
+			);
 			QObject::connect(
 			    &stack->mFollowRetryTimer,
 			    &QTimer::timeout,
@@ -790,19 +810,73 @@ public:
 		});
 	}
 
+	void updateLockSurfaceState() {
+		const auto active = std::ranges::any_of(this->mPanels, [](WinPanelWindow* panel) {
+			auto* hwnd = panel->hwnd();
+			return panel->lockSurface() && hwnd != nullptr && IsWindowVisible(hwnd);
+		});
+		if (!active) {
+			this->mLockSurfaceTimer.stop();
+			return;
+		}
+		if (!this->mLockSurfaceTimer.isActive()) this->mLockSurfaceTimer.start();
+		this->maintainLockSurfaces();
+	}
+
+	void maintainLockSurfaces() {
+		auto* foreground = GetForegroundWindow();
+		WinPanelWindow* focusPanel = nullptr;
+		auto foregroundIsLock = false;
+		auto anyVisible = false;
+
+		for (auto* panel: this->mPanels) {
+			if (!panel->lockSurface()) continue;
+			auto* hwnd = panel->hwnd();
+			if (hwnd == nullptr || !IsWindowVisible(hwnd)) continue;
+			anyVisible = true;
+			if (panel->topmostExpected) this->restack(hwnd, HWND_TOPMOST, false);
+			if (hwnd == foreground) foregroundIsLock = true;
+			if (focusPanel == nullptr && panel->bKeyboardFocus != PanelKeyboardFocus::None) {
+				focusPanel = panel;
+			}
+		}
+
+		if (!anyVisible) {
+			this->mLockSurfaceTimer.stop();
+			return;
+		}
+		if (foregroundIsLock || focusPanel == nullptr || !defaultInputDesktop()) return;
+
+		// Focus stealing is normally report-only behavior. The user explicitly
+		// opted into a lock surface that remains interactive until unlocked, so
+		// that surface alone uses the existing foreground limitation. Secure
+		// desktops are filtered above and are never fought.
+		focusPanel->focusSource = ActivationSource::Lock;
+		focusPanel->grabKeyboardFocus();
+	}
+
 	void restoreTopmostPanels() {
 		// A topmost application can cover a panel without clearing its TOPMOST
 		// bit. Check actual overlapping application order as well as the style.
 		const auto now = GetTickCount64();
 		for (auto* panel: this->mPanels) {
 			auto* hwnd = panel->hwnd();
-			if (hwnd == nullptr || panel->bLayer != PanelLayer::Top || panel->isEmbedded()
+			const auto lockSurface = panel->lockSurface() && panel->bLayer == PanelLayer::Overlay;
+			if (hwnd == nullptr || (panel->bLayer != PanelLayer::Top && !lockSurface) || panel->isEmbedded()
 			    || !IsWindowVisible(hwnd))
 			{
 				continue;
 			}
 			if (!panel->topmostExpected) {
 				this->mTopmostRepairs.remove(panel);
+				continue;
+			}
+			if (lockSurface) {
+				QList<HWND> ownAbove;
+				auto topmost = (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+				if (panel_topmost::needsRestore(true, topmost, !onTopOfOthers(hwnd, ownAbove))) {
+					this->restack(hwnd, HWND_TOPMOST, false);
+				}
 				continue;
 			}
 			auto& repair = this->mTopmostRepairs[panel];
@@ -1026,6 +1100,7 @@ private:
 	};
 	QHash<WinPanelWindow*, TopmostRepair> mTopmostRepairs;
 	QTimer mFollowRetryTimer;
+	QTimer mLockSurfaceTimer;
 	std::optional<qint64> mFollowBusySinceMs;
 	std::optional<qint64> mFollowFirstBusyMs;
 	quint64 mFollowPassGeneration = 0;
@@ -2299,6 +2374,7 @@ void WinPanelWindow::onWindowVisibleChanged() {
 
 	this->blur->syncPlacement();
 	InputMaskTracker::instance()->refresh();
+	WinPanelStack::instance()->updateLockSurfaceState();
 }
 
 void WinPanelWindow::updateScreen() {
@@ -3190,6 +3266,11 @@ void WinPanelWindow::takeFocusOnExpose() {
 	this->grabKeyboardFocus();
 }
 
+void WinPanelWindow::updateLockSurfaceCb() {
+	WinPanelStack::instance()->scheduleStackRepair();
+	WinPanelStack::instance()->updateLockSurfaceState();
+}
+
 void WinPanelWindow::grabKeyboardFocus() {
 	if (!panel_focus_style::allowsKeyboardFocusGrab(this->bKeyboardFocus.value())) return;
 
@@ -4057,6 +4138,7 @@ WinPanelInterface::WinPanelInterface(QObject* parent)
 	QObject::connect(this->panel, &WinPanelWindow::keyboardFocusChanged, this, &WinPanelInterface::focusableChanged);
 	QObject::connect(this->panel, &WinPanelWindow::excludeFromCaptureChanged, this, &WinPanelInterface::excludeFromCaptureChanged);
 	QObject::connect(this->panel, &WinPanelWindow::nativeInputMaskChanged, this, &WinPanelInterface::nativeInputMaskChanged);
+	QObject::connect(this->panel, &WinPanelWindow::lockSurfaceChanged, this, &WinPanelInterface::lockSurfaceChanged);
 	// clang-format on
 }
 
@@ -4082,6 +4164,7 @@ proxyPair(bool, focusable, setFocusable);
 proxyPair(bool, aboveWindows, setAboveWindows);
 proxyPair(bool, excludeFromCapture, setExcludeFromCapture);
 proxyPair(bool, nativeInputMask, setNativeInputMask);
+proxyPair(bool, lockSurface, setLockSurface);
 
 #undef proxyPair
 // NOLINTEND

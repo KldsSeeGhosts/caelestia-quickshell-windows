@@ -710,12 +710,14 @@ bool HotkeyManager::applyPolicyBinds(
 		bind.surface = object.value("surface").toString();
 		bind.description = object.value("description").toString();
 		bind.onRelease = object.value("onRelease").toBool();
+		bind.preferRegister = object.value("register").toBool();
 		bind.action = Bind::Action::Global;
 		bind.policy = true;
 		parseGlobalName(object, bind);
 
 		if (object.value("action").toString() != "global"
 		    || (object.contains("onRelease") && !object.value("onRelease").isBool())
+		    || (object.contains("register") && !object.value("register").isBool())
 		    || bind.appid.isEmpty()
 		    || bind.name.isEmpty() || !parseKeys(bind.keys, bind.combo, error)
 		    || !policyBindable(bind.combo)
@@ -751,8 +753,8 @@ bool HotkeyManager::applyPolicyBinds(
 	    && std::equal(existing, this->binds.cend(), policy.cbegin(), policy.cend(), [](const Bind& a, const Bind& b) {
 		       return a.keys == b.keys && a.combo == b.combo && a.action == b.action
 	           && a.argument == b.argument && a.appid == b.appid
-		           && a.name == b.name && a.onRelease == b.onRelease && a.surface == b.surface
-		           && a.description == b.description;
+		           && a.name == b.name && a.onRelease == b.onRelease && a.preferRegister == b.preferRegister
+		           && a.surface == b.surface && a.description == b.description;
 	       }))
 	{
 		return true;
@@ -1341,7 +1343,7 @@ void HotkeyManager::registerTriggers(bool drainHook) {
 			                   << "because the desktop supervisor consumes this chord, using the keyboard hook";
 		}
 
-		if (!this->binds.at(trigger.binds.first()).policy && shouldRegisterHotkey(
+		if ((!this->binds.at(trigger.binds.first()).policy || trigger.preferRegister) && shouldRegisterHotkey(
 		        trigger.kind,
 		        trigger.combo.mods,
 		        trigger.combo.vk,

@@ -92,6 +92,7 @@ class WinPanelWindow: public ProxyWindowBase {
 	QSDOC_HIDE Q_PROPERTY(bool focusable READ focusable WRITE setFocusable NOTIFY keyboardFocusChanged);
 	QSDOC_HIDE Q_PROPERTY(bool excludeFromCapture READ excludeFromCapture WRITE setExcludeFromCapture NOTIFY excludeFromCaptureChanged);
 	QSDOC_HIDE Q_PROPERTY(bool nativeInputMask READ nativeInputMask WRITE setNativeInputMask NOTIFY nativeInputMaskChanged);
+	QSDOC_HIDE Q_PROPERTY(bool lockSurface READ lockSurface WRITE setLockSurface NOTIFY lockSurfaceChanged);
 	// clang-format on
 	QML_ELEMENT;
 
@@ -145,6 +146,9 @@ public:
 
 	[[nodiscard]] bool nativeInputMask() const { return this->bNativeInputMask; }
 	void setNativeInputMask(bool enabled) { this->bNativeInputMask = enabled; }
+
+	[[nodiscard]] bool lockSurface() const { return this->bLockSurface; }
+	void setLockSurface(bool enabled) { this->bLockSurface = enabled; }
 
 	[[nodiscard]] PanelLayer layer() const { return this->bLayer; }
 	void setLayer(PanelLayer layer) { this->bLayer = layer; }
@@ -224,6 +228,7 @@ signals:
 	void keyboardFocusChanged();
 	void excludeFromCaptureChanged();
 	void nativeInputMaskChanged();
+	void lockSurfaceChanged();
 	QSDOC_HIDE void anchorsChanged();
 	QSDOC_HIDE void exclusiveZoneChanged();
 	QSDOC_HIDE void exclusionModeChanged();
@@ -275,6 +280,7 @@ private:
 	void applyCaptureExclusion();
 	void applyCaptureExclusionCb() { this->applyCaptureExclusion(); }
 	void routeInputMaskCb() { this->routeInputMask(); }
+	void updateLockSurfaceCb();
 	void updateDimensions(const MonitorRects& nativeRects);
 	void onDisplayChange();
 	void scheduleUpdateDimensionsCb() { this->scheduleUpdateDimensions(); }
@@ -480,6 +486,7 @@ private:
 	Q_OBJECT_BINDABLE_PROPERTY(WinPanelWindow, PanelKeyboardFocus, bKeyboardFocus, &WinPanelWindow::keyboardFocusChanged);
 	Q_OBJECT_BINDABLE_PROPERTY(WinPanelWindow, bool, bExcludeFromCapture, &WinPanelWindow::excludeFromCaptureChanged);
 	Q_OBJECT_BINDABLE_PROPERTY(WinPanelWindow, bool, bNativeInputMask, &WinPanelWindow::nativeInputMaskChanged);
+	Q_OBJECT_BINDABLE_PROPERTY(WinPanelWindow, bool, bLockSurface, &WinPanelWindow::lockSurfaceChanged);
 	Q_OBJECT_BINDABLE_PROPERTY(WinPanelWindow, Anchors, bAnchors, &WinPanelWindow::anchorsChanged);
 	Q_OBJECT_BINDABLE_PROPERTY(WinPanelWindow, Margins, bMargins, &WinPanelWindow::marginsChanged);
 	Q_OBJECT_BINDABLE_PROPERTY(WinPanelWindow, qint32, bExclusiveZone, &WinPanelWindow::exclusiveZoneChanged);
@@ -492,6 +499,7 @@ private:
 	QS_BINDING_SUBSCRIBE_METHOD(WinPanelWindow, bKeyboardFocus, updateFocusCb, onValueChanged);
 	QS_BINDING_SUBSCRIBE_METHOD(WinPanelWindow, bExcludeFromCapture, applyCaptureExclusionCb, onValueChanged);
 	QS_BINDING_SUBSCRIBE_METHOD(WinPanelWindow, bNativeInputMask, routeInputMaskCb, onValueChanged);
+	QS_BINDING_SUBSCRIBE_METHOD(WinPanelWindow, bLockSurface, updateLockSurfaceCb, onValueChanged);
 	QS_BINDING_SUBSCRIBE_METHOD(WinPanelWindow, bAnchors, scheduleUpdateDimensionsCb, onValueChanged);
 	QS_BINDING_SUBSCRIBE_METHOD(WinPanelWindow, bMargins, scheduleUpdateDimensionsCb, onValueChanged);
 	QS_BINDING_SUBSCRIBE_METHOD(WinPanelWindow, bExclusionMode, scheduleUpdateDimensionsCb, onValueChanged);
@@ -523,6 +531,12 @@ class WinPanelInterface: public PanelWindowInterface {
 	/// inside its mask. An empty mask still passes all input without clipping.
 	Q_PROPERTY(bool nativeInputMask READ nativeInputMask WRITE setNativeInputMask NOTIFY nativeInputMaskChanged);
 
+	/// Treat this panel as the opt-in in-session lock surface while true.
+	/// Overlay ordering is reasserted continuously and the focusable lock
+	/// surface takes the foreground back on the default input desktop. Secure
+	/// Windows screens are not fought. Defaults to false.
+	Q_PROPERTY(bool lockSurface READ lockSurface WRITE setLockSurface NOTIFY lockSurfaceChanged);
+
 public:
 	explicit WinPanelInterface(QObject* parent = nullptr);
 
@@ -553,11 +567,14 @@ public:
 	void setExcludeFromCapture(bool exclude);
 	[[nodiscard]] bool nativeInputMask() const;
 	void setNativeInputMask(bool enabled);
+	[[nodiscard]] bool lockSurface() const;
+	void setLockSurface(bool enabled);
 	// NOLINTEND
 
 signals:
 	void excludeFromCaptureChanged();
 	void nativeInputMaskChanged();
+	void lockSurfaceChanged();
 
 private:
 	WinPanelWindow* panel;
