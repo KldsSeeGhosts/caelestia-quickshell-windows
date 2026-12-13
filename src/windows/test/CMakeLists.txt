@@ -798,6 +798,26 @@ qs_windows_test(EXECUTABLE mpris_app_identity WIN32_DEFS
 	LIBRARIES Qt6::Core Qt6::Gui Qt6::Qml Qt6::Test shell32 ole32 windowsapp runtimeobject
 )
 
+# A windowless child records the exact launch after the fixture rewrites a
+# shortcut in its private test directory. The existing shell helper runs as-is.
+add_executable(desktopentry_receipt WIN32 desktopentry_receipt.cpp)
+target_link_libraries(desktopentry_receipt PRIVATE shell32)
+qs_windows_test(EXECUTABLE desktopentry_launch WIN32_DEFS
+	SOURCES
+		${QS_WINDOWS_SRC}/desktopentry_backend.cpp
+		${QS_WINDOWS_SRC}/process_launch.cpp
+		${QS_WINDOWS_SRC}/launch_request.cpp
+		${QS_WINDOWS_SRC}/system/app_actions.cpp
+		${QS_WINDOWS_SRC}/../core/backgroundpool.cpp
+		${QS_WINDOWS_SRC}/../core/desktopentry.cpp
+		${QS_WINDOWS_SRC}/../core/desktopentrymonitor.cpp
+		${QS_WINDOWS_SRC}/../core/model.cpp
+		${QS_WINDOWS_SRC}/../core/redact.cpp
+	WINDOWS_INCLUDE
+	LIBRARIES Qt6::Core Qt6::Gui Qt6::Quick Qt6::Qml Qt6::Test shell32 ole32 oleaut32 uuid advapi32
+)
+add_dependencies(desktopentry_launch_test desktopentry_receipt)
+
 qs_windows_test(PORTABLE transition_trace WIN32_DEFS
 	SOURCES ${QS_WINDOWS_SRC}/transition_trace.cpp
 	LIBRARIES Qt6::Core Qt6::Test
@@ -1428,6 +1448,7 @@ set(QS_TESTS_PORTABLE
 set(QS_TESTS_NATIVE
 	appbar_call appbar_exclusion tray_hook tray_host tray_notify keyboard_layout native_lifetime
 	notification_mirror_consent desktop_underlay capture_native daemon_handshake elevated_helper_pipe input_region
+	desktopentry_launch
 )
 # Additional hosted selection, not a replacement runtime tier. These fixtures
 # supply their own windows/services and need neither Explorer nor D3D hardware.

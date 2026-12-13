@@ -1783,14 +1783,15 @@ QVariantMap AppActions::launchShellAction(const QVariantMap& spec, QObject* pare
 		});
 		watcher->setFuture(promise->future());
 
+		const auto route = WindowsDesktopEntryBackend::launchRoute(aumid);
 		const auto key = !aumid.isEmpty()
-		    ? launchRequestKey(QStringLiteral("appsfolder"), aumid, arguments, directory)
+		    ? route.requestKey(arguments, directory)
 		    : launchRequestKey(QStringLiteral("shell-open"), target, arguments, directory);
 		const auto admission = submitLaunchRequest(
 		    key,
-		    [target, aumid, arguments, directory, invokeIdList](const LaunchDeadline& deadline) {
-			    return !aumid.isEmpty()
-			        ? WindowsDesktopEntryBackend::launchSyncWithin(aumid, directory, arguments, deadline)
+		    [target, route, arguments, directory, invokeIdList](const LaunchDeadline& deadline) {
+			    return !route.token.isEmpty()
+			        ? WindowsDesktopEntryBackend::launchSyncWithin(route, directory, arguments, deadline)
 			        : process::shellExecuteTargetWithin(
 			              target, arguments, directory, QStringLiteral("open"), nullptr, invokeIdList, true, deadline
 			          );

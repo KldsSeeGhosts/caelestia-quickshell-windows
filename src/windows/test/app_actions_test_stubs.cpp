@@ -176,8 +176,12 @@ LaunchAdmission submitLaunchRequest(
 	};
 }
 
+DesktopEntryLaunchRoute WindowsDesktopEntryBackend::launchRoute(const QString& token) {
+	return {.token = token};
+}
+
 process::LaunchResult WindowsDesktopEntryBackend::launchSyncWithin(
-    const QString&,
+    const DesktopEntryLaunchRoute&,
     const QString&,
     const QString&,
     const LaunchDeadline&
