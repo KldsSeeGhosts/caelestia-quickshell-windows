@@ -36,12 +36,17 @@ enum class ActivationSource : quint8 {
 	// IPC or any request without a shell input event. Clean path only; a
 	// refusal is reported.
 	Ipc,
+	// The opt-in in-session lock surface. Reasserting it is part of the
+	// lock contract rather than ordinary window activation; secure-desktop
+	// input is filtered by the caller before this source is used.
+	Lock,
 };
 
-// Only a swallowed hook key may use the accepted escalation. Everything else
-// relies on the documented permission or reports the refusal.
+// Only a swallowed hook key or the explicit lock-surface contract may use
+// the accepted escalation. Everything else relies on the documented
+// permission or reports the refusal.
 [[nodiscard]] constexpr bool mayForceForeground(ActivationSource source) {
-	return source == ActivationSource::Hook;
+	return source == ActivationSource::Hook || source == ActivationSource::Lock;
 }
 
 // https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setforegroundwindow
