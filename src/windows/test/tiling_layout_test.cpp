@@ -70,6 +70,70 @@ class TestTilingLayout: public QObject {
 	Q_OBJECT;
 
 private slots:
+	void nestedMinimumsRecoverRatios() {
+		DwindleLayout tree;
+		tree.insert(A, 0, nullptr);
+		tree.insert(B, A, nullptr, Edge::Right);
+		tree.insert(C, B, nullptr, Edge::Bottom);
+		QVERIFY(tree.splitRatio(A, 1.2, true));
+		QVERIFY(tree.splitRatio(B, 0.8, true));
+		tree.compute(AREA);
+		const auto original = tree.box(B);
+		QCOMPARE(original, QRect(600, 0, 400, 320));
+		tree.setMinimums({{A, {310, 0}}, {B, {610, 470}}, {C, {0, 250}}}, 5, 15);
+		tree.compute(AREA);
+		QCOMPARE(tree.box(B), QRect(370, 0, 630, 490));
+		QCOMPARE(tree.box(C), QRect(370, 490, 630, 310));
+		tree.setMinimums({{A, {600, 0}}, {B, {610, 0}}}, 5, 15);
+		tree.compute(AREA);
+		QCOMPARE(tree.box(B), original);
+		tree.setMinimums({}, 5, 15);
+		tree.compute(AREA);
+		QCOMPARE(tree.box(B), original);
+	}
+
+	void masterAndScrollingMinimums() {
+		MasterLayout master;
+		for (auto id: {A, B, C}) master.insert(id, 0, nullptr);
+		master.setMinimums({{B, {570, 490}}, {C, {0, 280}}}, 5, 10);
+		master.compute(AREA);
+		QCOMPARE(master.box(A).width(), 415);
+		QCOMPARE(master.box(B).height(), 505);
+		QCOMPARE(master.box(C).height(), 295);
+		ScrollingLayout scroll;
+		setup(scroll);
+		fill(scroll, {A, B, C});
+		QVERIFY(scroll.moveInto(B, Edge::Left));
+		scroll.setGaps(5, 10);
+		scroll.setMinimums({{B, {620, 480}}, {A, {0, 290}}}, 5, 0);
+		scroll.compute(AREA);
+		QCOMPARE(scroll.visibleBox(A).width(), 630);
+		QCOMPARE(scroll.visibleBox(B).height(), 490);
+		QCOMPARE(scroll.visibleBox(A).height(), 300);
+		QVERIFY(!touches(scroll.visibleBox(A), scroll.visibleBox(C)));
+		QCOMPARE(scroll.columnWidth(0), 0.5);
+	}
+
+	void masterCenterAndWeightedRecovery() {
+		MasterLayout master;
+		for (auto id: {A, B, C, D}) master.insert(id, 0, nullptr);
+		Options options;
+		options.orientation = qs::windows::tiling::Orientation::Center;
+		master.configure(options);
+		master.compute(AREA);
+		QVERIFY(master.moveEdge(B, Edge::Bottom, 300));
+		master.compute(AREA);
+		const auto original = master.box(B);
+		QCOMPARE(original.height(), 300);
+		master.setMinimums({{B, {300, 505}}, {C, {260, 0}}, {D, {0, 270}}}, 0, 0);
+		master.compute(AREA);
+		QCOMPARE(master.box(A), QRect(260, 0, 440, 800));
+		QCOMPARE(master.box(B), QRect(700, 0, 300, 505));
+		master.setMinimums({}, 0, 0);
+		master.compute(AREA);
+		QCOMPARE(master.box(B), original);
+	}
+
 	void restorePlanning_data();
 	void restorePlanning();
 	void snapshotHintsFailClosed();

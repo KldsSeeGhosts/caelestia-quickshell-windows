@@ -105,6 +105,15 @@ public:
 	virtual void setHidden(Id id, bool hidden) = 0;
 	[[nodiscard]] virtual bool isHidden(Id id) const = 0;
 
+	// Physical visible-frame sizes. Zero means unknown on that axis.
+	void setMinimums(const QHash<Id, QSize>& sizes, int inner, int outer,
+	                 const QHash<Id, QSize>& padding = {}) {
+		this->minimums = sizes;
+		this->roundingPadding = padding;
+		this->innerGap = inner;
+		this->outerGap = outer;
+	}
+	[[nodiscard]] QSize padding(Id id) const { return roundingPadding.value(id, QSize(0, 0)); }
 	virtual void compute(const QRect& area) = 0;
 	[[nodiscard]] virtual QRect area() const = 0;
 	[[nodiscard]] virtual QRect box(Id id) const = 0;
@@ -119,6 +128,10 @@ public:
 
 protected:
 	LayoutEngine(const LayoutEngine&) = default;
+	QHash<Id, QSize> minimums;
+	QHash<Id, QSize> roundingPadding;
+	int innerGap = 0;
+	int outerGap = 0;
 };
 
 class DwindleLayout: public LayoutEngine {
@@ -169,6 +182,7 @@ private:
 		bool splitPinned = false;
 		double ratio = 0.5;
 		QRect box;
+		QSize minimum;
 
 		[[nodiscard]] bool isLeaf() const { return this->first == nullptr; }
 	};
@@ -181,7 +195,8 @@ private:
 	[[nodiscard]] Node* lastLeaf() const;
 	[[nodiscard]] Node* dividerAncestor(Node* leaf, Edge edge) const;
 	static void setDivider(Node* node, int position);
-	void computeNode(Node* node, const QRect& box) const;
+	QSize measure(Node* node) const;
+	void computeNode(Node* node, const QRect& box, bool constrain = false) const;
 	[[nodiscard]] bool hasVisible(const Node* node) const;
 	static void collect(const Node* node, QList<Id>& out);
 

@@ -31,7 +31,8 @@ public:
 	QRect geometry() const override { return this->rect; }
 	int depth() const override { return 32; }
 	QImage::Format format() const override { return QImage::Format_RGB32; }
-	QString name() const override { return QStringLiteral("fixture-secondary"); }
+	QString name() const override { return screenName; }
+	QString screenName = QStringLiteral("fixture-secondary");
 	qreal devicePixelRatio() const override { return 1.0; }
 	QDpi logicalDpi() const override { return {96, 96}; }
 
@@ -108,6 +109,40 @@ class TilingManagerTest: public QObject {
 	}
 
 private slots:
+	void directionalMoveStopsAtAdjacentMonitor_data() {
+		QTest::addColumn<bool>("excluded");
+		QTest::newRow("empty") << false;
+		QTest::newRow("excluded") << true;
+	}
+
+	void directionalMoveStopsAtAdjacentMonitor() {
+		QFETCH(bool, excluded);
+		auto* middle = addLeftMonitor();
+		const auto cleanupMiddle = qScopeGuard([&] { removeMonitor(middle); });
+		auto* outer = new FakeScreen(QRect(-3840, 0, 1920, 1080));
+		outer->screenName = QStringLiteral("fixture-far");
+		QWindowSystemInterface::handleScreenAdded(outer);
+		QWindowSystemInterface::flushWindowSystemEvents();
+		const auto cleanupFar = qScopeGuard([&] { removeMonitor(outer); });
+		fakeDesktop.monitors.append({outer->geometry(), outer->geometry(), true});
+		fakeDesktop.screens.append(outer->screen());
+
+		if (excluded) manager->setExcluded({QStringLiteral("screen:fixture-secondary")});
+		auto* source = add(1);
+		auto* distant = add(2);
+		fakeWindow(distant->hwnd()).monitor = 2;
+		enable();
+		QVERIFY(manager->isTiled(source));
+		QVERIFY(manager->isTiled(distant));
+		QCOMPARE(manager->managed.at(distant).layout->screen.data(), outer->screen());
+		fakeDesktop.active = source->hwnd();
+		QVERIFY(manager->moveDirection(TilingManager::Edge::Left));
+		QCOMPARE(manager->managed.at(source).layout->screen.data(),
+		         excluded ? QGuiApplication::primaryScreen() : middle->screen());
+		QCOMPARE(manager->managed.at(distant).layout->screen.data(), outer->screen());
+		QCOMPARE(fakeDesktop.active, source->hwnd());
+	}
+
 	void snapshotCanonicalizesPendingScrollingWithoutPlacement() {
 		manager->setLayout(QStringLiteral("scrolling"));
 		auto* a = add(1);
@@ -3731,11 +3766,125 @@ private slots:
 		auto& m = manager->managed.at(b);
 		QVERIFY(manager->isTiled(b));
 		QVERIFY(!m.autoFloat);
-		QCOMPARE(m.disposition, tiling::PlacementDisposition::SizeConstraint);
+		QCOMPARE(m.disposition, tiling::PlacementDisposition::Landed);
+		QCOMPARE(m.minimumFrame, QSize(1000, 0));
 		QCOMPARE(manager->telemetry()->failedCount(), 1);
-		QCOMPARE(manager->managed.at(a).target, aTile);
-		QCOMPARE(fakeWindow(a->hwnd()).frame, aTile);
+		QCOMPARE(manager->managed.at(a).target, aTile.adjusted(0, 0, -55, 0));
+		QCOMPARE(fakeWindow(a->hwnd()).frame, manager->managed.at(a).target);
+		QVERIFY(!fakeWindow(a->hwnd()).frame.intersects(fakeWindow(b->hwnd()).frame));
 		QVERIFY(fakeDesktop.monitors.first().work.contains(fakeWindow(b->hwnd()).frame));
+	}
+
+	void negativeMonitorReflow_data() {
+		QTest::addColumn<QString>("kind");
+		for (auto kind: {"dwindle", "master", "scrolling"}) QTest::newRow(kind) << QString(kind);
+	}
+
+	void negativeMonitorReflow() {
+		QFETCH(QString, kind);
+		manager->setLayout(kind);
+		fakeDesktop.monitors[0].work = QRect(-3752, 21, 3207, 1818);
+		auto* a = add(1);
+		auto* b = add(2, "JagexLauncher");
+		auto& native = fakeWindow(b->hwnd());
+		native.className = "SSNSkinWindow";
+		fakeWindow(a->hwnd()).frame = QRect(-3742, 31, 1586, 1797);
+		native.frame = QRect(-2496, 31, 1941, 1798);
+		QCOMPARE(native.frame.intersected(fakeWindow(a->hwnd()).frame).width(), 340);
+		// Reproduce the observed width as a fixture response, not an app rule.
+		native.minimumSize = QSize(native.frame.width(), 0);
+		native.frameInsets = QMargins(8, 1, 8, 8);
+		enable();
+		drive({a, b}, 30);
+		const auto& m = manager->managed.at(b);
+		QCOMPARE(m.minimumFrame, QSize(1941, 0));
+		QCOMPARE(m.disposition, tiling::PlacementDisposition::Landed);
+		QCOMPARE(native.frame, m.target);
+		QVERIFY(native.frame.left() < 0);
+		QVERIFY(fakeDesktop.monitors[0].work.contains(native.frame));
+		QVERIFY(fakeDesktop.monitors[0].work.contains(fakeWindow(a->hwnd()).frame));
+		QVERIFY(!fakeWindow(a->hwnd()).frame.intersects(native.frame));
+		const auto moves = native.moves + fakeWindow(a->hwnd()).moves;
+		manager->markAll();
+		drive({a, b}, 30);
+		QCOMPARE(native.moves + fakeWindow(a->hwnd()).moves, moves);
+	}
+
+	void minimumContextExpires() {
+		auto* a = add(1);
+		auto* b = add(2);
+		auto& native = fakeWindow(b->hwnd());
+		native.minimumSize = QSize(1100, 0);
+		enable();
+		drive({a, b});
+		auto& m = manager->managed.at(b);
+		QCOMPARE(m.minimumFrame, QSize(1100, 0));
+		native.minimumSize = {};
+		native.dpiScale = 1.5;
+		manager->markAll();
+		drive({a, b});
+		QVERIFY(m.minimumFrame.isNull());
+		QCOMPARE(native.frame.width(), 945);
+	}
+
+	void protectedResponseDoesNotTeachMinimum_data() {
+		QTest::addColumn<QString>("reason");
+		for (auto reason: {"hung", "hidden", "maximized", "dragging", "parked", "stale", "style"})
+			QTest::newRow(reason) << QString(reason);
+	}
+
+	void protectedResponseDoesNotTeachMinimum() {
+		QFETCH(QString, reason);
+		add(1);
+		auto* b = add(2);
+		auto& native = fakeWindow(b->hwnd());
+		native.minimumSize = QSize(1100, 0);
+		enable();
+		auto& m = manager->managed.at(b);
+		QCOMPARE(m.disposition, tiling::PlacementDisposition::Accepted);
+		if (reason == "hung") native.hung = true;
+		if (reason == "hidden") native.visible = false;
+		if (reason == "maximized") native.maximized = true;
+		if (reason == "dragging") manager->dragging = b;
+		if (reason == "parked") m.offscreen = true;
+		if (reason == "stale") manager->supersedePlacement(m);
+		if (reason == "style") native.style ^= WS_THICKFRAME;
+		fakeDesktop.now += 2000;
+		manager->onDeadline();
+		manager->verify();
+		drive({b}, 20);
+		QVERIFY(m.minimumFrame.isNull());
+		manager->dragging = nullptr;
+		m.offscreen = false;
+	}
+
+	void bitmapMinimumWithInsets_data() {
+		QTest::addColumn<int>("gap");
+		QTest::newRow("normal") << 5;
+		QTest::newRow("no-gaps") << 0;
+	}
+
+	void bitmapMinimumWithInsets() {
+		QFETCH(int, gap);
+		manager->setGapsIn(gap);
+		manager->setGapsOut(gap);
+		auto* a = add(1);
+		auto* b = add(2);
+		auto& native = fakeWindow(b->hwnd());
+		native.dpiAwareness = DPI_AWARENESS_SYSTEM_AWARE;
+		native.dpiScale = 2.5;
+		native.frameInsets = QMargins(9, 2, 9, 7);
+		native.minimumSize = QSize(1101, 0);
+		enable();
+		drive({a, b}, 30);
+		const auto& m = manager->managed.at(b);
+		QCOMPARE(m.minimumFrame, QSize(1101, 0));
+		QCOMPARE(m.target.width(), 1101);
+		QCOMPARE(m.disposition, tiling::PlacementDisposition::Landed);
+		QVERIFY(!native.frame.intersects(fakeWindow(a->hwnd()).frame));
+		const auto moves = native.moves;
+		drive({a, b}, 30);
+		QCOMPARE(native.moves, moves);
 	}
 
 	void minSizeWindowLandsWhenSlotGrows() {
@@ -3798,6 +3947,7 @@ private slots:
 	void movedOverflowWindowFloatsOffTarget() {
 		auto* a = add(1);
 		auto* b = add(2);
+		fakeWindow(b->hwnd()).minimumSize = QSize(1100, 0);
 		auto& native = fakeWindow(a->hwnd());
 		native.minimumSize = QSize(1100, 400);
 		enable();
@@ -3830,6 +3980,7 @@ private slots:
 		auto* a = add(1);
 		auto* b = add(2);
 		auto* window = rightSlot ? b : a;
+		fakeWindow((rightSlot ? a : b)->hwnd()).minimumSize = QSize(1100, 0);
 		auto& native = fakeWindow(window->hwnd());
 		native.minimumSize = QSize(1100, 400);
 		enable();
@@ -3904,6 +4055,7 @@ private slots:
 		fakeDesktop.monitors[0].work = QRect(0, 0, 1919, 1080);
 		auto* a = add(1);
 		auto* b = add(2);
+		fakeWindow(a->hwnd()).minimumSize = QSize(1100, 0);
 		auto& native = fakeWindow(b->hwnd());
 		native.dpiAwareness = DPI_AWARENESS_SYSTEM_AWARE;
 		native.dpiScale = 2.5;
@@ -3913,6 +4065,9 @@ private slots:
 		QVERIFY(manager->isTiled(b));
 		QCOMPARE(manager->managed.at(b).disposition, tiling::PlacementDisposition::SizeConstraint);
 		QVERIFY(fakeDesktop.monitors[0].work.contains(native.frame));
+		const auto moves = native.moves + fakeWindow(a->hwnd()).moves;
+		drive({a, b}, 40);
+		QCOMPARE(native.moves + fakeWindow(a->hwnd()).moves, moves);
 	}
 
 	// A busy app whose pre-tiling frame is larger than its slot has not
