@@ -470,6 +470,7 @@ struct HookRecovery {
 	uint64_t retryDelay = HOOK_WATCHDOG_INTERVAL_MS;
 	ForegroundOwner rawOwner = ForegroundOwner::External;
 	bool sessionPending = false;
+	bool ownRearmAttempted = false;
 
 	void clearUnmatched() {
 		this->unmatchedSince = 0;
@@ -496,6 +497,7 @@ struct HookRecovery {
 		}
 		const bool keyboard = device == RecoveryDevice::Keyboard;
 		const bool ownWindow = owner == ForegroundOwner::OwnWindow;
+		if (!ownWindow) this->ownRearmAttempted = false;
 		if (!safe || (keyboard && this->rawOwner != owner)) {
 			// Input in a protected window or the previous foreground category
 			// cannot establish that the keyboard hook is missing here.
@@ -504,13 +506,14 @@ struct HookRecovery {
 		}
 		if (!safe) return false;
 		if (hook.active) {
+			this->nextAttempt = 0;
+			this->retryDelay = HOOK_WATCHDOG_INTERVAL_MS;
 			if (!this->sessionPending) {
 				const auto callbackTick = hook.callbackTick.load();
 				const auto missed = hookMissedInput(this->rawTick, callbackTick, hook.installTick.load());
 				if (!missed) {
-					this->nextAttempt = 0;
-					this->retryDelay = HOOK_WATCHDOG_INTERVAL_MS;
 					this->clearUnmatched();
+					this->ownRearmAttempted = false;
 					return false;
 				}
 				// A stalled GUI can deliver old raw input long after the hook saw
@@ -525,6 +528,12 @@ struct HookRecovery {
 				}
 				if (now - this->unmatchedSince < HOOK_UNMATCHED_GRACE_MS) return false;
 				if (keyboard) noteWinInputGap(this->rawTick);
+				if (keyboard && ownWindow) {
+					// One re-arm puts this hook ahead of a newer filter without
+					// entering a reinstall loop while focus stays in a shell window.
+					if (this->ownRearmAttempted) return false;
+					this->ownRearmAttempted = true;
+				}
 			}
 		}
 		if (now < this->nextAttempt) return false;
