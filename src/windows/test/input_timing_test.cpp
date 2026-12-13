@@ -560,9 +560,14 @@ private slots:
 
 		QVERIFY(recovery.ownRearmAttempted);
 
+		// A quiet watchdog poll is not proof that the bypass is gone, so it
+		// must not restore the one-shot budget.
+		QVERIFY(!poll(8'000, own));
+		QVERIFY(recovery.ownRearmAttempted);
+
 		// A successful reinstall gets one chance to restore delivery. If input
 		// still bypasses it, do not enter a reinstall loop while focus stays here.
-		for (uint64_t now = 8'000; now <= 20'000; now += HOOK_WATCHDOG_INTERVAL_MS) {
+		for (uint64_t now = 10'000; now <= 20'000; now += HOOK_WATCHDOG_INTERVAL_MS) {
 			recovery.noteRawInput(now - 1, own);
 			QVERIFY(!poll(now, own));
 		}

@@ -512,8 +512,11 @@ struct HookRecovery {
 				const auto callbackTick = hook.callbackTick.load();
 				const auto missed = hookMissedInput(this->rawTick, callbackTick, hook.installTick.load());
 				if (!missed) {
+					// No input is neutral evidence. Only a callback that covers the
+					// raw input proves the bypass is gone and restores the budget.
+					if (this->rawTick != 0 && callbackTick >= this->rawTick)
+						this->ownRearmAttempted = false;
 					this->clearUnmatched();
-					this->ownRearmAttempted = false;
 					return false;
 				}
 				// A stalled GUI can deliver old raw input long after the hook saw
