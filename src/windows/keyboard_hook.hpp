@@ -325,12 +325,16 @@ namespace hookwatch {
 
 namespace detail {
 
-// Only the timestamps are written by the hook threads. Demand and readiness
-// belong to the GUI thread. Keep this inline for fixtures that stub out the
+// Atomics carry cross-thread hook evidence. Demand and readiness belong
+// to the GUI thread. Keep this inline for fixtures that stub out the
 // keyboard hook but still compile input_mask.cpp.
 struct HookState {
 	std::atomic<uint64_t> callbackTick = 0;
 	std::atomic<uint64_t> installTick = 0;
+	// Counts real input callbacks. Installation seeds the timestamp above so
+	// pre-install input is not treated as a bypass, but it is not input evidence.
+	std::atomic<uint64_t> callbackSerial = 0;
+	std::atomic<uint64_t> installCallbackSerial = 0;
 	bool needed = false;
 	bool active = false;
 };
@@ -343,12 +347,20 @@ inline void (*stateChanged)() = nullptr; // NOLINT
 
 inline void noteInput(detail::HookState& hook) {
 	hook.callbackTick.store(GetTickCount64(), std::memory_order_relaxed);
+	hook.callbackSerial.fetch_add(1, std::memory_order_relaxed);
 }
 
 inline void noteInstalled(detail::HookState& hook) {
 	const auto now = GetTickCount64();
 	hook.installTick.store(now, std::memory_order_relaxed);
 	hook.callbackTick.store(now, std::memory_order_relaxed);
+	hook.installCallbackSerial.store(
+	    hook.callbackSerial.load(std::memory_order_relaxed), std::memory_order_relaxed);
+}
+
+inline bool sawInputSinceInstall(const detail::HookState& hook) {
+	return hook.callbackSerial.load(std::memory_order_relaxed)
+	    != hook.installCallbackSerial.load(std::memory_order_relaxed);
 }
 
 inline void setNeeded(detail::HookState& hook, bool needed) {
