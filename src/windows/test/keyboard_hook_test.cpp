@@ -853,6 +853,25 @@ private slots:
 		QCOMPARE(attempts, 1);
 	}
 
+	void unmatchedOwnWindowKeyboardInputRearmsAfterGrace() {
+		hookwatch::detail::HookState hook;
+		hook.active = hook.needed = true;
+		hook.installTick.store(100);
+		hook.callbackTick.store(100);
+		auto recovery = HookRecovery {.rawTick = 2000};
+		auto attempts = 0;
+		auto attempt = [&] {
+			attempts++;
+			return 4000;
+		};
+		const auto owner = ForegroundOwner::OwnWindow;
+		QVERIFY(!recovery.poll(hook, 2000, true, owner, RecoveryDevice::Keyboard, attempt));
+		QCOMPARE(recovery.unmatchedSince, uint64_t(2000));
+		QVERIFY(!recovery.poll(hook, 3999, true, owner, RecoveryDevice::Keyboard, attempt));
+		QVERIFY(recovery.poll(hook, 4000, true, owner, RecoveryDevice::Keyboard, attempt));
+		QCOMPARE(attempts, 1);
+	}
+
 	void unsafePollClearsTheUnmatchedGraceWindow() {
 		hookwatch::detail::HookState hook;
 		hook.active = hook.needed = true;
