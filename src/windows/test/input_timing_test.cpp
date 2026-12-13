@@ -533,7 +533,7 @@ private slots:
 		QCOMPARE(watchdogs[1].resultCode, int64_t(1));
 	}
 
-	void keyboardWatchdogDoesNotCycleWhileOwnWindowHasFocus() {
+	void keyboardWatchdogBacksOffOwnWindowBypass() {
 		resetAll(false);
 		hookwatch::detail::HookState hook {};
 		hook.needed = hook.active = true;
@@ -553,12 +553,26 @@ private slots:
 		gFake.foregroundPid = gFake.ownPid;
 		const auto own = foregroundOwner(identifyForeground(gFake.foreground));
 		QCOMPARE(own, ForegroundOwner::OwnWindow);
-		for (uint64_t now = 4'000; now <= 20'000; now += HOOK_WATCHDOG_INTERVAL_MS) {
+		recovery.noteRawInput(3'999, own);
+		QVERIFY(!poll(4'000, own));
+		QVERIFY(poll(6'000, own));
+		QCOMPARE(attempts, 1);
+
+		// Continued bypass evidence keeps backing off instead of reinstalling
+		// on every watchdog tick while focus stays here.
+		recovery.noteRawInput(7'999, own);
+		QVERIFY(!poll(8'000, own));
+		recovery.noteRawInput(9'999, own);
+		QVERIFY(poll(10'000, own));
+		recovery.noteRawInput(11'999, own);
+		QVERIFY(!poll(12'000, own));
+		recovery.noteRawInput(13'999, own);
+		QVERIFY(poll(14'000, own));
+		for (uint64_t now = 16'000; now <= 20'000; now += HOOK_WATCHDOG_INTERVAL_MS) {
 			recovery.noteRawInput(now - 1, own);
 			QVERIFY(!poll(now, own));
 		}
-		QVERIFY(recovery.ownBypassReported);
-		QCOMPARE(attempts, 0);
+		QCOMPARE(attempts, 3);
 
 		gFake.foregroundPid++;
 		const auto external = foregroundOwner(identifyForeground(gFake.foreground));
@@ -568,15 +582,15 @@ private slots:
 		recovery.noteRawInput(23'000, external);
 		QVERIFY(!poll(24'000, external));
 		QVERIFY(poll(26'000, external));
-		QCOMPARE(attempts, 1);
+		QCOMPARE(attempts, 4);
 
-		// Own-window suppression is limited to suspected eviction. Explicit
-		// session recovery and failed-install retries still work here.
+		// Backoff applies only to suspected eviction. Explicit session recovery
+		// and failed-install retries still work here.
 		recovery.sessionPending = true;
 		QVERIFY(poll(28'000, own));
 		hook.active = false;
 		QVERIFY(poll(32'000, own));
-		QCOMPARE(attempts, 3);
+		QCOMPARE(attempts, 6);
 	}
 
 	void winDecisionsAreExportedEvenWithoutStalls() {

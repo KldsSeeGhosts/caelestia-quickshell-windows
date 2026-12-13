@@ -504,12 +504,12 @@ struct HookRecovery {
 		}
 		if (!safe) return false;
 		if (hook.active) {
-			this->nextAttempt = 0;
-			this->retryDelay = HOOK_WATCHDOG_INTERVAL_MS;
 			if (!this->sessionPending) {
 				const auto callbackTick = hook.callbackTick.load();
 				const auto missed = hookMissedInput(this->rawTick, callbackTick, hook.installTick.load());
 				if (!missed) {
+					this->nextAttempt = 0;
+					this->retryDelay = HOOK_WATCHDOG_INTERVAL_MS;
 					this->clearUnmatched();
 					return false;
 				}
