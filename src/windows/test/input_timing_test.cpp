@@ -533,7 +533,7 @@ private slots:
 		QCOMPARE(watchdogs[1].resultCode, int64_t(1));
 	}
 
-	void keyboardWatchdogDoesNotCycleWhileOwnWindowHasFocus() {
+	void keyboardWatchdogRearmsOnlyOnceForOwnWindowBypass() {
 		resetAll(false);
 		hookwatch::detail::HookState hook {};
 		hook.needed = hook.active = true;
@@ -553,12 +553,25 @@ private slots:
 		gFake.foregroundPid = gFake.ownPid;
 		const auto own = foregroundOwner(identifyForeground(gFake.foreground));
 		QCOMPARE(own, ForegroundOwner::OwnWindow);
-		for (uint64_t now = 4'000; now <= 20'000; now += HOOK_WATCHDOG_INTERVAL_MS) {
+		recovery.noteRawInput(3'999, own);
+		QVERIFY(!poll(4'000, own));
+		QVERIFY(poll(6'000, own));
+		QCOMPARE(attempts, 1);
+
+		QVERIFY(recovery.ownRearmAttempted);
+
+		// A quiet watchdog poll is not proof that the bypass is gone, so it
+		// must not restore the one-shot budget.
+		QVERIFY(!poll(8'000, own));
+		QVERIFY(recovery.ownRearmAttempted);
+
+		// A successful reinstall gets one chance to restore delivery. If input
+		// still bypasses it, do not enter a reinstall loop while focus stays here.
+		for (uint64_t now = 10'000; now <= 20'000; now += HOOK_WATCHDOG_INTERVAL_MS) {
 			recovery.noteRawInput(now - 1, own);
 			QVERIFY(!poll(now, own));
 		}
-		QVERIFY(recovery.ownBypassReported);
-		QCOMPARE(attempts, 0);
+		QCOMPARE(attempts, 1);
 
 		gFake.foregroundPid++;
 		const auto external = foregroundOwner(identifyForeground(gFake.foreground));
@@ -568,15 +581,62 @@ private slots:
 		recovery.noteRawInput(23'000, external);
 		QVERIFY(!poll(24'000, external));
 		QVERIFY(poll(26'000, external));
-		QCOMPARE(attempts, 1);
+		QCOMPARE(attempts, 2);
 
-		// Own-window suppression is limited to suspected eviction. Explicit
+		// The one-shot limit applies only to suspected eviction. Explicit
 		// session recovery and failed-install retries still work here.
 		recovery.sessionPending = true;
 		QVERIFY(poll(28'000, own));
 		hook.active = false;
 		QVERIFY(poll(32'000, own));
-		QCOMPARE(attempts, 3);
+		QCOMPARE(attempts, 4);
+	}
+
+	void delayedRawInputAfterOwnWindowRearmKeepsTheBudgetSpent() {
+		resetAll(false);
+		hookwatch::detail::HookState hook {};
+		hook.needed = hook.active = true;
+		hook.installTick.store(6'000);
+		hook.callbackTick.store(6'000);
+
+		HookRecovery recovery;
+		recovery.ownRearmAttempted = true;
+		int attempts = 0;
+		const auto poll = [&](uint64_t now, ForegroundOwner owner) {
+			return recovery.poll(hook, now, true, owner, RecoveryDevice::Keyboard, [&] {
+				attempts++;
+				return now;
+			});
+		};
+
+		gFake.foreground = reinterpret_cast<HWND>(0x1000);
+		gFake.foregroundPid = gFake.ownPid;
+		const auto own = foregroundOwner(identifyForeground(gFake.foreground));
+		QCOMPARE(own, ForegroundOwner::OwnWindow);
+
+		// This input occurred just before the synchronous re-arm finished, but
+		// Raw Input delivered it afterward with its original timestamp. It is not
+		// evidence of a callback from the replacement hook.
+		recovery.noteRawInput(5'990, own);
+		QVERIFY(!poll(8'000, own));
+		QVERIFY(recovery.ownRearmAttempted);
+
+		// Because the budget stays spent, later bypass evidence in the same
+		// owned-foreground episode still cannot start a reinstall loop.
+		recovery.noteRawInput(9'500, own);
+		QVERIFY(!poll(9'500, own));
+		QVERIFY(!poll(11'499, own));
+		QVERIFY(!poll(11'500, own));
+		QCOMPARE(attempts, 0);
+
+		// A real callback after this installation is still proof that delivery
+		// recovered, so it restores the budget for a later episode.
+		hook.installCallbackSerial.store(1);
+		hook.callbackSerial.store(2);
+		recovery.ownRearmAttempted = true;
+		recovery.noteRawInput(5'990, own);
+		QVERIFY(!poll(12'000, own));
+		QVERIFY(!recovery.ownRearmAttempted);
 	}
 
 	void winDecisionsAreExportedEvenWithoutStalls() {

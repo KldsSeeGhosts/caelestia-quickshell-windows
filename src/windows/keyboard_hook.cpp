@@ -470,7 +470,7 @@ struct HookRecovery {
 	uint64_t retryDelay = HOOK_WATCHDOG_INTERVAL_MS;
 	ForegroundOwner rawOwner = ForegroundOwner::External;
 	bool sessionPending = false;
-	bool ownBypassReported = false;
+	bool ownRearmAttempted = false;
 
 	void clearUnmatched() {
 		this->unmatchedSince = 0;
@@ -497,7 +497,7 @@ struct HookRecovery {
 		}
 		const bool keyboard = device == RecoveryDevice::Keyboard;
 		const bool ownWindow = owner == ForegroundOwner::OwnWindow;
-		if (!ownWindow) this->ownBypassReported = false;
+		if (!ownWindow) this->ownRearmAttempted = false;
 		if (!safe || (keyboard && this->rawOwner != owner)) {
 			// Input in a protected window or the previous foreground category
 			// cannot establish that the keyboard hook is missing here.
@@ -512,8 +512,11 @@ struct HookRecovery {
 				const auto callbackTick = hook.callbackTick.load();
 				const auto missed = hookMissedInput(this->rawTick, callbackTick, hook.installTick.load());
 				if (!missed) {
+					// No input is neutral evidence. Only a real callback observed by
+					// this installation proves the bypass is gone and restores the budget.
+					if (hookwatch::sawInputSinceInstall(hook))
+						this->ownRearmAttempted = false;
 					this->clearUnmatched();
-					this->ownBypassReported = false;
 					return false;
 				}
 				// A stalled GUI can deliver old raw input long after the hook saw
@@ -529,15 +532,10 @@ struct HookRecovery {
 				if (now - this->unmatchedSince < HOOK_UNMATCHED_GRACE_MS) return false;
 				if (keyboard) noteWinInputGap(this->rawTick);
 				if (keyboard && ownWindow) {
-					// Another hook may bypass us only while our windows have focus.
-					// Keep the installed hook and let the panel handle its own Win
-					// messages. Fresh external evidence can still trigger recovery.
-					if (!std::exchange(this->ownBypassReported, true)) {
-						qCWarning(logKeyboardHook)
-						    << "Keyboard input bypassed the low-level hook with own-window foreground;"
-						       " deferring re-arm until external input";
-					}
-					return false;
+					// One re-arm puts this hook ahead of a newer filter without
+					// entering a reinstall loop while focus stays in a shell window.
+					if (this->ownRearmAttempted) return false;
+					this->ownRearmAttempted = true;
 				}
 			}
 		}
