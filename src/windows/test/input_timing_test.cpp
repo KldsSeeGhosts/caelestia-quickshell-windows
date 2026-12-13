@@ -592,6 +592,53 @@ private slots:
 		QCOMPARE(attempts, 4);
 	}
 
+	void delayedRawInputAfterOwnWindowRearmKeepsTheBudgetSpent() {
+		resetAll(false);
+		hookwatch::detail::HookState hook {};
+		hook.needed = hook.active = true;
+		hook.installTick.store(6'000);
+		hook.callbackTick.store(6'000);
+
+		HookRecovery recovery;
+		recovery.ownRearmAttempted = true;
+		int attempts = 0;
+		const auto poll = [&](uint64_t now, ForegroundOwner owner) {
+			return recovery.poll(hook, now, true, owner, RecoveryDevice::Keyboard, [&] {
+				attempts++;
+				return now;
+			});
+		};
+
+		gFake.foreground = reinterpret_cast<HWND>(0x1000);
+		gFake.foregroundPid = gFake.ownPid;
+		const auto own = foregroundOwner(identifyForeground(gFake.foreground));
+		QCOMPARE(own, ForegroundOwner::OwnWindow);
+
+		// This input occurred just before the synchronous re-arm finished, but
+		// Raw Input delivered it afterward with its original timestamp. It is not
+		// evidence of a callback from the replacement hook.
+		recovery.noteRawInput(5'990, own);
+		QVERIFY(!poll(8'000, own));
+		QVERIFY(recovery.ownRearmAttempted);
+
+		// Because the budget stays spent, later bypass evidence in the same
+		// owned-foreground episode still cannot start a reinstall loop.
+		recovery.noteRawInput(9'500, own);
+		QVERIFY(!poll(9'500, own));
+		QVERIFY(!poll(11'499, own));
+		QVERIFY(!poll(11'500, own));
+		QCOMPARE(attempts, 0);
+
+		// A real callback after this installation is still proof that delivery
+		// recovered, so it restores the budget for a later episode.
+		hook.installCallbackSerial.store(1);
+		hook.callbackSerial.store(2);
+		recovery.ownRearmAttempted = true;
+		recovery.noteRawInput(5'990, own);
+		QVERIFY(!poll(12'000, own));
+		QVERIFY(!recovery.ownRearmAttempted);
+	}
+
 	void winDecisionsAreExportedEvenWithoutStalls() {
 		resetAll(true);
 		gFake.foreground = reinterpret_cast<HWND>(0x1000);
