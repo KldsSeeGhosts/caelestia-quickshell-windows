@@ -5,13 +5,9 @@ To ensure nobody's time is wasted, please follow the rules below.
 
 ## Acceptable Code Contributions
 
-- This Windows fork allows AI-assisted work, AI-written descriptions and submissions by
-  agents or automation when a responsible human authorizes them. Upstream contributions
-  must follow the upstream project's rules.
-
-- For every submission, the responsible human must understand, verify and take responsibility
-  for both the changes and their description. They must be able to explain both, including
-  the reasoning behind each change.
+This fork is maintained with AI coding agents. Agents may open pull requests and write their
+descriptions. Every pull request must explain what changed and what was verified, and the owner
+reviews each pull request before merge.
 
 - Changes MUST respect Quickshell's license and the license of any source works. Changes including
   code from any other works must disclose the source of the code, explain why it was used, and
