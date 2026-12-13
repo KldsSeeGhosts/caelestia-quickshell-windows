@@ -858,7 +858,7 @@ private slots:
 		hook.active = hook.needed = true;
 		hook.installTick.store(100);
 		hook.callbackTick.store(100);
-		auto recovery = HookRecovery {.rawTick = 2000};
+		auto recovery = HookRecovery {.rawTick = 2000, .rawOwner = ForegroundOwner::OwnWindow};
 		auto attempts = 0;
 		auto attempt = [&] {
 			attempts++;

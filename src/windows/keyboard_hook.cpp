@@ -470,7 +470,6 @@ struct HookRecovery {
 	uint64_t retryDelay = HOOK_WATCHDOG_INTERVAL_MS;
 	ForegroundOwner rawOwner = ForegroundOwner::External;
 	bool sessionPending = false;
-	bool ownBypassReported = false;
 
 	void clearUnmatched() {
 		this->unmatchedSince = 0;
@@ -497,7 +496,6 @@ struct HookRecovery {
 		}
 		const bool keyboard = device == RecoveryDevice::Keyboard;
 		const bool ownWindow = owner == ForegroundOwner::OwnWindow;
-		if (!ownWindow) this->ownBypassReported = false;
 		if (!safe || (keyboard && this->rawOwner != owner)) {
 			// Input in a protected window or the previous foreground category
 			// cannot establish that the keyboard hook is missing here.
@@ -513,7 +511,6 @@ struct HookRecovery {
 				const auto missed = hookMissedInput(this->rawTick, callbackTick, hook.installTick.load());
 				if (!missed) {
 					this->clearUnmatched();
-					this->ownBypassReported = false;
 					return false;
 				}
 				// A stalled GUI can deliver old raw input long after the hook saw
@@ -528,17 +525,6 @@ struct HookRecovery {
 				}
 				if (now - this->unmatchedSince < HOOK_UNMATCHED_GRACE_MS) return false;
 				if (keyboard) noteWinInputGap(this->rawTick);
-				if (keyboard && ownWindow) {
-					// Another hook may bypass us only while our windows have focus.
-					// Keep the installed hook and let the panel handle its own Win
-					// messages. Fresh external evidence can still trigger recovery.
-					if (!std::exchange(this->ownBypassReported, true)) {
-						qCWarning(logKeyboardHook)
-						    << "Keyboard input bypassed the low-level hook with own-window foreground;"
-						       " deferring re-arm until external input";
-					}
-					return false;
-				}
 			}
 		}
 		if (now < this->nextAttempt) return false;
