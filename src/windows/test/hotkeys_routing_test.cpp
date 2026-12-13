@@ -65,6 +65,12 @@ static QVariantMap policyEntry(
 	return {{"keys", keys}, {"action", "global"}, {"name", name}, {"onRelease", onRelease}};
 }
 
+static QVariantMap registeredPolicyEntry(const QString& keys, const QString& name) {
+	auto entry = policyEntry(keys, name);
+	entry.insert("register", true);
+	return entry;
+}
+
 static QVariantMap tilingEntry(const QString& keys, const QString& dispatch) {
 	return {{"keys", keys}, {"action", "dispatch"}, {"dispatch", dispatch}, {"surface", "tiling"}};
 }
@@ -883,6 +889,35 @@ private slots:
 		QFile userRead(userPath);
 		QVERIFY(userRead.open(QIODevice::ReadOnly));
 		QCOMPARE(userRead.readAll(), shippedV1);
+	}
+
+	void registeredPolicyBindUsesRequestedMechanism() {
+		using namespace qs::windows::hotkeys;
+		auto* manager = HotkeyManager::instance();
+		Hotkeys hotkeys(nullptr);
+		RoutingShortcut lock("lock");
+		lock.setProperty("appid", "caelestia");
+		hotkeys.registerShortcut(&lock);
+		hotkey_fixture::registerChords = true;
+
+		QVERIFY(hotkeys.setPolicyBinds({registeredPolicyEntry("Super+Shift+L", "caelestia:lock")}));
+		QCOMPARE(manager->triggers.size(), 1);
+		QCOMPARE(manager->triggers.first().mechanism, Bind::Mechanism::Hotkey);
+		QCOMPARE(manager->binds.first().preferRegister, true);
+		auto row = hotkeys.binds().first().toMap();
+		QCOMPARE(row.value("register").toBool(), true);
+		QCOMPARE(row.value("mechanism").toString(), QString("hotkey"));
+
+		QVERIFY(hotkeys.setPolicyBinds({policyEntry("Super+Shift+L", "caelestia:lock")}));
+		QCOMPARE(manager->triggers.first().mechanism, Bind::Mechanism::Hook);
+		row = hotkeys.binds().first().toMap();
+		QCOMPARE(row.value("register").toBool(), false);
+		QCOMPARE(row.value("mechanism").toString(), QString("hook"));
+
+		auto malformed = policyEntry("Super+Shift+L", "caelestia:lock");
+		malformed.insert("register", 1);
+		QVERIFY(!hotkeys.setPolicyBinds({malformed}));
+		QCOMPARE(manager->triggers.first().mechanism, Bind::Mechanism::Hook);
 	}
 
 	void invalidPolicyDoesNotChangeRouting() {

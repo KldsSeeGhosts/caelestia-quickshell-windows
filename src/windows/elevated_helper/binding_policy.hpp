@@ -28,8 +28,9 @@ namespace qs::windows::elevated_helper {
 	if (alt && (vk == VK_TAB || vk == VK_ESCAPE || vk == VK_F4)) return true;
 	if (alt && shift && vk == VK_SNAPSHOT) return true;
 	if (super) {
-		if (vk == 'L' || vk == 'U' || vk == 'H' || vk == VK_SPACE || vk == VK_RETURN || vk == VK_ESCAPE
-		    || vk == VK_ADD || vk == VK_SUBTRACT || vk == VK_OEM_PLUS || vk == VK_OEM_MINUS)
+		if ((vk == 'L' && !ctrl && !alt && !shift) || vk == 'U' || vk == 'H' || vk == VK_SPACE
+		    || vk == VK_RETURN || vk == VK_ESCAPE || vk == VK_ADD || vk == VK_SUBTRACT || vk == VK_OEM_PLUS
+		    || vk == VK_OEM_MINUS)
 		{
 			return true;
 		}
