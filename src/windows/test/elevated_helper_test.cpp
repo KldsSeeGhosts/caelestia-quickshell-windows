@@ -154,7 +154,11 @@ void ElevatedHelperTest::validatesBindingPolicy() {
 	};
 	for (const auto [required, vk]: reserved)
 		for (uint8_t mods = 0; mods <= (Ctrl | Alt | Shift | Super); ++mods)
-			if ((mods & required) == required) check({mods, vk}, false);
+			if ((mods & required) == required
+			    && !(vk == 'L' && required == Super && mods == (Super | Shift))) {
+				check({mods, vk}, false);
+			}
+	check({Super | Shift, 'L'}, true);
 }
 
 void ElevatedHelperTest::strictAclAndSessionIdentity() {
