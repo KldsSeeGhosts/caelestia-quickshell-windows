@@ -325,7 +325,7 @@ public:
 			    &stack->mLockSurfaceTimer,
 			    &QTimer::timeout,
 			    WindowTracker::instance(),
-			    [stack] { stack->maintainLockSurfaces(); }
+			    [] { stack->maintainLockSurfaces(); }
 			);
 			QObject::connect(
 			    &stack->mFollowRetryTimer,
