@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <limits>
 #include <optional>
 
@@ -13,13 +14,28 @@ namespace qs::windows {
 // popups cannot keep a stalled shell alive. Never wait for the render thread.
 class RenderProbe: public QObject {
 public:
+	QString unsampledReason() const {
+		switch (this->reason) {
+		case Eligible: return {};
+		case NoWindows: return QStringLiteral("no-windows");
+		case Hidden: return QStringLiteral("hidden");
+		case Minimized: return QStringLiteral("minimized");
+		case ZeroSize: return QStringLiteral("zero-size");
+		case NotExposed: return QStringLiteral("not-exposed");
+		}
+		Q_UNREACHABLE();
+	}
+
 	std::optional<int> sample() {
-		if (!eligible(this->target)) {
+		if (classify(this->target) != Eligible) {
 			QObject::disconnect(this->pending);
 			this->target = nullptr;
+			this->reason = NoWindows;
 			for (auto* window: QGuiApplication::topLevelWindows()) {
 				auto* quick = qobject_cast<QQuickWindow*>(window);
-				if (!eligible(quick)) continue;
+				const auto state = classify(quick);
+				this->reason = std::max(this->reason, state);
+				if (state != Eligible) continue;
 				if (!this->target || area(quick) > area(this->target)) this->target = quick;
 			}
 			if (!this->target) return {};
@@ -38,9 +54,15 @@ public:
 	}
 
 private:
-	static bool eligible(QQuickWindow* window) {
-		return window && window->isVisible() && window->isExposed() && !window->size().isEmpty()
-		    && window->visibility() != QWindow::Minimized;
+	// Report the closest candidate, independent of top-level window order.
+	enum State { NoWindows, Hidden, Minimized, ZeroSize, NotExposed, Eligible };
+	State reason = NoWindows;
+	static State classify(QQuickWindow* window) {
+		if (!window) return NoWindows;
+		if (!window->isVisible()) return Hidden;
+		if (window->visibility() == QWindow::Minimized) return Minimized;
+		if (window->size().isEmpty()) return ZeroSize;
+		return window->isExposed() ? Eligible : NotExposed;
 	}
 	static qint64 area(QWindow* window) { return qint64(window->width()) * window->height(); }
 	void increment() {
