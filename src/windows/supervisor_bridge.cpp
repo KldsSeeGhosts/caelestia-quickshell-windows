@@ -90,7 +90,9 @@ struct SupervisorBridge::Worker {
 				// this queued GUI callback can prove the GUI answered it.
 				const auto frame = this->renderProbe.sample();
 				std::lock_guard lock(this->mutex);
-				if (this->authenticated) this->enqueueLocked(PongMessage {m->nonce, frame});
+				if (this->authenticated) {
+					this->enqueueLocked(PongMessage {m->nonce, frame, this->renderProbe.unsampledReason()});
+				}
 			} else if (const auto* m = std::get_if<TakeoverMessage>(&message)) {
 				this->bridge->setTakeover(m->hideTaskbar, m->takenOver, m->explorer.epoch);
 			} else if (const auto* m = std::get_if<ExplorerSettledMessage>(&message)) {

@@ -16,6 +16,7 @@ private slots:
 		    WelcomeMessage {true, false, explorer},
 		    PingMessage {u"abc123"_s},
 		    PongMessage {u"abc123"_s},
+		    PongMessage {u"abc123"_s, {}, u"not-exposed"_s},
 		    PongMessage {u"abc123"_s, 0},
 		    PongMessage {u"abc123"_s, 2147483647},
 		    LifecycleMessage {u"ready"_s},
