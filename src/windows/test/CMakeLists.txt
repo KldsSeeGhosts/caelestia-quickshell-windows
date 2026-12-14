@@ -400,6 +400,8 @@ qs_windows_test(PORTABLE log_redaction_guard WIN32_DEFS
 	LIBRARIES Qt6::Core Qt6::Test
 )
 qs_windows_test(PORTABLE supervisor_protocol LIBRARIES Qt6::Test)
+qs_windows_test(EXECUTABLE render_probe LIBRARIES Qt6::Quick Qt6::Test
+	ENVIRONMENT QT_QPA_PLATFORM=offscreen QT_QUICK_BACKEND=software)
 
 qs_windows_test(PORTABLE tiling_layout WINDOWS_INCLUDE
 	SOURCES
@@ -1427,6 +1429,7 @@ target_sources(capture_idle_release_test PRIVATE
 #   gpu:      real D3D11 devices or RHI rendering.
 #   machine:  reads installed-app metadata from this machine.
 set(QS_TESTS_PORTABLE
+	render_probe
 	wallpaper_target screen_identity hyprland_monitor panel_animation
 	screenshot_jobs fs_utils ipc_limits redaction log_scrub log_redaction_guard
 	supervisor_protocol

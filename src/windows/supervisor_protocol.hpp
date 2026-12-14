@@ -76,6 +76,7 @@ struct PingMessage {
 };
 struct PongMessage {
 	QString nonce;
+	std::optional<int> frame = {};
 	bool operator==(const PongMessage&) const = default;
 };
 struct LifecycleMessage {
@@ -119,7 +120,11 @@ inline QJsonObject json(const WelcomeMessage& m) {
 	return object;
 }
 inline QJsonObject json(const PingMessage& m) { return {{"type"_L1, "ping"_L1}, {"nonce"_L1, m.nonce}}; }
-inline QJsonObject json(const PongMessage& m) { return {{"type"_L1, "pong"_L1}, {"nonce"_L1, m.nonce}}; }
+inline QJsonObject json(const PongMessage& m) {
+	auto result = QJsonObject {{"type"_L1, "pong"_L1}, {"nonce"_L1, m.nonce}};
+	if (m.frame) result.insert("frame"_L1, *m.frame);
+	return result;
+}
 inline QJsonObject json(const LifecycleMessage& m) {
 	return {{"type"_L1, "lifecycle"_L1}, {"state"_L1, m.state}};
 }
@@ -197,7 +202,10 @@ inline std::optional<Message> decode(QByteArrayView bytes) {
 		const auto nonce = o["nonce"_L1].toString();
 		if (nonce.isEmpty()) return {};
 		if (type == "ping"_L1) return PingMessage {nonce};
-		return PongMessage {nonce};
+		if (!o.contains("frame"_L1)) return PongMessage {nonce};
+		const auto frame = integer<int>(o["frame"_L1]);
+		if (!frame || *frame < 0) return {};
+		return PongMessage {nonce, frame};
 	}
 	if (type == "lifecycle"_L1) {
 		const auto state = o["state"_L1].toString();

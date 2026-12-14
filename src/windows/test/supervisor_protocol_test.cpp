@@ -16,6 +16,8 @@ private slots:
 		    WelcomeMessage {true, false, explorer},
 		    PingMessage {u"abc123"_s},
 		    PongMessage {u"abc123"_s},
+		    PongMessage {u"abc123"_s, 0},
+		    PongMessage {u"abc123"_s, 2147483647},
 		    LifecycleMessage {u"ready"_s},
 		    LifecycleMessage {u"paused"_s},
 		    LifecycleMessage {u"active"_s},
@@ -71,6 +73,8 @@ private slots:
 	void rejectsInvalidFrames() {
 		const QByteArrayView invalid[] = {
 		    "", "[]", "{", R"({"v":2,"type":"ping","nonce":"valid"})",
+		    R"({"v":1,"type":"pong","nonce":"abc","frame":-1})",
+		    R"({"v":1,"type":"pong","nonce":"abc","frame":"0"})",
 		    R"({"v":"1","type":"ping","nonce":"valid"})", R"({"v":1,"type":"ping","nonce":42})",
 		    R"({"v":1,"type":"lifecycle","state":"other"})", R"({"v":1,"type":"debug"})",
 		    R"({"v":1,"type":"appbar","op":"register","hwnd":1,"edge":0,"rect":[0,1,2]})",
