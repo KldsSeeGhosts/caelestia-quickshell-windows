@@ -9,6 +9,7 @@
 #include <qjsengine.h>
 #include <qmetaobject.h>
 
+#include "render_probe.hpp"
 #include "supervisor_protocol.hpp"
 
 namespace qs::windows {
@@ -87,8 +88,9 @@ struct SupervisorBridge::Worker {
 			if (const auto* m = std::get_if<PingMessage>(&message)) {
 				// The worker can read a ping even if the GUI is frozen. Only
 				// this queued GUI callback can prove the GUI answered it.
+				const auto frame = this->renderProbe.sample();
 				std::lock_guard lock(this->mutex);
-				if (this->authenticated) this->enqueueLocked(PongMessage {m->nonce});
+				if (this->authenticated) this->enqueueLocked(PongMessage {m->nonce, frame});
 			} else if (const auto* m = std::get_if<TakeoverMessage>(&message)) {
 				this->bridge->setTakeover(m->hideTaskbar, m->takenOver, m->explorer.epoch);
 			} else if (const auto* m = std::get_if<ExplorerSettledMessage>(&message)) {
@@ -211,6 +213,7 @@ struct SupervisorBridge::Worker {
 	}
 
 	SupervisorBridge* const bridge;
+	RenderProbe renderProbe;
 	std::mutex mutex;
 	std::thread thread;
 	HANDLE stopEvent = nullptr;
