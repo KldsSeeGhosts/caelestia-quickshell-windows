@@ -271,7 +271,14 @@ void ScreencopyView::destroyContext(bool update) {
 	auto hadContext = this->mHandle != nullptr;
 
 	if (this->toplevel) {
-		QObject::disconnect(this->toplevel, nullptr, this, nullptr);
+		// The toplevel is also mCaptureSource. A blanket disconnect would drop its
+		// destroyed guard and leave mCaptureSource dangling once the window closes.
+		QObject::disconnect(
+		    this->toplevel,
+		    &toplevel::Toplevel::minimizedChanged,
+		    this,
+		    &ScreencopyView::syncSession
+		);
 		this->toplevel = nullptr;
 	}
 
@@ -305,6 +312,7 @@ void ScreencopyView::releaseHiddenCapture() {
 #ifdef QS_TEST
 void ScreencopyView::installHandleForTesting(qs::windows::capture::CaptureHandle* handle) {
 	this->mHandle = handle;
+	this->toplevel = qobject_cast<toplevel::Toplevel*>(this->mCaptureSource);
 	if (handle != nullptr && handle->parent() == nullptr) handle->setParent(this);
 	this->completed = true;
 }
