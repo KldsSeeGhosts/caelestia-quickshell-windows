@@ -14,6 +14,8 @@
 #include "../capture_device.hpp"
 #include "../capture_format.hpp"
 #include "../wayland/screencopy_view.hpp"
+#include "../wayland/toplevel.hpp"
+#include "../window_tracker.hpp"
 
 using namespace qs::windows::capture;
 using qs::wayland::screencopy::ScreencopyView;
@@ -101,6 +103,28 @@ private slots:
 		QVERIFY(!view.hasFrame());
 		QVERIFY(handle->latestFrame() == nullptr);
 		QVERIFY(view.wantsFrameForTesting());
+	}
+
+	// Capture stops as soon as the captured window closes, before its Toplevel is
+	// deleted. The view must still notice the deletion: a stale captureSource is
+	// dereferenced by the next setCaptureSource().
+	void stoppedCaptureStillForgetsDestroyedToplevel() {
+		// No tracker: the real one would install WinEvent hooks.
+		auto* window = qs::windows::TrackedWindow::createForTest(nullptr, nullptr);
+		auto* source = new qs::wayland::toplevel::Toplevel(window, nullptr);
+
+		ScreencopyView view;
+		view.setCaptureSource(source);
+		view.installHandleForTesting(new CaptureHandle(CaptureTarget {}, CaptureOptions {}));
+
+		QVERIFY(QMetaObject::invokeMethod(&view, "onCaptureStopped", Qt::DirectConnection, Q_ARG(bool, false)));
+		QCOMPARE(view.captureSource(), source);
+
+		delete source;
+		QVERIFY(view.captureSource() == nullptr);
+		view.setCaptureSource(nullptr);
+
+		delete window;
 	}
 
 	void nodeTextureSurvivesShowAndReleasesThroughHideAndDetach() {

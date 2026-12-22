@@ -539,8 +539,14 @@ struct Worker {
 					if (!p.publicApi || !p.validWindow(hwnd)) continue;
 					// A window disappearing is not a provider failure. Disconnects
 					// and structured exceptions still invalidate the apartment.
+					// A window without a desktop assignment is an answer, not a refusal.
 					if (!p.invoke(
-					        [&] { return p.publicApi->GetWindowDesktopId(hwnd, &window.id); },
+					        [&] {
+						        const auto hr = p.publicApi->GetWindowDesktopId(hwnd, &window.id);
+						        if (hr != TYPE_E_ELEMENTNOTFOUND) return hr;
+						        window.id = {};
+						        return S_OK;
+					        },
 					        "GetWindowDesktopId"
 					    ))
 						window.id = {};
