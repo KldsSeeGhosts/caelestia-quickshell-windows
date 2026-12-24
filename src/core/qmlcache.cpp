@@ -1,5 +1,6 @@
 #include "qmlcache.hpp"
 #include <array>
+#include <cstddef>
 #include <cstring>
 #include <mutex>
 #include <new>
@@ -107,6 +108,24 @@ bool rangeInside(quint64 offset, quint64 size, quint64 total) {
 	return offset <= total && size <= total - offset;
 }
 
+// The checksum covers everything after itself. qmlcachegen sets the two masked flags only after
+// computing it. See tools/qmlcache-bundle.py, which refuses to bundle units this would reject.
+bool checksumMatches(std::span<const char> bytes, const QV4::CompiledData::Unit* unit) {
+	using Unit = QV4::CompiledData::Unit;
+	constexpr auto begin = offsetof(Unit, md5Checksum) + sizeof(Unit::md5Checksum);
+	constexpr auto flagsBegin = offsetof(Unit, flags);
+	constexpr auto flagsEnd = flagsBegin + sizeof(Unit::flags);
+
+	const auto flags =
+	    quint32_le(unit->flags & ~quint32(Unit::StaticData | Unit::PendingTypeCompilation));
+
+	auto hash = QCryptographicHash(QCryptographicHash::Md5);
+	hash.addData(QByteArrayView(bytes.subspan(begin, flagsBegin - begin)));
+	hash.addData(QByteArrayView(reinterpret_cast<const char*>(&flags), sizeof(flags)));
+	hash.addData(QByteArrayView(bytes.subspan(flagsEnd)));
+	return hash.resultView() == QByteArrayView(unit->md5Checksum, sizeof(unit->md5Checksum));
+}
+
 bool validUnit(std::span<const char> bytes, QString* error) {
 	if (reinterpret_cast<quintptr>(bytes.data()) % static_cast<quintptr>(BUNDLE_ALIGNMENT) != 0) {
 		*error = QStringLiteral("misaligned unit");
@@ -144,6 +163,11 @@ bool validUnit(std::span<const char> bytes, QString* error) {
 
 	if (unit->sourceTimeStamp != 0) {
 		*error = QStringLiteral("unit carries a source time stamp");
+		return false;
+	}
+
+	if (!checksumMatches(bytes, unit)) {
+		*error = QStringLiteral("unit checksum mismatch");
 		return false;
 	}
 
