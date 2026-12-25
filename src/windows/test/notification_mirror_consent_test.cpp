@@ -207,13 +207,17 @@ void setFakeToasts(const QSet<quint32>& toasts) {
 }
 
 // The header SQLite writes at the start of a wal-index file on every commit.
-bool writeFakeStore(quint32 commit, quint32 version = 3007000) {
+bool writeFakeStore(
+    quint32 commit,
+    quint32 version = 3007000,
+    const QString& path = fakeStorePath
+) {
 	auto header = QByteArray(48, '\0');
 	std::memcpy(header.data(), &version, sizeof(version));
 	std::memcpy(header.data() + 8, &commit, sizeof(commit));
 	header[12] = 1;
 
-	auto file = QFile(fakeStorePath);
+	auto file = QFile(path);
 	return file.open(QIODevice::ReadWrite) && file.write(header) == header.size();
 }
 
@@ -1306,14 +1310,11 @@ private slots:
 		QVERIFY(FakeToastStore::onlyBackstopLists(30));
 
 		if (kind == 0) {
-			const auto path = fakeStorePath;
-			fakeStorePath = store.dir.filePath(QStringLiteral("new-shm"));
-			const auto next = fakeStorePath;
-			const bool written = writeFakeStore(3);
-			fakeStorePath = path;
-			QVERIFY(written);
+			// The worker reads fakeStorePath, so write the new file by its own path.
+			const auto next = store.dir.filePath(QStringLiteral("new-shm"));
+			QVERIFY(writeFakeStore(3, 3007000, next));
 			const auto from = next.toStdWString();
-			const auto to = path.toStdWString();
+			const auto to = fakeStorePath.toStdWString();
 			QVERIFY(QTest::qWaitFor(
 			    [&] { return MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_REPLACE_EXISTING) != 0; },
 			    5000
