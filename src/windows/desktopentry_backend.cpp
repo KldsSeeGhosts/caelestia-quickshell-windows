@@ -22,6 +22,9 @@
 #include <shellapi.h>
 #include <shlobj.h>
 #include <shobjidl.h>
+#include <winrt/Windows.ApplicationModel.h>
+#include <winrt/Windows.Foundation.h>
+#include <winrt/base.h>
 #include <wrl/client.h>
 
 #include "../core/desktopentry.hpp"
@@ -364,6 +367,35 @@ QStringList WindowsDesktopEntryBackend::watchPaths() {
 	return paths;
 }
 
+// Packaged apps appear in the Apps folder without a Start menu file, so the
+// directory watches never see them.
+void WindowsDesktopEntryBackend::watchPackages() {
+	if (this->watchingPackages) return;
+
+	// The events outlive the scan's COM apartment.
+	CO_MTA_USAGE_COOKIE cookie = nullptr;
+	try {
+		winrt::check_hresult(CoIncrementMTAUsage(&cookie));
+
+		using winrt::Windows::ApplicationModel::PackageCatalog;
+		auto catalog = PackageCatalog::OpenForCurrentUser();
+		auto changed = [this](const auto& /*catalog*/, const auto& args) {
+			if (args.IsComplete()) this->notifyChanged();
+		};
+		catalog.PackageInstalling(changed);
+		catalog.PackageUninstalling(changed);
+		catalog.PackageUpdating(changed);
+
+		// Kept for the process lifetime, like the backend. Releasing it from a
+		// static destructor would run after COM has shut down.
+		(void) winrt::detach_abi(catalog);
+		this->watchingPackages = true;
+	} catch (const winrt::hresult_error& e) {
+		qCWarning(logAppsFolder) << "Could not watch for packaged app changes:" << Qt::hex << e.code().value;
+		if (cookie != nullptr) CoDecrementMTAUsage(cookie);
+	}
+}
+
 QList<ParsedDesktopEntryData> WindowsDesktopEntryBackend::scan() {
 	auto results = QList<ParsedDesktopEntryData>();
 
@@ -372,6 +404,8 @@ QList<ParsedDesktopEntryData> WindowsDesktopEntryBackend::scan() {
 		qCWarning(logAppsFolder) << "CoInitializeEx failed:" << Qt::hex << com.hr;
 		return results;
 	}
+
+	this->watchPackages();
 
 	ComPtr<IShellItem> appsFolder;
 	auto hr = SHGetKnownFolderItem(

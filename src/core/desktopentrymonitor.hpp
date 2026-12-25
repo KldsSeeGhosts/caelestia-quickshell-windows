@@ -16,17 +16,21 @@ public:
 	DesktopEntryMonitor(DesktopEntryMonitor&&) = delete;
 	DesktopEntryMonitor& operator=(DesktopEntryMonitor&&) = delete;
 
+public slots:
+	/// Schedule a rescan. Must be called on the monitor's thread.
+	void notifyChanged();
+
 signals:
 	void desktopEntriesChanged();
 
-private slots:
-	void onDirectoryChanged(const QString& path);
-	void processChanges();
-
 private:
 	void startMonitoring();
+
+#ifndef Q_OS_WIN
 	static void scanAndWatch(QStringList& paths, const QString& dirPath);
 
 	QFileSystemWatcher watcher;
-	QTimer debounceTimer;
+#endif
+	QTimer debounceTimer {this};
+	QTimer settleTimer {this};
 };

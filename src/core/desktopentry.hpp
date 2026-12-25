@@ -1,5 +1,6 @@
 #pragma once
 
+#include <functional>
 #include <utility>
 
 #include <qcontainerfwd.h>
@@ -57,6 +58,17 @@ public:
 	virtual void execute(const QVector<QString>& command, const QString& workingDirectory) = 0;
 
 	virtual QString aliasFor(const QString& /*name*/) { return QString(); }
+
+	void setChangeHandler(std::function<void()> handler) { this->changeHandler = std::move(handler); }
+
+protected:
+	/// Request a rescan for a change outside watchPaths(). Callable from any thread once scanned.
+	void notifyChanged() const {
+		if (this->changeHandler) this->changeHandler();
+	}
+
+private:
+	std::function<void()> changeHandler;
 };
 
 /// A desktop entry. See @@DesktopEntries for details.
