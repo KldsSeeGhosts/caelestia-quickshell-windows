@@ -90,8 +90,9 @@ QString logoCacheDir() {
 // SQLite connections find new commits through it. The WAL file's size and its
 // own header can stay the same across a commit. Reads the wal-index header
 // only: a version, counters, salts and checksums, no notification data.
-// Empty when the state is unknown, which makes the caller list.
-QByteArray readStoreState() {
+// Empty when the state is unknown, which makes the caller list. Sets fileId to
+// the identity of the file, which a replacement does not share.
+QByteArray readStoreState(QByteArray& fileId) {
 	constexpr qsizetype HEADER_SIZE = 48;
 	constexpr qsizetype INITIALIZED_OFFSET = 12;
 	constexpr quint32 WAL_INDEX_VERSION = 3007000;
@@ -116,13 +117,18 @@ QByteArray readStoreState() {
 
 	auto header = QByteArray(HEADER_SIZE, '\0');
 	DWORD read = 0;
-	auto ok = ReadFile(file, header.data(), HEADER_SIZE, &read, nullptr);
+	auto info = BY_HANDLE_FILE_INFORMATION();
+	auto ok = ReadFile(file, header.data(), HEADER_SIZE, &read, nullptr)
+	       && GetFileInformationByHandle(file, &info);
 	CloseHandle(file);
 
 	quint32 version = 0;
 	std::memcpy(&version, header.constData(), sizeof(version));
 	if (!ok || read != HEADER_SIZE || version != WAL_INDEX_VERSION) return {};
 	if (header.at(INITIALIZED_OFFSET) == 0) return {};
+
+	fileId = QByteArray::number(info.dwVolumeSerialNumber) + '/'
+	       + QByteArray::number(info.nFileIndexHigh) + '/' + QByteArray::number(info.nFileIndexLow);
 	return header;
 }
 } // namespace
@@ -429,6 +435,11 @@ void ToastMirrorWorker::stop() {
 
 	this->mKnown.clear();
 	this->mActive = false;
+
+	// The store may be replaced unseen while nothing polls it.
+	this->mStoreFile.clear();
+	this->mStoreState.clear();
+	this->mStoreTrusted = false;
 }
 
 void ToastMirrorWorker::resync(bool announce, bool polled) {
@@ -451,8 +462,16 @@ void ToastMirrorWorker::resync(bool announce, bool polled) {
 	}
 
 	// Read before listing, so a change during the listing shows in the next poll.
-	auto store = readStoreState();
+	auto storeFile = QByteArray();
+	auto store = readStoreState(storeFile);
 	auto unchanged = !store.isEmpty() && store == this->mStoreState;
+
+	// A leftover file looks valid but never changes, so skip listings only once
+	// this file was seen to change. A missing or replaced one starts over.
+	if (store.isEmpty() || storeFile != this->mStoreFile) {
+		this->mStoreTrusted = false;
+		unchanged = false;
+	} else if (!unchanged && !this->mStoreWrong) this->mStoreTrusted = true;
 
 	// The store can change shortly before the list shows it, so the poll after a
 	// change lists once more.
@@ -465,6 +484,7 @@ void ToastMirrorWorker::resync(bool announce, bool polled) {
 		return;
 	}
 
+	this->mStoreFile = storeFile;
 	this->mStoreState = store;
 	this->mListAgain = !unchanged;
 	this->mSkippedPolls = 0;
@@ -511,9 +531,10 @@ void ToastMirrorWorker::resync(bool announce, bool polled) {
 	// keeps the toasts there. Go back to listing on every poll. Removals prove
 	// nothing: an expired toast leaves the list a second before the store.
 	if (polled && unchanged && this->mStoreTrusted && !listAgain && !added.isEmpty()
-	    && readStoreState() == store)
+	    && readStoreState(storeFile) == store)
 	{
 		this->mStoreTrusted = false;
+		this->mStoreWrong = true;
 		qCInfo(logToastMirror) << "The notification store does not follow the toasts, listing every"
 		                       << POLL_INTERVAL_MS << "ms";
 	}
@@ -545,7 +566,7 @@ void ToastMirrorWorker::resync(bool announce, bool polled) {
 
 void ToastMirrorWorker::removeToast(quint32 id) {
 	this->mKnown.remove(id);
-	this->mStoreState.clear(); // a failed removal changes nothing in the store, so list next poll
+	this->mListAgain = true; // a failed removal changes nothing in the store
 
 	auto& seam = ToastListenerSeam::instance();
 	if (seam.engaged()) {

@@ -129,9 +129,13 @@ private:
 
 	bool mBaselined = false;
 	QSet<quint32> mKnown;
-	QByteArray mStoreState; // store state the last listing covers, empty if unknown
-	bool mStoreTrusted = true;
-	bool mListAgain = false; // the last listing followed a store change
+	// Which file holds the store, and its state at the last listing. Both are
+	// empty if unknown.
+	QByteArray mStoreFile;
+	QByteArray mStoreState;
+	bool mStoreTrusted = false; // the file was seen to change in this mirroring period
+	bool mStoreWrong = false;   // a toast arrived without a store change, never trust it again
+	bool mListAgain = false;    // the next poll must list
 	int mSkippedPolls = 0;
 	QHash<QString, QString> mLogos;
 

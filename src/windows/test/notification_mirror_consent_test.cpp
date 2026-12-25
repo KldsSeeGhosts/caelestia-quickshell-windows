@@ -218,15 +218,22 @@ bool writeFakeStore(quint32 commit, quint32 version = 3007000) {
 }
 
 // Runs a mirror over the fixture above with fast polls. Every poll reads the
-// access status once, and the access backstop is parked, so fakeStatusQueries
+// access status once. The access backstop is parked and the server's own
+// mirror, which earlier tests leave enabled, is off, so fakeStatusQueries
 // counts polls.
 struct FakeToastStore {
 	QTemporaryDir dir;
 	int savedAccessInterval = 0;
 
 	FakeToastStore() {
+		using qs::windows::services::notifications::NotificationServer;
 		using qs::windows::services::notifications::ToastListenerSeam;
 		using qs::windows::services::notifications::ToastMirrorWorker;
+		auto* server = NotificationServer::instance();
+		server->setMirrorEnabled(false);
+		(void) QTest::qWaitFor([&] { return !server->isSystemMirrorActive(); }, 5000);
+		QTest::qWait(50);
+
 		this->savedAccessInterval = ToastMirrorWorker::testAccessCheckIntervalMs;
 		ToastMirrorWorker::testAccessCheckIntervalMs = 600000;
 		ToastMirrorWorker::testPollIntervalMs = 10;
@@ -245,9 +252,26 @@ struct FakeToastStore {
 		ToastMirrorWorker::testPollIntervalMs = 0;
 		ToastListenerSeam::instance().listToasts = nullptr;
 		ToastListenerSeam::instance().storeIndexPath = nullptr;
+		qs::windows::services::notifications::NotificationServer::instance()->setMirrorEnabled(true);
 	}
 
 	Q_DISABLE_COPY_MOVE(FakeToastStore);
+
+	// A store counts only once it was seen to change. Also waits for the listing
+	// that follows a change, so the next polls skip.
+	static bool changeStore(quint32 commit) {
+		const int listings = fakeListingCount();
+		return writeFakeStore(commit) && listingsDuring(5) >= 0 && fakeListingCount() > listings;
+	}
+
+	// Whether only the backstop lists, one poll in fifteen. Compares with the
+	// polls that really ran, which a busy machine can make more than `polls`.
+	static bool onlyBackstopLists(int polls) {
+		const int queries = fakeStatusQueries;
+		const int listings = listingsDuring(polls);
+		const int ran = fakeStatusQueries - queries;
+		return listings >= polls / 15 - 1 && listings <= ran / 15 + 1;
+	}
 
 	// Listings made while the mirror polls `polls` times.
 	static int listingsDuring(int polls) {
@@ -1144,9 +1168,12 @@ private slots:
 		mirror.setEnabled(true);
 		QTRY_VERIFY_WITH_TIMEOUT(mirror.isActive(), 5000);
 
-		// One listing in fifteen polls is the backstop, and one follows the start.
-		const int idle = FakeToastStore::listingsDuring(60);
-		QVERIFY2(idle >= 3 && idle <= 6, qPrintable(QString::number(idle)));
+		// A store that was never seen to change may be a leftover file.
+		QVERIFY(FakeToastStore::listingsDuring(20) >= 19);
+
+		// One listing in fifteen polls is the backstop.
+		QVERIFY(FakeToastStore::changeStore(2));
+		QVERIFY(FakeToastStore::onlyBackstopLists(60));
 		QCOMPARE(addedSpy.count(), 0);
 
 		// 200 changes, each listed within two polls: one may be under way.
@@ -1154,8 +1181,10 @@ private slots:
 			if (i % 2 == 0) toasts.insert(1000 + i);
 			else toasts.remove(1000 + i - 1);
 			setFakeToasts(toasts);
-			QVERIFY(writeFakeStore(2 + i));
-			QVERIFY(FakeToastStore::listingsDuring(2) >= 1);
+			const int listings = fakeListingCount();
+			QVERIFY(writeFakeStore(3 + i));
+			QVERIFY(FakeToastStore::listingsDuring(2) >= 0);
+			QVERIFY(fakeListingCount() > listings);
 		}
 		QTRY_COMPARE_WITH_TIMEOUT(addedSpy.count(), 100, 5000);
 		QTRY_COMPARE_WITH_TIMEOUT(removedSpy.count(), 100, 5000);
@@ -1178,14 +1207,14 @@ private slots:
 		QSignalSpy addedSpy(&mirror, &ToastMirror::toastAdded);
 		mirror.setEnabled(true);
 		QTRY_VERIFY_WITH_TIMEOUT(mirror.isActive(), 5000);
-		QVERIFY(FakeToastStore::listingsDuring(5) >= 0);
+		QVERIFY(FakeToastStore::changeStore(2));
 
 		{
 			auto lock = std::lock_guard(fakeToastMutex);
 			fakeLateToasts = {5};
 			fakePollBeforeLate = 0;
 			fakePollAfterLate = 0;
-			QVERIFY(writeFakeStore(2));
+			QVERIFY(writeFakeStore(3));
 		}
 
 		QTRY_COMPARE_WITH_TIMEOUT(addedSpy.count(), 1, 5000);
@@ -1194,8 +1223,7 @@ private slots:
 			QCOMPARE(fakePollAfterLate - fakePollBeforeLate, 1);
 		}
 
-		const int idle = FakeToastStore::listingsDuring(30);
-		QVERIFY2(idle >= 1 && idle <= 3, qPrintable(QString::number(idle)));
+		QVERIFY(FakeToastStore::onlyBackstopLists(30));
 		mirror.setEnabled(false);
 	}
 
@@ -1222,6 +1250,8 @@ private slots:
 		mirror.setEnabled(true);
 		QTRY_VERIFY_WITH_TIMEOUT(mirror.isActive(), 5000);
 		if (kind == 4) {
+			QVERIFY(FakeToastStore::changeStore(2));
+			QVERIFY(FakeToastStore::onlyBackstopLists(30));
 			QVERIFY(QFile::remove(fakeStorePath));
 			QVERIFY(FakeToastStore::listingsDuring(2) >= 1);
 		}
@@ -1233,8 +1263,82 @@ private slots:
 		mirror.setEnabled(false);
 	}
 
-	// A store that stays still while toasts arrive is a leftover file. The
-	// backstop finds the first toast and every later poll lists.
+	// A leftover store looks valid but never changes. A toast that comes and
+	// goes between two backstop listings must still be delivered.
+	void briefToastBesideAStaleStoreIsDelivered() {
+		auto store = FakeToastStore();
+		QVERIFY(writeFakeStore(1));
+
+		ToastMirror mirror;
+		QSignalSpy addedSpy(&mirror, &ToastMirror::toastAdded);
+		mirror.setEnabled(true);
+		QTRY_VERIFY_WITH_TIMEOUT(mirror.isActive(), 5000);
+		QVERIFY(FakeToastStore::listingsDuring(5) >= 0);
+
+		for (quint32 i = 1; i <= 5; i++) {
+			const int listings = fakeListingCount();
+			QTRY_VERIFY_WITH_TIMEOUT(fakeListingCount() > listings, 5000);
+			setFakeToasts({i});
+			QVERIFY(FakeToastStore::listingsDuring(3) >= 0);
+			setFakeToasts({});
+		}
+		QTRY_COMPARE_WITH_TIMEOUT(addedSpy.count(), 5, 1000);
+		mirror.setEnabled(false);
+	}
+
+	// Trust belongs to one file and one mirroring period.
+	void storeTrustIsEarnedAgain_data() {
+		QTest::addColumn<int>("kind");
+		QTest::newRow("file replaced") << 0;
+		QTest::newRow("file gone and back") << 1;
+		QTest::newRow("mirror restarted") << 2;
+	}
+
+	void storeTrustIsEarnedAgain() {
+		QFETCH(int, kind);
+		auto store = FakeToastStore();
+		QVERIFY(writeFakeStore(1));
+
+		ToastMirror mirror;
+		mirror.setEnabled(true);
+		QTRY_VERIFY_WITH_TIMEOUT(mirror.isActive(), 5000);
+		QVERIFY(FakeToastStore::changeStore(2));
+		QVERIFY(FakeToastStore::onlyBackstopLists(30));
+
+		if (kind == 0) {
+			const auto path = fakeStorePath;
+			fakeStorePath = store.dir.filePath(QStringLiteral("new-shm"));
+			const auto next = fakeStorePath;
+			const bool written = writeFakeStore(3);
+			fakeStorePath = path;
+			QVERIFY(written);
+			const auto from = next.toStdWString();
+			const auto to = path.toStdWString();
+			QVERIFY(QTest::qWaitFor(
+			    [&] { return MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_REPLACE_EXISTING) != 0; },
+			    5000
+			));
+		} else if (kind == 1) {
+			QVERIFY(QFile::remove(fakeStorePath));
+			QVERIFY(FakeToastStore::listingsDuring(3) >= 2);
+			QVERIFY(writeFakeStore(3));
+		} else {
+			mirror.setEnabled(false);
+			QTRY_VERIFY_WITH_TIMEOUT(!mirror.isActive(), 5000);
+			QVERIFY(writeFakeStore(3));
+			mirror.setEnabled(true);
+			QTRY_VERIFY_WITH_TIMEOUT(mirror.isActive(), 5000);
+		}
+
+		QVERIFY(FakeToastStore::listingsDuring(3) >= 2);
+		QVERIFY(FakeToastStore::listingsDuring(20) >= 19);
+		QVERIFY(FakeToastStore::changeStore(4));
+		QVERIFY(FakeToastStore::onlyBackstopLists(30));
+		mirror.setEnabled(false);
+	}
+
+	// A store that stops changing while toasts arrive is no longer in use. The
+	// backstop finds the first toast and every later poll lists, for good.
 	void storeThatMissesAToastIsNotTrusted() {
 		auto store = FakeToastStore();
 		QVERIFY(writeFakeStore(1));
@@ -1246,13 +1350,22 @@ private slots:
 		mirror.setEnabled(true);
 		QTRY_VERIFY_WITH_TIMEOUT(mirror.isActive(), 5000);
 
+		QVERIFY(FakeToastStore::changeStore(2));
+
 		// An expired toast leaves the list before the store: still trusted.
 		setFakeToasts({});
 		QTRY_COMPARE_WITH_TIMEOUT(removedSpy.count(), 1, 5000);
-		QVERIFY(FakeToastStore::listingsDuring(30) <= 3);
+		QVERIFY(FakeToastStore::onlyBackstopLists(30));
 
 		setFakeToasts({2});
 		QTRY_COMPARE_WITH_TIMEOUT(addedSpy.count(), 1, 5000);
+		QVERIFY(FakeToastStore::listingsDuring(20) >= 19);
+
+		mirror.setEnabled(false);
+		QTRY_VERIFY_WITH_TIMEOUT(!mirror.isActive(), 5000);
+		mirror.setEnabled(true);
+		QTRY_VERIFY_WITH_TIMEOUT(mirror.isActive(), 5000);
+		QVERIFY(FakeToastStore::changeStore(3));
 		QVERIFY(FakeToastStore::listingsDuring(20) >= 19);
 		mirror.setEnabled(false);
 	}
