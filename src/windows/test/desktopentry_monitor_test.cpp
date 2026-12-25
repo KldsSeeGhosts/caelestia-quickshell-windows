@@ -6,14 +6,17 @@
 #include <qfile.h>
 #include <qscopeguard.h>
 #include <qsemaphore.h>
+#include <qsignalspy.h>
 #include <qtemporarydir.h>
 #include <qtest.h>
 #include <qthread.h>
 #include <qtimer.h>
+#include <qt_windows.h>
 
 #include "../../core/desktopentry.hpp"
 #include "../../core/logcat.hpp"
 #include "../../core/qmlglobal.hpp"
+#include "../../core/wintreewatcher.hpp"
 
 void qs::log::initLogCategoryLevel(const char*, QtMsgType) {}
 void QuickshellGlobal::execDetached(const qs::io::process::ProcessContext&) {
@@ -177,6 +180,30 @@ private slots:
 		this->settle();
 		QVERIFY(this->add(QStringLiteral("replaced.app")));
 		QTRY_VERIFY(this->has(QStringLiteral("replaced")));
+	}
+
+	// Another program can hold the parent folder without sharing it.
+	void parentCannotBeWatched() {
+		const auto parent = this->temp.filePath(QStringLiteral("Locked"));
+		const auto root = parent + QStringLiteral("/Programs");
+		QVERIFY(QDir().mkpath(root));
+		auto* lock = CreateFileW(
+		    reinterpret_cast<const wchar_t*>(QDir::toNativeSeparators(parent).utf16()), // NOLINT
+		    FILE_LIST_DIRECTORY,
+		    0,
+		    nullptr,
+		    OPEN_EXISTING,
+		    FILE_FLAG_BACKUP_SEMANTICS,
+		    nullptr
+		);
+		QVERIFY(lock != INVALID_HANDLE_VALUE);
+		auto unlock = qScopeGuard([lock] { CloseHandle(lock); });
+
+		WinTreeWatcher watcher(root);
+		QSignalSpy spy(&watcher, &WinTreeWatcher::changed);
+		QFile file(root + QStringLiteral("/locked.app"));
+		QVERIFY(file.open(QIODevice::WriteOnly));
+		QTRY_VERIFY(!spy.isEmpty());
 	}
 
 	void changeDuringScan() {

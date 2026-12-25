@@ -78,6 +78,7 @@ void WinTreeWatcher::armAnchor() {
 	close(this->anchor);
 
 	auto child = this->root;
+	auto retries = 3;
 	while (true) {
 		auto path = QFileInfo(child).absolutePath();
 		if (path == child) return;
@@ -87,8 +88,9 @@ void WinTreeWatcher::armAnchor() {
 			continue;
 		}
 
-		// The directory below may have appeared before this handle was opened.
-		if (child == this->root || !QFileInfo(child).isDir()) return;
+		// The directory below may have appeared before this handle was opened. It may also
+		// exist but refuse to be watched, so keep this handle after a few attempts.
+		if (child == this->root || !QFileInfo(child).isDir() || retries-- == 0) return;
 		close(this->anchor);
 		child = this->root;
 	}

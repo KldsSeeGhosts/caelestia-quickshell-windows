@@ -372,9 +372,9 @@ QStringList WindowsDesktopEntryBackend::watchPaths() {
 void WindowsDesktopEntryBackend::watchPackages() {
 	if (this->watchingPackages) return;
 
+	// The events outlive the scan's COM apartment.
+	CO_MTA_USAGE_COOKIE cookie = nullptr;
 	try {
-		// The events outlive the scan's COM apartment.
-		CO_MTA_USAGE_COOKIE cookie = nullptr;
 		winrt::check_hresult(CoIncrementMTAUsage(&cookie));
 
 		using winrt::Windows::ApplicationModel::PackageCatalog;
@@ -392,6 +392,7 @@ void WindowsDesktopEntryBackend::watchPackages() {
 		this->watchingPackages = true;
 	} catch (const winrt::hresult_error& e) {
 		qCWarning(logAppsFolder) << "Could not watch for packaged app changes:" << Qt::hex << e.code().value;
+		if (cookie != nullptr) CoDecrementMTAUsage(cookie);
 	}
 }
 
