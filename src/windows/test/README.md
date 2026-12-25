@@ -88,6 +88,10 @@ stubbed. `mpris_art_cache` checks encoded and decoded size limits without
 opening a media session. `keyboard_hook` exercises consumed-Esc resets through
 its fake input callbacks without installing hooks or injecting input.
 
+`scriptmodel` checks that `ScriptModel` emits the same row operations as a
+pairwise search for random updates, and counts key reads to catch quadratic
+comparisons.
+
 `daemon_handshake` is a native-tier, console-only fixture. It spawns only a copy
 of itself through the production daemon launcher, checks both daemon flags,
 verifies that the consumed pipe is no longer inheritable and acknowledges

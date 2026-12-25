@@ -659,6 +659,11 @@ qs_windows_test(PORTABLE qmlcache
 	LIBRARIES Qt6::QmlPrivate Qt6::Network Qt6::Test
 )
 
+qs_windows_test(PORTABLE scriptmodel
+	SOURCES ${QS_WINDOWS_SRC}/../core/scriptmodel.cpp
+	LIBRARIES Qt6::Qml Qt6::Test
+)
+
 # A console-only copy of the fixture is the daemon child. It never starts qs,
 # initializes GUI providers or touches the desktop.
 qs_windows_test(EXECUTABLE daemon_handshake WIN32_DEFS
@@ -1225,7 +1230,7 @@ qs_add_portable_runner(portable_core SUITES
 	crash_relaunch_policy crash_retention redaction log_scrub log_redaction_guard
 	supervisor_protocol
 	transition_trace activation_policy fullscreen_app_state panel_topmost panel_focus_style
-	dispatcher erm625_native_desktop_facade lazyloader object_model runtime_paths
+	dispatcher erm625_native_desktop_facade lazyloader object_model scriptmodel runtime_paths
 )
 qs_add_portable_runner(portable_runtime SUITES
 	fs_utils ipc_limits input_settle super_drag_wait process_image_name window_action
@@ -1465,7 +1470,7 @@ set(QS_TESTS_PORTABLE
 	window_action
 	native_desktop_recovery pw_session_worker idle_request launcher_exit input_settle
 	super_drag_wait process_image_name explorer_hang_hardening process_launch launch_request
-	network_wifi_route runtime_paths lazyloader object_model app_actions dispatch_refusal dispatcher_tiling hyprland_qml
+	network_wifi_route runtime_paths lazyloader object_model scriptmodel app_actions dispatch_refusal dispatcher_tiling hyprland_qml
 	fullscreen_ownership display_transaction clipboard_capture clipboard_writer capture_dimensions
 	erm625_native_desktop_facade network_wifi_identity capture_affinity window_stack
 	fileview_transaction desktop_embedding elevated_helper
