@@ -644,6 +644,21 @@ qs_windows_test(PORTABLE lazyloader
 	LIBRARIES Qt6::QuickPrivate Qt6::Qml Qt6::Test
 )
 
+# Generates a real bundle with this Qt's qmlcachegen, then loads and damages it.
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+set(QS_TOOLS "${CMAKE_CURRENT_SOURCE_DIR}/../../../tools")
+qs_windows_test(PORTABLE qmlcache
+	SOURCES
+		${QS_WINDOWS_SRC}/../core/qmlcache.cpp
+		${QS_WINDOWS_SRC}/../core/qsintercept.cpp
+		${QS_WINDOWS_SRC}/../core/qsintercept.hpp
+	DEFINITIONS
+		QS_TEST_PYTHON="${Python3_EXECUTABLE}"
+		QS_TEST_GENERATOR="${QS_TOOLS}/qmlcache-bundle.py"
+		QS_TEST_QMLCACHEGEN="$<TARGET_FILE:Qt6::qmlcachegen>"
+	LIBRARIES Qt6::QmlPrivate Qt6::Network Qt6::Test
+)
+
 # A console-only copy of the fixture is the daemon child. It never starts qs,
 # initializes GUI providers or touches the desktop.
 qs_windows_test(EXECUTABLE daemon_handshake WIN32_DEFS
@@ -1247,6 +1262,8 @@ set_tests_properties(clipboard_capture clipboard_writer PROPERTIES
 
 qs_add_portable_runner(portable_launch_request SUITES launch_request)
 qs_add_portable_runner(portable_app_actions SUITES app_actions)
+qs_add_portable_runner(portable_qmlcache SUITES qmlcache)
+add_test(NAME qmlcache_bundle COMMAND Python3::Interpreter -B "${QS_TOOLS}/test_qmlcache_bundle.py")
 qs_add_portable_runner(portable_dispatch_refusal SUITES dispatch_refusal)
 qs_add_portable_runner(portable_hyprland_qml SUITES hyprland_qml)
 qs_add_portable_runner(portable_hooks SUITES
@@ -1452,6 +1469,7 @@ set(QS_TESTS_PORTABLE
 	fullscreen_ownership display_transaction clipboard_capture clipboard_writer capture_dimensions
 	erm625_native_desktop_facade network_wifi_identity capture_affinity window_stack
 	fileview_transaction desktop_embedding elevated_helper
+	qmlcache qmlcache_bundle
 )
 set(QS_TESTS_NATIVE
 	appbar_call appbar_exclusion tray_hook tray_host tray_notify keyboard_layout native_lifetime

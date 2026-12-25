@@ -12,8 +12,9 @@ MAGIC = b"qsqmlcb1"
 FORMAT = 1
 UNIT_MAGIC = b"qv4cdata"
 UNIT_HEADER = struct.Struct("<8sIIqI")
-UNIT_FLAGS_OFFSET = UNIT_HEADER.size + 32
+UNIT_CHECKSUM_SEARCH = 256
 STATIC_DATA = 0x2
+PENDING_TYPE_COMPILATION = 0x20
 ALIGN = 16
 HEADER = struct.Struct("<8sII16sII8x")
 ENTRY = struct.Struct("<IIII16s")
@@ -63,16 +64,56 @@ def compile_one(qmlcachegen, root, tmpdir, index, rel):
     return rel, hashlib.md5(data).digest(), unit, None
 
 
-def check_unit(rel, unit, expected_version):
-    if len(unit) < UNIT_FLAGS_OFFSET + 4:
+def checksum_matches(unit, offset):
+    # md5Checksum[16], dependencyMD5Checksum[16], flags. The checksum covers everything after
+    # itself, and qmlcachegen sets the two masked flags only after computing it.
+    flags_offset = offset + 32
+    if len(unit) < flags_offset + 4:
+        return False
+    (flags,) = struct.unpack_from("<I", unit, flags_offset)
+    if not flags & STATIC_DATA:
+        return False
+    digest = hashlib.md5(unit[offset + 16 : flags_offset])
+    digest.update(struct.pack("<I", flags & ~(STATIC_DATA | PENDING_TYPE_COMPILATION)))
+    digest.update(memoryview(unit)[flags_offset + 4 :])
+    return digest.digest() == unit[offset : offset + 16]
+
+
+def find_checksum(unit):
+    # Qt moves this field between versions (6.12 put sourceChecksum before it), so find it by its
+    # value instead of trusting a constant. A layout this cannot verify must not be bundled.
+    for offset in range(UNIT_HEADER.size, UNIT_CHECKSUM_SEARCH, 4):
+        if checksum_matches(unit, offset):
+            return offset
+    return None
+
+
+def check_unit(rel, unit, expected):
+    if len(unit) < UNIT_HEADER.size:
         raise SystemExit(f"{rel}: truncated unit")
     magic, version, _, timestamp, size = UNIT_HEADER.unpack_from(unit, 0)
-    (flags,) = struct.unpack_from("<I", unit, UNIT_FLAGS_OFFSET)
-    if magic != UNIT_MAGIC or size != len(unit) or timestamp != 0 or not flags & STATIC_DATA:
-        raise SystemExit(f"{rel}: unexpected unit layout from qmlcachegen")
-    if expected_version is not None and version != expected_version:
-        raise SystemExit(f"{rel}: unit version {version:#x} differs from {expected_version:#x}")
-    return version
+    if magic != UNIT_MAGIC or size != len(unit) or timestamp != 0:
+        raise SystemExit(f"{rel}: unexpected unit header from qmlcachegen")
+    if expected is None:
+        offset = find_checksum(unit)
+        if offset is None:
+            raise SystemExit(f"{rel}: unknown unit layout (version {version:#x}); update this tool for this Qt")
+        return version, offset
+    if version != expected[0]:
+        raise SystemExit(f"{rel}: unit version {version:#x} differs from {expected[0]:#x}")
+    if not checksum_matches(unit, expected[1]):
+        raise SystemExit(f"{rel}: unit checksum does not match its contents")
+    return expected
+
+
+def check_private_paths(rel, unit, paths):
+    # Bundles are distributed; a build path in a unit would leak the build machine's layout.
+    folded = unit.lower()
+    for path in paths:
+        for spelling in {path, path.replace(os.sep, "/")}:
+            for encoding in ("utf-8", "utf-16-le"):
+                if spelling.lower().encode(encoding) in folded:
+                    raise SystemExit(f"{rel}: unit contains a build path")
 
 
 def pad(blob, align=ALIGN):
@@ -119,6 +160,13 @@ def main():
     parser.add_argument("--qmlcachegen", required=True, help="host qmlcachegen of the same Qt version as the target")
     parser.add_argument("--qt-version", help="target Qt version, checked against qmlcachegen --version")
     parser.add_argument("-o", "--output", help=f"bundle path (default: <config>/{BUNDLE_DIR}/{BUNDLE_NAME})")
+    parser.add_argument(
+        "--exclude",
+        action="append",
+        default=[],
+        metavar="FILE",
+        help="config-relative file to leave to the runtime compiler, e.g. one an installer rewrites (repeatable)",
+    )
     parser.add_argument("-j", "--jobs", type=int, default=min(8, os.cpu_count() or 1))
     parser.add_argument("-q", "--quiet", action="store_true")
     args = parser.parse_args()
@@ -130,6 +178,10 @@ def main():
         raise SystemExit(f"qmlcachegen is Qt {qt}, target is Qt {args.qt_version}")
 
     files = collect(root)
+    for rel in args.exclude:
+        if rel not in files:
+            raise SystemExit(f"--exclude {rel}: no such source in the config")
+        files.remove(rel)
     units = []
     skipped = []
     with tempfile.TemporaryDirectory(prefix="qmlcache-") as tmpdir:
@@ -142,9 +194,10 @@ def main():
                 else:
                     skipped.append((rel, error))
 
-    version = None
+    layout = None
     for rel, _, unit in units:
-        version = check_unit(rel, unit, version)
+        layout = check_unit(rel, unit, layout)
+        check_private_paths(rel, unit, (root, tmpdir))
 
     size = write_bundle(output, qt, units)
     for rel, error in skipped:
