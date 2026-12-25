@@ -131,6 +131,7 @@ private:
 	QSet<quint32> mKnown;
 	QByteArray mStoreState; // store state the last listing covers, empty if unknown
 	bool mStoreTrusted = true;
+	bool mListAgain = false; // the last listing followed a store change
 	int mSkippedPolls = 0;
 	QHash<QString, QString> mLogos;
 

@@ -174,12 +174,24 @@ void fakeRemoveToast(quint32 id) { fakeRemovals++; }
 std::mutex fakeToastMutex;
 QSet<quint32> fakeToasts;
 int fakeListings = 0;
+// Toasts that become visible only after the next listing, and the polls that
+// listed just before and just after they did.
+QSet<quint32> fakeLateToasts;
+int fakePollBeforeLate = 0;
+int fakePollAfterLate = 0;
 QString fakeStorePath;
 
 QSet<quint32> fakeListToasts() {
 	auto lock = std::lock_guard(fakeToastMutex);
 	fakeListings++;
-	return fakeToasts;
+	auto toasts = fakeToasts;
+	if (fakePollBeforeLate != 0 && fakePollAfterLate == 0) fakePollAfterLate = fakeStatusQueries;
+	if (!fakeLateToasts.isEmpty()) {
+		fakeToasts.unite(fakeLateToasts);
+		fakeLateToasts.clear();
+		fakePollBeforeLate = fakeStatusQueries;
+	}
+	return toasts;
 }
 
 QString fakeStoreIndexPath() { return fakeStorePath; }
@@ -1132,9 +1144,9 @@ private slots:
 		mirror.setEnabled(true);
 		QTRY_VERIFY_WITH_TIMEOUT(mirror.isActive(), 5000);
 
-		// One listing in fifteen polls is the backstop.
+		// One listing in fifteen polls is the backstop, and one follows the start.
 		const int idle = FakeToastStore::listingsDuring(60);
-		QVERIFY2(idle >= 3 && idle <= 5, qPrintable(QString::number(idle)));
+		QVERIFY2(idle >= 3 && idle <= 6, qPrintable(QString::number(idle)));
 		QCOMPARE(addedSpy.count(), 0);
 
 		// 200 changes, each listed within two polls: one may be under way.
@@ -1152,6 +1164,38 @@ private slots:
 		fakeStatus = SeamStatus::Denied;
 		QTRY_COMPARE_WITH_TIMEOUT(mirror.access(), SystemNotificationAccess::Denied, 5000);
 		QVERIFY(!mirror.isActive());
+		mirror.setEnabled(false);
+	}
+
+	// The store can change shortly before the list shows the toast. The poll
+	// after a changed store lists again, so the toast does not wait for the
+	// backstop, and finding it there does not count against the store.
+	void toastListedAfterItsStoreChangeArrivesOnTheNextPoll() {
+		auto store = FakeToastStore();
+		QVERIFY(writeFakeStore(1));
+
+		ToastMirror mirror;
+		QSignalSpy addedSpy(&mirror, &ToastMirror::toastAdded);
+		mirror.setEnabled(true);
+		QTRY_VERIFY_WITH_TIMEOUT(mirror.isActive(), 5000);
+		QVERIFY(FakeToastStore::listingsDuring(5) >= 0);
+
+		{
+			auto lock = std::lock_guard(fakeToastMutex);
+			fakeLateToasts = {5};
+			fakePollBeforeLate = 0;
+			fakePollAfterLate = 0;
+			QVERIFY(writeFakeStore(2));
+		}
+
+		QTRY_COMPARE_WITH_TIMEOUT(addedSpy.count(), 1, 5000);
+		{
+			auto lock = std::lock_guard(fakeToastMutex);
+			QCOMPARE(fakePollAfterLate - fakePollBeforeLate, 1);
+		}
+
+		const int idle = FakeToastStore::listingsDuring(30);
+		QVERIFY2(idle >= 1 && idle <= 3, qPrintable(QString::number(idle)));
 		mirror.setEnabled(false);
 	}
 

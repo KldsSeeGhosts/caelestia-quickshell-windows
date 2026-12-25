@@ -454,12 +454,19 @@ void ToastMirrorWorker::resync(bool announce, bool polled) {
 	auto store = readStoreState();
 	auto unchanged = !store.isEmpty() && store == this->mStoreState;
 
-	if (polled && unchanged && this->mStoreTrusted && this->mSkippedPolls < MAX_SKIPPED_POLLS) {
+	// The store can change shortly before the list shows it, so the poll after a
+	// change lists once more.
+	auto listAgain = this->mListAgain;
+
+	if (polled && unchanged && this->mStoreTrusted && !listAgain
+	    && this->mSkippedPolls < MAX_SKIPPED_POLLS)
+	{
 		this->mSkippedPolls++;
 		return;
 	}
 
 	this->mStoreState = store;
+	this->mListAgain = !unchanged;
 	this->mSkippedPolls = 0;
 
 	auto current = QSet<quint32>();
@@ -503,7 +510,9 @@ void ToastMirrorWorker::resync(bool announce, bool polled) {
 	// A toast arrived but the store file did not change, so Windows no longer
 	// keeps the toasts there. Go back to listing on every poll. Removals prove
 	// nothing: an expired toast leaves the list a second before the store.
-	if (polled && unchanged && this->mStoreTrusted && !added.isEmpty() && readStoreState() == store) {
+	if (polled && unchanged && this->mStoreTrusted && !listAgain && !added.isEmpty()
+	    && readStoreState() == store)
+	{
 		this->mStoreTrusted = false;
 		qCInfo(logToastMirror) << "The notification store does not follow the toasts, listing every"
 		                       << POLL_INTERVAL_MS << "ms";
