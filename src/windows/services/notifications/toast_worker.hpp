@@ -2,6 +2,7 @@
 
 #include <memory>
 
+#include <qbytearray.h>
 #include <qhash.h>
 #include <qobject.h>
 #include <qset.h>
@@ -43,6 +44,11 @@ struct ToastListenerSeam {
 	// completion and calls it when the user answers, including after the
 	// frontend is destroyed.
 	void (*requestAccessAsync)(void (*complete)(void* context, AccessStatus status), void* context) = nullptr;
+	// Fakes GetNotificationsAsync with the ids it would return. Without it the
+	// faked mirror never lists or polls.
+	QSet<quint32> (*listToasts)() = nullptr;
+	// Replaces the path of the notification store's wal-index file.
+	QString (*storeIndexPath)() = nullptr;
 
 	[[nodiscard]] bool engaged() const { return this->getAccessStatus != nullptr; }
 
@@ -70,9 +76,10 @@ public:
 	void refreshAccessStatus();
 	void removeToast(quint32 id);
 
-	// Test seam: overrides both backstop intervals when non-zero. Production
-	// leaves it zero.
+	// Test seams: override both backstop intervals and the toast poll interval
+	// when non-zero. Production leaves them zero.
 	static int testAccessCheckIntervalMs;
+	static int testPollIntervalMs;
 
 public slots:
 	void start();
@@ -93,7 +100,7 @@ private:
 	    winrt::Windows::UI::Notifications::Management::UserNotificationListenerAccessStatus& status
 	);
 	void restartAccessBackstop();
-	void resync(bool announce);
+	void resync(bool announce, bool polled = false);
 	void report();
 
 	[[nodiscard]] ToastSnapshot
@@ -122,6 +129,9 @@ private:
 
 	bool mBaselined = false;
 	QSet<quint32> mKnown;
+	QByteArray mStoreState; // store state the last listing covers, empty if unknown
+	bool mStoreTrusted = true;
+	int mSkippedPolls = 0;
 	QHash<QString, QString> mLogos;
 
 	SystemNotificationAccess::Enum mAccess = SystemNotificationAccess::Unknown;

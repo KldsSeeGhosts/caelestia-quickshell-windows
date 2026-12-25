@@ -1,11 +1,15 @@
 #include "toast_worker.hpp"
 
+#include <cstring>
+
+#include <windows.h>
 #include <winerror.h>
 
 #include <qbytearray.h>
 #include <qcryptographichash.h>
 #include <qdir.h>
 #include <qimage.h>
+#include <qlist.h>
 #include <qlogging.h>
 #include <qloggingcategory.h>
 #include <qmetaobject.h>
@@ -38,6 +42,10 @@ namespace {
 QS_LOGGING_CATEGORY(logToastMirror, "quickshell.windows.notifications.mirror", QtWarningMsg);
 
 constexpr int POLL_INTERVAL_MS = 2000;
+// Listing the toasts costs far more than anything else this thread does, so a
+// poll lists only when the notification store changed. This many polls in a row
+// may skip the listing before one lists regardless.
+constexpr int MAX_SKIPPED_POLLS = 14;
 // AppCapability.AccessChanged for the userNotificationListener capability is
 // the primary consent-change signal. The capability object is readable from
 // this unpackaged shell (Create succeeds and CheckAccess returns the same
@@ -76,9 +84,51 @@ QString logoCacheDir() {
 	QDir().mkpath(dir);
 	return dir;
 }
+
+// Windows keeps its toasts in a SQLite database in WAL mode. Every commit
+// rewrites the header of the database's wal-index (-shm) file, because other
+// SQLite connections find new commits through it. The WAL file's size and its
+// own header can stay the same across a commit. Reads the wal-index header
+// only: a version, counters, salts and checksums, no notification data.
+// Empty when the state is unknown, which makes the caller list.
+QByteArray readStoreState() {
+	constexpr qsizetype HEADER_SIZE = 48;
+	constexpr qsizetype INITIALIZED_OFFSET = 12;
+	constexpr quint32 WAL_INDEX_VERSION = 3007000;
+
+	auto& seam = ToastListenerSeam::instance();
+	auto path = seam.storeIndexPath != nullptr
+	              ? seam.storeIndexPath()
+	              : QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation)
+	                    + QStringLiteral("/Microsoft/Windows/Notifications/wpndatabase.db-shm");
+
+	// QFile does not share delete access, which SQLite needs to replace the file.
+	auto* file = CreateFileW(
+	    reinterpret_cast<LPCWSTR>(path.utf16()), // NOLINT
+	    GENERIC_READ,
+	    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+	    nullptr,
+	    OPEN_EXISTING,
+	    FILE_ATTRIBUTE_NORMAL,
+	    nullptr
+	);
+	if (file == INVALID_HANDLE_VALUE) return {}; // NOLINT
+
+	auto header = QByteArray(HEADER_SIZE, '\0');
+	DWORD read = 0;
+	auto ok = ReadFile(file, header.data(), HEADER_SIZE, &read, nullptr);
+	CloseHandle(file);
+
+	quint32 version = 0;
+	std::memcpy(&version, header.constData(), sizeof(version));
+	if (!ok || read != HEADER_SIZE || version != WAL_INDEX_VERSION) return {};
+	if (header.at(INITIALIZED_OFFSET) == 0) return {};
+	return header;
+}
 } // namespace
 
 int ToastMirrorWorker::testAccessCheckIntervalMs = 0;
+int ToastMirrorWorker::testPollIntervalMs = 0;
 
 ToastListenerSeam& ToastListenerSeam::instance() {
 	static auto* seam = new ToastListenerSeam(); // NOLINT
@@ -101,8 +151,8 @@ void ToastMirrorWorker::start() {
 	}
 
 	this->mPollTimer = new QTimer(this);
-	this->mPollTimer->setInterval(POLL_INTERVAL_MS);
-	QObject::connect(this->mPollTimer, &QTimer::timeout, this, [this] { this->resync(true); });
+	this->mPollTimer->setInterval(testPollIntervalMs > 0 ? testPollIntervalMs : POLL_INTERVAL_MS);
+	QObject::connect(this->mPollTimer, &QTimer::timeout, this, [this] { this->resync(true, true); });
 
 	this->mAccessTimer = new QTimer(this);
 	this->mAccessTimer->setInterval(ACCESS_CHECK_INTERVAL_MS);
@@ -206,7 +256,9 @@ void ToastMirrorWorker::applyAccess(UserNotificationListenerAccessStatus status)
 	}
 
 	if (!this->mActive) {
-		auto faked = ToastListenerSeam::instance().engaged();
+		auto& seam = ToastListenerSeam::instance();
+		auto faked = seam.engaged();
+		auto lists = !faked || seam.listToasts != nullptr;
 		if (!faked && !this->mEvents) {
 			try {
 				this->mChangedToken = this->mListener.NotificationChanged([gate = this->mGate](auto&&, auto&&) {
@@ -223,9 +275,9 @@ void ToastMirrorWorker::applyAccess(UserNotificationListenerAccessStatus status)
 
 		this->mActive = true;
 		this->mKnown.clear();
-		if (!faked) this->resync(false);
+		if (lists) this->resync(false);
 
-		if (!faked && this->mActive && !this->mEvents) this->mPollTimer->start();
+		if (lists && this->mActive && !this->mEvents) this->mPollTimer->start();
 	}
 
 	// Keep the backstop alive while the mirror suppresses Windows' banners.
@@ -379,9 +431,10 @@ void ToastMirrorWorker::stop() {
 	this->mActive = false;
 }
 
-void ToastMirrorWorker::resync(bool announce) {
+void ToastMirrorWorker::resync(bool announce, bool polled) {
 	if (!this->mActive) return;
-	if (ToastListenerSeam::instance().engaged()) return; // no real listener under the test seam
+	auto& seam = ToastListenerSeam::instance();
+	if (seam.engaged() && seam.listToasts == nullptr) return; // no listener under the test seam
 
 	// Never call the listener without confirming consent first. A revoked
 	// grant makes GetNotifications return nothing or fail, and the shell must
@@ -397,34 +450,68 @@ void ToastMirrorWorker::resync(bool announce) {
 		return;
 	}
 
-	winrt::Windows::Foundation::Collections::IVectorView<UserNotification> toasts {nullptr};
-	try {
-		toasts = this->mListener.GetNotificationsAsync(NotificationKinds::Toast).get();
-	} catch (const winrt::hresult_error& e) {
-		qCWarning(logToastMirror) << "GetNotificationsAsync failed:" << Qt::hex << codeOf(e);
-		this->stop();
-		this->mAccess = e.code() == E_ACCESSDENIED ? SystemNotificationAccess::Denied
-		                                           : SystemNotificationAccess::Unspecified;
-		this->restartAccessBackstop();
-		this->report();
+	// Read before listing, so a change during the listing shows in the next poll.
+	auto store = readStoreState();
+	auto unchanged = !store.isEmpty() && store == this->mStoreState;
+
+	if (polled && unchanged && this->mStoreTrusted && this->mSkippedPolls < MAX_SKIPPED_POLLS) {
+		this->mSkippedPolls++;
 		return;
 	}
 
-	auto current = QSet<quint32>();
+	this->mStoreState = store;
+	this->mSkippedPolls = 0;
 
-	for (const auto& toast: toasts) {
-		quint32 id = 0;
+	auto current = QSet<quint32>();
+	auto added = QList<ToastSnapshot>();
+
+	if (seam.engaged()) {
+		current = seam.listToasts();
+		for (auto id: std::as_const(current)) {
+			if (!announce || this->mKnown.contains(id)) continue;
+			auto snapshot = ToastSnapshot();
+			snapshot.id = id;
+			added.append(snapshot);
+		}
+	} else {
+		winrt::Windows::Foundation::Collections::IVectorView<UserNotification> toasts {nullptr};
 		try {
-			id = toast.Id();
-		} catch (const winrt::hresult_error&) {
-			continue;
+			toasts = this->mListener.GetNotificationsAsync(NotificationKinds::Toast).get();
+		} catch (const winrt::hresult_error& e) {
+			qCWarning(logToastMirror) << "GetNotificationsAsync failed:" << Qt::hex << codeOf(e);
+			this->stop();
+			this->mAccess = e.code() == E_ACCESSDENIED ? SystemNotificationAccess::Denied
+			                                           : SystemNotificationAccess::Unspecified;
+			this->restartAccessBackstop();
+			this->report();
+			return;
 		}
 
-		current.insert(id);
-		if (!announce || this->mKnown.contains(id)) continue;
+		for (const auto& toast: toasts) {
+			quint32 id = 0;
+			try {
+				id = toast.Id();
+			} catch (const winrt::hresult_error&) {
+				continue;
+			}
 
-		auto snapshot = this->snapshotOf(toast);
-		qCDebug(logToastMirror) << "New toast" << id << "from" << qs::windows::logId(snapshot.aumid);
+			current.insert(id);
+			if (announce && !this->mKnown.contains(id)) added.append(this->snapshotOf(toast));
+		}
+	}
+
+	// A toast arrived but the store file did not change, so Windows no longer
+	// keeps the toasts there. Go back to listing on every poll. Removals prove
+	// nothing: an expired toast leaves the list a second before the store.
+	if (polled && unchanged && this->mStoreTrusted && !added.isEmpty() && readStoreState() == store) {
+		this->mStoreTrusted = false;
+		qCInfo(logToastMirror) << "The notification store does not follow the toasts, listing every"
+		                       << POLL_INTERVAL_MS << "ms";
+	}
+
+	for (const auto& snapshot: std::as_const(added)) {
+		qCDebug(logToastMirror) << "New toast" << snapshot.id << "from"
+		                        << qs::windows::logId(snapshot.aumid);
 
 		QMetaObject::invokeMethod(
 		    this->mFrontend,
@@ -449,6 +536,7 @@ void ToastMirrorWorker::resync(bool announce) {
 
 void ToastMirrorWorker::removeToast(quint32 id) {
 	this->mKnown.remove(id);
+	this->mStoreState.clear(); // a failed removal changes nothing in the store, so list next poll
 
 	auto& seam = ToastListenerSeam::instance();
 	if (seam.engaged()) {
