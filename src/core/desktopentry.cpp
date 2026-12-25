@@ -427,6 +427,9 @@ DesktopEntryManager::DesktopEntryManager(): monitor(new DesktopEntryMonitor(this
 	);
 
 	if (DesktopEntryManager::sBackend != nullptr) {
+		DesktopEntryManager::sBackend->setChangeHandler([monitor = this->monitor] {
+			QMetaObject::invokeMethod(monitor, &DesktopEntryMonitor::notifyChanged, Qt::QueuedConnection);
+		});
 		this->scanDesktopEntries();
 	} else {
 		DesktopEntryScanner(this).run();

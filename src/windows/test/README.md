@@ -81,6 +81,12 @@ The clipboard fixture receives an absolute disposable directory in the build
 tree and refuses any personal-profile fallback. Test-only definitions are
 scoped to each fixture target.
 
+`desktopentry_monitor` runs the real desktop entry manager and directory watches
+over a fake catalog in a temporary directory: changes before the event loop first
+runs, during a scan, in bursts, and in nested, new, deleted and replaced folders,
+including the watched root. It never reads or writes the Start menu or Apps folder,
+and it does not prove that Windows reports a real packaged-app installation.
+
 `lazyloader` runs real Qt incubation, including a required-property error after
 component compilation succeeds, deferred incubator deletion and loading or
 activation retries. Only shell-generation and render-timing integrations are

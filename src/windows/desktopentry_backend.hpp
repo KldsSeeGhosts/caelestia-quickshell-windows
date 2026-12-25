@@ -98,6 +98,10 @@ protected:
 	static void publishLaunchShortcuts(desktopentry_detail::ShortcutSources paths);
 
 private:
+	void watchPackages();
+
+	bool watchingPackages = false;
+
 	static QMutex sRegistryMutex;
 	static QHash<QString, QString> sRegistry;
 	static QHash<QString, QString> sTargets;

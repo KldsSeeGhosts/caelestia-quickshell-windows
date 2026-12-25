@@ -838,12 +838,28 @@ qs_windows_test(EXECUTABLE desktopentry_launch WIN32_DEFS
 		${QS_WINDOWS_SRC}/../core/backgroundpool.cpp
 		${QS_WINDOWS_SRC}/../core/desktopentry.cpp
 		${QS_WINDOWS_SRC}/../core/desktopentrymonitor.cpp
+		${QS_WINDOWS_SRC}/../core/wintreewatcher.cpp
 		${QS_WINDOWS_SRC}/../core/model.cpp
 		${QS_WINDOWS_SRC}/../core/redact.cpp
 	WINDOWS_INCLUDE
-	LIBRARIES Qt6::Core Qt6::Gui Qt6::Quick Qt6::Qml Qt6::Test shell32 ole32 oleaut32 uuid advapi32
+	LIBRARIES Qt6::Core Qt6::Gui Qt6::Quick Qt6::Qml Qt6::Test shell32 ole32 oleaut32 uuid advapi32 windowsapp runtimeobject
 )
 add_dependencies(desktopentry_launch_test desktopentry_receipt)
+
+# The real desktop entry manager and directory watches over a fake catalog in a
+# temporary directory. The Start menu and the Apps folder are never read.
+qs_windows_test(EXECUTABLE desktopentry_monitor WIN32_DEFS
+	SOURCES
+		${QS_WINDOWS_SRC}/../core/backgroundpool.cpp
+		${QS_WINDOWS_SRC}/../core/desktopentry.cpp
+		${QS_WINDOWS_SRC}/../core/desktopentry.hpp
+		${QS_WINDOWS_SRC}/../core/desktopentrymonitor.cpp
+		${QS_WINDOWS_SRC}/../core/wintreewatcher.cpp
+		${QS_WINDOWS_SRC}/../core/model.cpp
+		${QS_WINDOWS_SRC}/../core/redact.cpp
+	LIBRARIES Qt6::Core Qt6::Gui Qt6::Quick Qt6::Qml Qt6::Test
+	ENVIRONMENT QT_QPA_PLATFORM=offscreen
+)
 
 qs_windows_test(PORTABLE transition_trace WIN32_DEFS
 	SOURCES ${QS_WINDOWS_SRC}/transition_trace.cpp
@@ -1460,7 +1476,7 @@ set(QS_TESTS_PORTABLE
 	wallpaper_target screen_identity hyprland_monitor panel_animation
 	screenshot_jobs fs_utils ipc_limits redaction log_scrub log_redaction_guard
 	supervisor_protocol
-	crash_relaunch_policy crash_retention
+	crash_relaunch_policy crash_retention desktopentry_monitor
 	tiling_layout dispatcher virtual_desktops hotkeys_routing hotkeys_routing_taskbar_filter
 	keyboard_hook keyboard_hook_taskbar_filter input_timing input_settings input_mask
 	bt_pairing_policy mpris_status mpris_art_cache pw_audio_control

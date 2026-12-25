@@ -54,7 +54,7 @@ qt_add_library(quickshell-core STATIC
 )
 
 if (WIN32)
-	target_sources(quickshell-core PRIVATE winfilelock.cpp)
+	target_sources(quickshell-core PRIVATE winfilelock.cpp wintreewatcher.cpp)
 endif()
 
 qt_add_qml_module(quickshell-core
